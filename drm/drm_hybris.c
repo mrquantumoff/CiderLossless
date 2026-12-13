@@ -91,7 +91,9 @@ static void setup_bionic_fs_base_win(void)
  * Android code does not: FairPlay opens frames of 100 KB and more and writes to the far
  * end first, which lands in reserved, uncommitted memory and faults with no stack left
  * for any handler. Touch every page once so the whole stack is committed before guest
- * code runs on this thread. The lowest pages stay untouched as the overflow guard. */
+ * code runs on this thread. The lowest pages stay untouched as the overflow guard, above
+ * the thread's stack guarantee: Windows raises a stack overflow once the guard page moves
+ * into that reserve, and Rust sets a 20 KB guarantee on every thread it starts. */
 void hybris_commit_thread_stack(void)
 {
     static __thread int done;
@@ -99,8 +101,10 @@ void hybris_commit_thread_stack(void)
     done = 1;
     ULONG_PTR lo = 0, hi = 0;
     GetCurrentThreadStackLimits(&lo, &hi);
+    ULONG guarantee = 0; /* 0 reads the current guarantee without changing it */
+    SetThreadStackGuarantee(&guarantee);
     volatile char *p = (volatile char *)((uintptr_t)__builtin_frame_address(0) & ~(uintptr_t)0xfff);
-    volatile char *stop = (volatile char *)lo + 4 * 0x1000;
+    volatile char *stop = (volatile char *)lo + guarantee + 16 * 0x1000;
     while (p - 0x1000 > stop) {
         p -= 0x1000;
         (void)*p;
