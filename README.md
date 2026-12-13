@@ -49,7 +49,7 @@ Options go after `bash -s --`:
 
 ### Windows (preview)
 
-Download `CiderLossless-<version>-windows-x64-setup.exe` from a release marked *Pre-release* and run it. No admin rights are needed. Windows SmartScreen may warn about an unrecognised app; choose **More info → Run anyway**.
+Download `CiderLossless-<version>-windows-x64-setup.exe` from the latest release and run it. No admin rights are needed. Windows SmartScreen may warn about an unrecognised app; choose **More info → Run anyway**.
 
 The installer puts the engine in `%LOCALAPPDATA%\Programs\CiderLossless`, starts it now and at every logon, and copies the plugin into Cider's plugins folder. Restart Cider, open **Cider Lossless…** from the main menu, download the FairPlay libraries and sign in.
 
