@@ -1,0 +1,77 @@
+diff --git a/hybris/common/q/x86_64_guest_tls_rewriter.cpp b/hybris/common/q/x86_64_guest_tls_rewriter.cpp
+index 0e5168c..f5f1358 100644
+--- a/hybris/common/q/x86_64_guest_tls_rewriter.cpp
++++ b/hybris/common/q/x86_64_guest_tls_rewriter.cpp
+@@ -225,6 +225,15 @@ size_t instruction_length(const Byte* p) {
+   if (opcode == 0x0f) {
+     const Byte extended = p[i++];
+     if (extended >= 0x80 && extended <= 0x8f) return i + 4;  // jcc rel32
++    // No ModRM: bswap r32/r64 (0F C8+r, common in byte-order code), syscall/sysret, ud2,
++    // wrmsr..getsec, emms, push/pop fs/gs, cpuid, rsm. Reading a ModRM for these overshot
++    // into the next instruction and could swallow a following fs:0x28 load.
++    if ((extended >= 0xc8 && extended <= 0xcf) || extended == 0x05 || extended == 0x06 ||
++        extended == 0x07 || extended == 0x08 || extended == 0x09 || extended == 0x0b ||
++        (extended >= 0x30 && extended <= 0x37) || extended == 0x77 ||
++        extended == 0xa0 || extended == 0xa1 || extended == 0xa2 ||
++        extended == 0xa8 || extended == 0xa9 || extended == 0xaa)
++      return i;
+     // 3-byte opcode groups (SSSE3/SSE4/PCLMUL): 0F 38 xx and 0F 3A xx. The
+     // Android x86-64 ABI baseline is SSE4.2, so media code (libmediaplatform)
+     // is full of these; returning 0 here desynced the linear sweep and left
+@@ -315,10 +324,34 @@ size_t instruction_length(const Byte* p) {
+       return i + immz;
+     case 0x25:
+       return i + immz;
+-    case 0x83: case 0xc1: case 0xf6:
++    case 0x83: case 0xc0: case 0xc1:
+       has_modrm = true;
+       immediate = 1;
+       break;
++    // Group 2 shifts by 1 or cl (shr rax,1 is 48 d1 e8), pop r/m and x87: ModRM, no immediate.
++    // Returning 0 for these desynced the sweep into a following stack-guard fs:0x28 load.
++    case 0xd0: case 0xd1: case 0xd2: case 0xd3: case 0x8f:
++    case 0xd8: case 0xd9: case 0xda: case 0xdb: case 0xdc: case 0xdd: case 0xde: case 0xdf:
++      has_modrm = true;
++      break;
++    // Group 3: only test (/0, /1) carries an immediate; not/neg/mul/imul/div/idiv do not.
++    case 0xf6: case 0xf7: {
++      Byte modrm3 = p[i];
++      if (((modrm3 >> 3) & 7) < 2) immediate = opcode == 0xf6 ? 1 : immz;
++      has_modrm = true;
++      break;
++    }
++    case 0xa8: case 0xcd:
++      return i + 1;
++    case 0xc2:
++      return i + 2;
++    case 0xc8:
++      return i + 3;
++    // cbw/cwde/cdqe, xchg with rax, pushf/popf, sahf/lahf, and flag/halt one-byte forms.
++    case 0x98: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97:
++    case 0x9c: case 0x9d: case 0x9e: case 0x9f:
++    case 0xf4: case 0xf5: case 0xf8: case 0xf9: case 0xfa: case 0xfb: case 0xfc: case 0xfd:
++      return i;
+     case 0x6c: case 0x6d: case 0x6e: case 0x6f: case 0x99: case 0xc9: case 0xec: case 0xf1:
+     case 0x90: case 0xa4: case 0xa5: case 0xa6: case 0xa7:
+     case 0xaa: case 0xab: case 0xac: case 0xad: case 0xae: case 0xaf:
+@@ -927,6 +960,11 @@ bool rewrite_x86_64_guest_tls(const ElfW(Phdr)* phdr_table, size_t phdr_count,
+           offset++;
+         } else {
+           const Byte op0 = begin[offset + (((begin[offset] & 0xf0) == 0x40) ? 1 : 0)];
++          // A nop (90, or 0F 1F with any 66/2E prefixes) is alignment padding too; the
++          // zero bytes after it would pair up with a function's first instruction.
++          size_t np = offset;
++          while (begin[np] == 0x66 || begin[np] == 0x2e) ++np;
++          const bool is_nop = begin[np] == 0x90 || (begin[np] == 0x0f && begin[np + 1] == 0x1f);
+           at_known_boundary = true;
+           offset += length;
+           // After an unconditional transfer (jmp rel8/rel32, ret) the bytes up
+@@ -934,7 +972,7 @@ bool rewrite_x86_64_guest_tls(const ElfW(Phdr)* phdr_table, size_t phdr_count,
+           // A linear sweep would otherwise decode 0x00 as "add [mem],reg" and
+           // swallow a following fs: access (e.g. "mov rax,fs:[0]"), leaving it
+           // unrewritten. Skip the padding so the sweep re-syncs to real code.
+-          if (op0 == 0xe9 || op0 == 0xeb || op0 == 0xc3 || op0 == 0xc2) {
++          if (op0 == 0xe9 || op0 == 0xeb || op0 == 0xc3 || op0 == 0xc2 || is_nop) {
+             while (offset + 8 <= end_offset &&
+                    (begin[offset] == 0x00 || begin[offset] == 0xcc))
+               offset++;

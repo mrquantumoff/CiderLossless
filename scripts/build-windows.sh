@@ -42,6 +42,10 @@ build_hybris() {
     fi
     git -C "$src" fetch -q origin "$HYBRIS_COMMIT" 2>/dev/null || true
     git -C "$src" checkout -q --force "$HYBRIS_COMMIT"
+    # Teach the guest TLS rewriter's instruction-length decoder the opcodes it was missing
+    # (shifts, cdqe, group 3, ...): an unknown one desynced its sweep and left stack-guard
+    # fs:0x28 reads unrewritten, which fault on the engine's threads during sign-in.
+    git -C "$src" apply "$root/scripts/libhybris-win.patch"
 
     # Upstream's script builds natively under MSYS2 and writes to /tmp. Run a copy that keeps its
     # output in $out, skips the NDK fixture tests, and lets GCC 14+ accept the pointer-type
