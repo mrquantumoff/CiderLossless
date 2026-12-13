@@ -21,7 +21,7 @@ use crate::apple::library::{
 use crate::apple::lyrics::fetch_track_lyrics;
 use crate::config::EngineConfig;
 use crate::drm::{DrmError, DrmManager, FairPlayKeySession};
-use crate::settings::{DownloadFormat, EngineSettings, SettingsStore};
+use crate::settings::{DownloadFormat, EngineSettings, SettingsStore, MAX_PARALLEL_DOWNLOADS};
 use crate::transcode::{transcode_m4a_to_output, TrackMetadata};
 
 const MAX_ARTWORK_CACHE_ENTRIES: usize = 64;
@@ -71,6 +71,10 @@ pub enum LyricsStatus {
 pub struct DownloadJobSnapshot {
     pub id: String,
     pub track_id: String,
+    /// The ID the job was requested with (a library `i.…` ID stays here after it resolves).
+    pub source_id: String,
+    /// The album or playlist this job was queued from, as `<type>:<id>` (e.g. `albums:123`).
+    pub group: Option<String>,
     pub title: Option<String>,
     pub artist: Option<String>,
     pub album: Option<String>,
@@ -100,7 +104,39 @@ pub struct DownloadSummary {
     pub skipped: usize,
     pub failed: usize,
     pub cancelled: usize,
+    /// First of `active_items`, kept for older clients.
     pub active: Option<DownloadJobSnapshot>,
+    pub active_items: Vec<DownloadJobSnapshot>,
+    pub max_parallel: usize,
+    pub groups: Vec<GroupProgress>,
+}
+
+/// Progress of every album or playlist that has jobs in the list.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GroupProgress {
+    pub id: String,
+    pub total: usize,
+    /// Completed or skipped (already on disk).
+    pub done: usize,
+    pub failed: usize,
+    pub cancelled: usize,
+    pub active: usize,
+    pub queued: usize,
+    /// 0..=100, counting partial progress of active jobs.
+    pub progress_pct: u8,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DownloadLookupItem {
+    pub id: String,
+    pub job_id: String,
+    pub status: DownloadItemStatus,
+    pub progress_pct: u8,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct DownloadLookupRequest {
+    pub ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -121,6 +157,7 @@ pub struct EnqueueTrackInput {
 #[derive(Debug, Default, Deserialize)]
 pub struct EnqueueRequest {
     pub tracks: Vec<EnqueueTrackInput>,
+    pub group: Option<String>,
     pub storefront: Option<String>,
     pub language: Option<String>,
     pub developer_token: Option<String>,
@@ -212,8 +249,8 @@ struct DownloadState {
     scan_error: Option<String>,
     scan_found: usize,
     scan_cancel: Option<Arc<AtomicBool>>,
-    active_job_id: Option<String>,
-    active_cancel: Option<Arc<AtomicBool>>,
+    /// Running jobs: job id -> cancel flag.
+    active: HashMap<String, Arc<AtomicBool>>,
 }
 
 struct ArtworkCache {
@@ -292,8 +329,7 @@ impl DownloadManager {
                 scan_error: None,
                 scan_found: 0,
                 scan_cancel: None,
-                active_job_id: None,
-                active_cancel: None,
+                active: HashMap::new(),
             }),
             notify: Notify::new(),
             events_tx,
@@ -316,13 +352,14 @@ impl DownloadManager {
     }
 
     pub fn summary(&self) -> DownloadSummary {
+        let max = self.max_parallel();
         let st = self.state.lock().unwrap();
-        summarize_locked(&st)
+        summarize_locked(&st, max)
     }
 
     pub fn list(&self, status_filter: Option<DownloadItemStatus>, offset: usize, limit: usize) -> DownloadsPage {
         let st = self.state.lock().unwrap();
-        let summary = summarize_locked(&st);
+        let summary = summarize_locked(&st, self.max_parallel());
         let filtered: Vec<&DownloadJob> = st
             .jobs
             .iter()
@@ -393,6 +430,7 @@ impl DownloadManager {
             req.language,
             req.developer_token,
             req.overwrite,
+            clean_group(req.group.as_deref()),
         );
         Ok(summary)
     }
@@ -404,6 +442,7 @@ impl DownloadManager {
         language: Option<String>,
         developer_token: Option<String>,
         overwrite: bool,
+        group: Option<String>,
     ) -> DownloadSummary {
         {
             let mut st = self.state.lock().unwrap();
@@ -421,6 +460,8 @@ impl DownloadManager {
                 st.jobs.push(DownloadJob {
                     snap: DownloadJobSnapshot {
                         id: uuid::Uuid::new_v4().to_string(),
+                        source_id: t.track_id.clone(),
+                        group: group.clone(),
                         track_id: t.track_id,
                         title: t.title,
                         artist: t.artist,
@@ -493,6 +534,7 @@ impl DownloadManager {
             Some(language),
             req.developer_token,
             req.overwrite,
+            Some(group_key(if req.is_library { "library-albums" } else { "albums" }, &req.album_id)),
         ))
     }
 
@@ -540,6 +582,7 @@ impl DownloadManager {
             Some(language),
             req.developer_token,
             req.overwrite,
+            Some(group_key(if req.is_library { "library-playlists" } else { "playlists" }, &req.playlist_id)),
         ))
     }
 
@@ -619,6 +662,7 @@ impl DownloadManager {
                             Some(language),
                             req.developer_token,
                             req.overwrite,
+                            Some("library".into()),
                         );
                     } else {
                         mgr.emit();
@@ -674,7 +718,7 @@ impl DownloadManager {
             if let Some(ref c) = st.scan_cancel {
                 c.store(true, Ordering::SeqCst);
             }
-            if let Some(ref c) = st.active_cancel {
+            for c in st.active.values() {
                 c.store(true, Ordering::SeqCst);
             }
             for job in &mut st.jobs {
@@ -693,13 +737,11 @@ impl DownloadManager {
         let mut found = false;
         {
             let mut st = self.state.lock().unwrap();
-            let is_active = st.active_job_id.as_deref() == Some(id);
+            let active_cancel = st.active.get(id).cloned();
             if let Some(job) = st.jobs.iter_mut().find(|j| j.snap.id == id) {
                 found = true;
-                if is_active {
-                    if let Some(ref c) = st.active_cancel {
-                        c.store(true, Ordering::SeqCst);
-                    }
+                if let Some(c) = active_cancel {
+                    c.store(true, Ordering::SeqCst);
                 } else if job.snap.status == DownloadItemStatus::Queued {
                     job.snap.status = DownloadItemStatus::Cancelled;
                     job.snap.stage = Some("Cancelled".into());
@@ -749,12 +791,8 @@ impl DownloadManager {
     pub fn clear_finished(&self) -> DownloadSummary {
         {
             let mut st = self.state.lock().unwrap();
-            st.jobs.retain(|j| !j.snap.status.is_finished());
-            if let Some(ref active_id) = st.active_job_id {
-                if !st.jobs.iter().any(|j| j.snap.id == *active_id) {
-                    st.active_job_id = None;
-                }
-            }
+            let DownloadState { jobs, active, .. } = &mut *st;
+            jobs.retain(|j| !j.snap.status.is_finished() || active.contains_key(&j.snap.id));
             if st.jobs.is_empty() && !st.scanning {
                 st.scan_message = None;
                 st.scan_error = None;
@@ -764,48 +802,81 @@ impl DownloadManager {
         self.summary()
     }
 
+    /// Wakes the dispatcher, e.g. after the parallel-downloads setting changes.
+    pub fn wake(&self) {
+        self.notify.notify_one();
+        self.emit();
+    }
+
+    /// Statuses of the newest job for each requested ID (catalog or library `i.…` ID).
+    pub fn lookup(&self, ids: &[String]) -> Vec<DownloadLookupItem> {
+        let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let st = self.state.lock().unwrap();
+        let mut found: HashMap<&str, &DownloadJob> = HashMap::new();
+        for job in &st.jobs {
+            for key in [job.snap.source_id.as_str(), job.snap.track_id.as_str()] {
+                if wanted.contains(key) {
+                    found.insert(key, job);
+                }
+            }
+        }
+        found
+            .into_iter()
+            .map(|(id, job)| DownloadLookupItem {
+                id: id.to_string(),
+                job_id: job.snap.id.clone(),
+                status: job.snap.status,
+                progress_pct: job.snap.progress_pct,
+            })
+            .collect()
+    }
+
+    /// One dispatcher fills up to `max_parallel_downloads` slots; each job runs in its own task
+    /// and frees its slot (even on panic) through `SlotGuard`.
     fn spawn_worker_loop(mgr: Arc<Self>) {
         tokio::spawn(async move {
             loop {
-                let next = {
+                let max = mgr.max_parallel();
+                let mut started = Vec::new();
+                {
                     let mut st = mgr.state.lock().unwrap();
-                    if st.paused {
-                        None
-                    } else if let Some(job) = st
-                        .jobs
-                        .iter_mut()
-                        .find(|j| j.snap.status == DownloadItemStatus::Queued)
-                    {
+                    while !st.paused && st.active.len() < max {
+                        let Some(job) = st
+                            .jobs
+                            .iter_mut()
+                            .find(|j| j.snap.status == DownloadItemStatus::Queued)
+                        else {
+                            break;
+                        };
                         let cancel = Arc::new(AtomicBool::new(false));
                         let job_id = job.snap.id.clone();
                         job.snap.status = DownloadItemStatus::Downloading;
                         job.snap.stage = Some("Fetching track metadata…".into());
                         job.snap.progress_pct = 0;
                         let cloned = job.clone();
-                        st.active_job_id = Some(job_id.clone());
-                        st.active_cancel = Some(Arc::clone(&cancel));
-                        Some((job_id, cloned, cancel))
-                    } else {
-                        None
+                        st.active.insert(job_id.clone(), Arc::clone(&cancel));
+                        started.push((job_id, cloned, cancel));
                     }
-                };
+                }
 
-                let Some((job_id, job, cancel)) = next else {
+                if started.is_empty() {
                     mgr.notify.notified().await;
                     continue;
-                };
-
-                mgr.emit();
-                mgr.process_job(&job_id, job, &cancel).await;
-
-                {
-                    let mut st = mgr.state.lock().unwrap();
-                    st.active_job_id = None;
-                    st.active_cancel = None;
                 }
                 mgr.emit();
+                for (job_id, job, cancel) in started {
+                    let worker = Arc::clone(&mgr);
+                    tokio::spawn(async move {
+                        let _slot = SlotGuard { mgr: Arc::clone(&worker), job_id: job_id.clone() };
+                        worker.process_job(&job_id, job, &cancel).await;
+                    });
+                }
             }
         });
+    }
+
+    fn max_parallel(&self) -> usize {
+        usize::from(self.settings.get().max_parallel_downloads.clamp(1, MAX_PARALLEL_DOWNLOADS))
     }
 
     fn update_job(&self, job_id: &str, f: impl FnOnce(&mut DownloadJobSnapshot)) {
@@ -1532,6 +1603,16 @@ impl DownloadManager {
     }
 }
 
+/// `albums:123`-style key the plugin uses to find an album's or playlist's jobs.
+fn group_key(kind: &str, id: &str) -> String {
+    format!("{kind}:{}", id.trim())
+}
+
+fn clean_group(raw: Option<&str>) -> Option<String> {
+    let g = raw?.trim();
+    (!g.is_empty() && g.len() <= 200).then(|| g.to_string())
+}
+
 fn valid_storefront(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.len() == 2 && trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
@@ -1541,7 +1622,32 @@ fn valid_storefront(raw: &str) -> Option<String> {
     }
 }
 
-fn summarize_locked(st: &DownloadState) -> DownloadSummary {
+/// Releases a job's parallel slot when its task ends, however it ends.
+struct SlotGuard {
+    mgr: Arc<DownloadManager>,
+    job_id: String,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        {
+            let mut st = self.mgr.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active.remove(&self.job_id);
+            // A panicking job never reached a final status.
+            if let Some(job) = st.jobs.iter_mut().find(|j| j.snap.id == self.job_id) {
+                if job.snap.status.is_pending_or_active() {
+                    job.snap.status = DownloadItemStatus::Failed;
+                    job.snap.error = Some("Download worker stopped unexpectedly".into());
+                    job.snap.stage = Some("Failed".into());
+                }
+            }
+        }
+        self.mgr.notify.notify_one();
+        self.mgr.emit();
+    }
+}
+
+fn summarize_locked(st: &DownloadState, max_parallel: usize) -> DownloadSummary {
     let mut queued = 0usize;
     let mut completed = 0usize;
     let mut skipped = 0usize;
@@ -1559,11 +1665,14 @@ fn summarize_locked(st: &DownloadState) -> DownloadSummary {
             | DownloadItemStatus::Tagging => {}
         }
     }
-    let active = st
-        .active_job_id
-        .as_deref()
-        .and_then(|id| st.jobs.iter().find(|j| j.snap.id == id))
-        .map(|j| j.snap.clone());
+    let active_items: Vec<DownloadJobSnapshot> = st
+        .jobs
+        .iter()
+        .filter(|j| st.active.contains_key(&j.snap.id))
+        .map(|j| j.snap.clone())
+        .collect();
+    let active = active_items.first().cloned();
+    let groups = group_progress(&st.jobs);
     let state = if st.scanning {
         "scanning"
     } else if active.is_some() {
@@ -1586,7 +1695,50 @@ fn summarize_locked(st: &DownloadState) -> DownloadSummary {
         failed,
         cancelled,
         active,
+        active_items,
+        max_parallel,
+        groups,
     }
+}
+
+fn group_progress(jobs: &[DownloadJob]) -> Vec<GroupProgress> {
+    let mut order: Vec<&str> = Vec::new();
+    let mut acc: HashMap<&str, (GroupProgress, u32)> = HashMap::new();
+    for job in jobs {
+        let Some(id) = job.snap.group.as_deref() else { continue };
+        let (g, pct_sum) = acc.entry(id).or_insert_with(|| {
+            order.push(id);
+            (GroupProgress { id: id.to_string(), ..Default::default() }, 0)
+        });
+        g.total += 1;
+        match job.snap.status {
+            DownloadItemStatus::Completed | DownloadItemStatus::Skipped => {
+                g.done += 1;
+                *pct_sum += 100;
+            }
+            DownloadItemStatus::Failed => {
+                g.failed += 1;
+                *pct_sum += 100;
+            }
+            DownloadItemStatus::Cancelled => {
+                g.cancelled += 1;
+                *pct_sum += 100;
+            }
+            DownloadItemStatus::Queued => g.queued += 1,
+            DownloadItemStatus::Downloading | DownloadItemStatus::Encoding | DownloadItemStatus::Tagging => {
+                g.active += 1;
+                *pct_sum += u32::from(job.snap.progress_pct.min(100));
+            }
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|id| acc.remove(id))
+        .map(|(mut g, pct_sum)| {
+            g.progress_pct = (pct_sum / g.total.max(1) as u32).min(100) as u8;
+            g
+        })
+        .collect()
 }
 
 fn map_library_error(err: LibraryError) -> DownloadError {
@@ -1940,6 +2092,14 @@ mod tests {
     }
 
     fn make_test_mgr(tmp: &Path, tos_acked: bool) -> (Arc<DownloadManager>, Arc<SettingsStore>) {
+        make_test_mgr_with_worker(tmp, tos_acked, false)
+    }
+
+    fn make_test_mgr_with_worker(
+        tmp: &Path,
+        tos_acked: bool,
+        spawn_worker: bool,
+    ) -> (Arc<DownloadManager>, Arc<SettingsStore>) {
         let cfg = EngineConfig {
             bind_addr: "127.0.0.1".into(),
             port: 0,
@@ -1958,8 +2118,33 @@ mod tests {
         ));
         let drm = DrmManager::new(cfg.drm_base_dir.clone(), cfg.lib64_dir.clone(), cfg.linker_dir.clone());
         let catalog = Arc::new(CatalogClient::new());
-        let mgr = DownloadManager::new(cfg, Arc::clone(&settings), catalog, drm, false);
+        let mgr = DownloadManager::new(cfg, Arc::clone(&settings), catalog, drm, spawn_worker);
         (mgr, settings)
+    }
+
+    #[tokio::test]
+    async fn parallel_dispatcher_runs_every_job_and_frees_its_slots() {
+        let tmp = std::env::temp_dir().join(format!("cl-dl-par-{}", uuid::Uuid::new_v4()));
+        let (mgr, settings) = make_test_mgr_with_worker(&tmp, true, true);
+        settings
+            .update(crate::settings::SettingsPatch { max_parallel_downloads: Some(2), ..Default::default() })
+            .unwrap();
+        let track = |id: &str| ResolvedTrack { track_id: id.into(), title: None, artist: None, album: None };
+        // DRM is not signed in, so every job fails at once; what matters is that all of them
+        // get a slot and every slot is released.
+        mgr.enqueue_resolved((1..=7).map(|i| track(&i.to_string())).collect(), None, None, None, false, None);
+        for _ in 0..200 {
+            let s = mgr.summary();
+            if s.failed == 7 && s.active_items.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let s = mgr.summary();
+        assert_eq!(s.failed, 7);
+        assert!(s.active_items.is_empty());
+        assert!(mgr.state.lock().unwrap().active.is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -1992,6 +2177,7 @@ mod tests {
             None,
             None,
             false,
+            Some("albums:1".into()),
         );
         assert_eq!(summary.total, 2);
         assert_eq!(summary.queued, 2);
@@ -2027,6 +2213,46 @@ mod tests {
     }
 
     #[test]
+    fn groups_report_progress_and_lookup_matches_requested_ids() {
+        let tmp = std::env::temp_dir().join(format!("cl-dl-groups-{}", uuid::Uuid::new_v4()));
+        let (mgr, _) = make_test_mgr(&tmp, true);
+        let track = |id: &str| ResolvedTrack { track_id: id.into(), title: None, artist: None, album: None };
+        mgr.enqueue_resolved(vec![track("1"), track("2"), track("i.lib3"), track("4")], None, None, None, false, Some("albums:9".into()));
+        mgr.enqueue_resolved(vec![track("5")], None, None, None, false, None);
+        {
+            let mut st = mgr.state.lock().unwrap();
+            st.jobs[0].snap.status = DownloadItemStatus::Completed;
+            st.jobs[1].snap.status = DownloadItemStatus::Downloading;
+            st.jobs[1].snap.progress_pct = 50;
+            let active_id = st.jobs[1].snap.id.clone();
+            st.active.insert(active_id, Arc::new(AtomicBool::new(false)));
+            st.jobs[2].snap.track_id = "333".into(); // library ID resolved to its catalog ID
+            st.jobs[3].snap.status = DownloadItemStatus::Failed;
+        }
+
+        let summary = mgr.summary();
+        assert_eq!(summary.groups.len(), 1);
+        let g = &summary.groups[0];
+        assert_eq!((g.id.as_str(), g.total, g.done, g.active, g.queued, g.failed), ("albums:9", 4, 1, 1, 1, 1));
+        assert_eq!(g.progress_pct, 62); // (100 + 50 + 0 + 100) / 4
+        assert_eq!(summary.active_items.len(), 1);
+        assert_eq!(summary.max_parallel, 3);
+
+        let mut found = mgr.lookup(&["i.lib3".into(), "333".into(), "2".into(), "nope".into()]);
+        found.sort_by(|a, b| a.id.cmp(&b.id));
+        let ids: Vec<_> = found.iter().map(|f| (f.id.as_str(), f.status, f.progress_pct)).collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("2", DownloadItemStatus::Downloading, 50),
+                ("333", DownloadItemStatus::Queued, 0),
+                ("i.lib3", DownloadItemStatus::Queued, 0),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn clear_finished_preserves_active_job_identity_across_index_shifts() {
         let tmp = std::env::temp_dir().join(format!("cl-dl-shift-{}", uuid::Uuid::new_v4()));
         let (mgr, _) = make_test_mgr(&tmp, true);
@@ -2056,6 +2282,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         );
 
         let (job0_id, job1_id, job2_id) = {
@@ -2065,7 +2292,7 @@ mod tests {
             let id2 = st.jobs[2].snap.id.clone();
             st.jobs[0].snap.status = DownloadItemStatus::Completed;
             st.jobs[1].snap.status = DownloadItemStatus::Downloading;
-            st.active_job_id = Some(id1.clone());
+            st.active.insert(id1.clone(), Arc::new(AtomicBool::new(false)));
             (id0, id1, id2)
         };
         let _ = job0_id;

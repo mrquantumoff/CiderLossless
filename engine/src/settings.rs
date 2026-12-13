@@ -64,7 +64,11 @@ pub struct EngineSettings {
     pub download_lyrics: bool,
     /// Whether the user has acknowledged the first-download ToS warning.
     pub download_tos_acknowledged: bool,
+    /// How many tracks download at the same time (1..=MAX_PARALLEL_DOWNLOADS).
+    pub max_parallel_downloads: u8,
 }
+
+pub const MAX_PARALLEL_DOWNLOADS: u8 = 8;
 
 impl Default for EngineSettings {
     fn default() -> Self {
@@ -78,6 +82,7 @@ impl Default for EngineSettings {
             flac_compression_level: 5,
             download_lyrics: true,
             download_tos_acknowledged: false,
+            max_parallel_downloads: 3,
         }
     }
 }
@@ -104,6 +109,7 @@ pub struct SettingsPatch {
     pub flac_compression_level: Option<u8>,
     pub download_lyrics: Option<bool>,
     pub download_tos_acknowledged: Option<bool>,
+    pub max_parallel_downloads: Option<u8>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -199,6 +205,14 @@ impl SettingsStore {
         if let Some(ack) = patch.download_tos_acknowledged {
             next.download_tos_acknowledged = ack;
         }
+        if let Some(n) = patch.max_parallel_downloads {
+            if !(1..=MAX_PARALLEL_DOWNLOADS).contains(&n) {
+                return Err(SettingsError::Invalid(format!(
+                    "Parallel downloads must be between 1 and {MAX_PARALLEL_DOWNLOADS}"
+                )));
+            }
+            next.max_parallel_downloads = n;
+        }
 
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -240,6 +254,11 @@ mod tests {
         assert!(store
             .update(SettingsPatch { download_dir: Some("".into()), ..Default::default() })
             .is_err());
+        for bad in [0, MAX_PARALLEL_DOWNLOADS + 1] {
+            assert!(store
+                .update(SettingsPatch { max_parallel_downloads: Some(bad), ..Default::default() })
+                .is_err());
+        }
         assert!(store
             .update(SettingsPatch { download_dir: Some("relative/folder".into()), ..Default::default() })
             .is_err());
@@ -253,9 +272,11 @@ mod tests {
                 download_format: Some(DownloadFormat::Wav),
                 flac_compression_level: Some(8),
                 download_lyrics: Some(false),
+                max_parallel_downloads: Some(5),
                 ..Default::default()
             })
             .unwrap();
+        assert_eq!(saved.max_parallel_downloads, 5);
         assert_eq!(saved.storefront, "gb");
         assert!(!saved.hi_res);
         assert_eq!(saved.download_dir, dl_target.to_string_lossy());
@@ -289,6 +310,7 @@ mod tests {
         assert_eq!(loaded.flac_compression_level, 5);
         assert!(loaded.download_lyrics);
         assert!(!loaded.download_tos_acknowledged);
+        assert_eq!(loaded.max_parallel_downloads, 3);
         assert!(!loaded.download_dir.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);

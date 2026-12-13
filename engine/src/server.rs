@@ -19,7 +19,7 @@ use tracing::info;
 use crate::apple::catalog::CatalogClient;
 use crate::cache;
 use crate::config::EngineConfig;
-use crate::download::{
+use crate::download::{DownloadLookupItem, DownloadLookupRequest, 
     self, AlbumDownloadRequest, DownloadError, DownloadItemStatus, DownloadManager,
     DownloadSummary, DownloadsPage, EnqueueRequest, FolderPickerError, LibraryDownloadRequest,
     PlaylistDownloadRequest,
@@ -102,6 +102,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/downloads", get(handle_downloads_list))
         .route("/api/v1/downloads/acknowledge-tos", post(handle_downloads_ack_tos))
         .route("/api/v1/downloads/enqueue", post(handle_downloads_enqueue))
+        .route("/api/v1/downloads/lookup", post(handle_downloads_lookup))
         .route("/api/v1/downloads/album", post(handle_downloads_album))
         .route("/api/v1/downloads/playlist", post(handle_downloads_playlist))
         .route("/api/v1/downloads/library", post(handle_downloads_library))
@@ -152,6 +153,7 @@ async fn handle_put_settings(State(state): State<AppState>, Json(patch): Json<Se
     match state.settings.update(patch) {
         Ok(s) => {
             cache::enforce_cache_limit(&state.config.cache_dir, s.max_cache_bytes());
+            state.downloads.wake();
             Json(s).into_response()
         }
         Err(e @ SettingsError::Invalid(_)) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
@@ -348,6 +350,13 @@ async fn handle_downloads_list(
     Query(q): Query<DownloadsQuery>,
 ) -> Json<DownloadsPage> {
     Json(state.downloads.list(q.status, q.offset.unwrap_or(0), q.limit.unwrap_or(100)))
+}
+
+async fn handle_downloads_lookup(
+    State(state): State<AppState>,
+    Json(req): Json<DownloadLookupRequest>,
+) -> Json<Vec<DownloadLookupItem>> {
+    Json(state.downloads.lookup(&req.ids))
 }
 
 async fn handle_downloads_ack_tos(State(state): State<AppState>) -> Response {
