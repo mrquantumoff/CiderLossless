@@ -45,6 +45,7 @@ jobs:
       - name: Package
         run: |
           ./scripts/package-engine.sh dist
+          tar -C plugin/dist -czf dist/cider-lossless-plugin.tar.gz .
           (cd plugin/dist && zip -r ../../dist/cider-lossless-plugin.zip .)
           (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS)
 
@@ -55,5 +56,7 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             --title "$GITHUB_REF_NAME" --generate-notes \
             dist/cider-lossless-engine-linux-x86_64.tar.gz \
+            dist/cider-lossless-plugin.tar.gz \
             dist/cider-lossless-plugin.zip \
+            install.sh \
             dist/SHA256SUMS

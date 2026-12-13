@@ -51,6 +51,26 @@ Copy or symlink `~/git/CiderLossless/plugin/dist` (`plugin.js` and `plugin.yml`)
 - `POST /api/v1/playback/{pause,resume,stop,seek,volume,mute}`
 - `GET /api/v1/playback/status`
 
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mrquantumoff/CiderLossless/main/install.sh | bash
+```
+
+While the repository is private, authenticate both requests with a GitHub token:
+
+```sh
+curl -fsSL -H "Authorization: Bearer $(gh auth token)" \
+  https://raw.githubusercontent.com/mrquantumoff/CiderLossless/main/install.sh \
+  | GITHUB_TOKEN="$(gh auth token)" bash
+```
+
+The installer downloads the latest release, verifies checksums, installs the engine to `~/.local/share/cider-lossless`, fetches Apple's FairPlay libraries, installs the plugin into Cider (native and Flatpak), and starts a `cider-lossless-engine` systemd user service. Pass options after `bash -s --`: `--install-deps`, `--version vX.Y.Z`, `--skip-fairplay`, `--no-service`, `--no-plugin`, `--uninstall`.
+
+## Releases
+
+Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds everything and publishes the engine bundle, plugin, `install.sh` and `SHA256SUMS` as a GitHub release. Every push and PR runs `.github/workflows/ci.yml`.
+
 ## License
 
 BSD-2-Clause, see [LICENSE](LICENSE).
