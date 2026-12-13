@@ -71,6 +71,17 @@ struct ApiSongResp {
 }
 
 #[derive(Deserialize)]
+struct IdList {
+    #[serde(default)]
+    data: Vec<IdOnly>,
+}
+
+#[derive(Deserialize)]
+struct IdOnly {
+    id: String,
+}
+
+#[derive(Deserialize)]
 struct ApiSongData {
     id: String,
     attributes: ApiSongAttributes,
@@ -305,7 +316,29 @@ impl CatalogClient {
         }
     }
 
+    /// Fetches a catalog song. When Apple has retired `song_id` (a re-released album gets
+    /// new IDs while libraries and playlists keep the old one) the lookup 404s; the song is
+    /// then fetched under its current ID, which the returned `SongInfo::id` carries.
     pub async fn fetch_song(
+        &self,
+        storefront: &str,
+        song_id: &str,
+        language: &str,
+        override_token: Option<&str>,
+    ) -> Result<SongInfo, CatalogError> {
+        match self.fetch_song_exact(storefront, song_id, language, override_token).await {
+            Err(CatalogError::ApiStatus(404)) => {
+                let Some(current) = self.equivalent_song_id(storefront, song_id, override_token).await? else {
+                    return Err(CatalogError::ApiStatus(404));
+                };
+                tracing::info!(old = %song_id, new = %current, "Song ID was retired; using its current ID");
+                self.fetch_song_exact(storefront, &current, language, override_token).await
+            }
+            other => other,
+        }
+    }
+
+    async fn fetch_song_exact(
         &self,
         storefront: &str,
         song_id: &str,
@@ -324,6 +357,24 @@ impl CatalogClient {
 
         let parsed: ApiSongResp = resp.json().await?;
         parse_song_resp(parsed, storefront, song_id)
+    }
+
+    /// The storefront's current song for `song_id`, if Apple maps it to a different ID.
+    async fn equivalent_song_id(
+        &self,
+        storefront: &str,
+        song_id: &str,
+        override_token: Option<&str>,
+    ) -> Result<Option<String>, CatalogError> {
+        let url = format!(
+            "https://amp-api.music.apple.com/v1/catalog/{storefront}/songs?filter[equivalents]={song_id}"
+        );
+        let resp = self.authorized_get(&url, override_token, None).await?;
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        let parsed: IdList = resp.json().await?;
+        Ok(parsed.data.into_iter().map(|d| d.id).find(|id| id != song_id))
     }
 
     /// Catalog song IDs for each ISRC (one recording can sit on several albums).

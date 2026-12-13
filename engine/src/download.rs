@@ -891,6 +891,13 @@ impl DownloadManager {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Lets lookups by a retired song ID find the file saved under its current ID.
+    fn alias_in_index(&self, catalog_id: &str, alias: &str) {
+        if let Some((key, entry)) = self.index.get(catalog_id) {
+            self.index.record(&key, Some(alias), entry);
+        }
+    }
+
     fn record_in_index(
         &self,
         job: &DownloadJob,
@@ -1116,7 +1123,16 @@ impl DownloadManager {
             }
         };
 
+        // Apple retired the requested ID (re-released album); continue under the current one.
+        let retired_id = (song.id != track_id).then(|| std::mem::replace(&mut track_id, song.id.clone()));
+        if let Some(old) = retired_id.as_deref() {
+            if !job.overwrite && self.skip_if_indexed(job_id, &[&track_id], Some(old)) {
+                return;
+            }
+        }
+
         self.update_job(job_id, |snap| {
+            snap.track_id = track_id.clone();
             snap.title = Some(song.name.clone());
             snap.artist = Some(song.artist_name.clone());
             snap.album = Some(song.album_name.clone());
@@ -1181,6 +1197,9 @@ impl DownloadManager {
                 .await
             };
             self.record_in_index(&job, &track_id, &song, &out_paths.audio_path, format, variant.sample_rate, variant.bit_depth);
+            if let Some(old) = retired_id.as_deref() {
+                self.alias_in_index(&track_id, old);
+            }
             self.update_job(job_id, |snap| {
                 snap.status = DownloadItemStatus::Skipped;
                 snap.stage = Some("Already downloaded".into());
@@ -1459,6 +1478,9 @@ impl DownloadManager {
             transcode_info.sample_rate,
             transcode_info.bit_depth,
         );
+        if let Some(old) = retired_id.as_deref() {
+            self.alias_in_index(&track_id, old);
+        }
         self.update_job(job_id, |snap| {
             snap.status = DownloadItemStatus::Completed;
             snap.stage = Some("Done".into());
