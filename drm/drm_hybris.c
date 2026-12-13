@@ -835,6 +835,19 @@ const char *hybris_last_error(void)
 
 extern pthread_mutex_t g_fp_call_mutex;
 extern volatile unsigned g_decrypt_epoch;
+extern int recovery_wait_idle(int timeout_ms);
+extern int recovery_refresh_and_wait(int timeout_ms);
+
+#define RECOVERY_WAIT_MS 45000
+
+static void *open_kd_ctx_once(const char *adam, const char *uri, unsigned *epoch)
+{
+    pthread_mutex_lock(&g_fp_call_mutex);
+    if (epoch) *epoch = __atomic_load_n(&g_decrypt_epoch, __ATOMIC_SEQ_CST);
+    void *ctx = aml_open_kd_ctx_guarded(adam, uri);
+    pthread_mutex_unlock(&g_fp_call_mutex);
+    return ctx;
+}
 
 void *hybris_open_kd_ctx_from_uri(const char *adam, const char *uri, unsigned *epoch)
 {
@@ -844,14 +857,15 @@ void *hybris_open_kd_ctx_from_uri(const char *adam, const char *uri, unsigned *e
     }
     if (!adam || !uri) return NULL;
     hybris_commit_thread_stack();
-    if (drm_lib_is_recovery_active()) {
+    if (!recovery_wait_idle(RECOVERY_WAIT_MS)) {
         fprintf(stderr, "[hybris] key context refused: lease recovery in progress\n");
         return NULL;
     }
-    pthread_mutex_lock(&g_fp_call_mutex);
-    if (epoch) *epoch = __atomic_load_n(&g_decrypt_epoch, __ATOMIC_SEQ_CST);
-    void *ctx = aml_open_kd_ctx_guarded(adam, uri);
-    pthread_mutex_unlock(&g_fp_call_mutex);
+    void *ctx = open_kd_ctx_once(adam, uri, epoch);
+    if (!ctx) {
+        fprintf(stderr, "[hybris] key context failed for adam=%s uri=%s; refreshing the lease\n", adam, uri);
+        if (recovery_refresh_and_wait(RECOVERY_WAIT_MS)) ctx = open_kd_ctx_once(adam, uri, epoch);
+    }
     if (!ctx)
         fprintf(stderr, "[hybris] key context failed for adam=%s uri=%s\n", adam, uri);
     else

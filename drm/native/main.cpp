@@ -51,6 +51,7 @@
  */
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -78,6 +79,8 @@ enum class RecoveryState : int {
 };
 
 static std::atomic<RecoveryState> g_recovery_state{RecoveryState::Running};
+/* Finished refresh cycles, successful or not; lets a caller wait for the cycle it asked for. */
+static std::atomic<unsigned> g_refresh_cycles{0};
 
 // Predicate that gates key-context requests while a recovery cycle runs.
 // Returns 1 when the daemon is not in its normal Running state.
@@ -215,6 +218,7 @@ static void recovery_worker()
         // Single-threaded by design: the worker is the only caller of
         // refresh_decrypt_ctx().  No other code path calls it directly.
         aml_refresh_decrypt_ctx_guarded();
+        g_refresh_cycles.fetch_add(1);
 
         // ── Evaluate success ────────────────────────────────────────────────
         // is_preshare_ctx_ready() reads preshareCtx under g_ctx_mutex (main.c).
@@ -245,6 +249,34 @@ static void recovery_worker()
             schedule_recovery(kRetryInternal);
         }
     }
+}
+
+template <typename Done>
+static bool wait_for(int timeout_ms, Done done)
+{
+    for (int waited = 0; !done(); waited += 100) {
+        if (waited >= timeout_ms) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return true;
+}
+
+// Blocks while a refresh is pending or running. 1 once the daemon is back to Running.
+extern "C" int recovery_wait_idle(int timeout_ms)
+{
+    return wait_for(timeout_ms, [] { return g_recovery_state.load() == RecoveryState::Running; }) ? 1 : 0;
+}
+
+// A key open failed inside Apple's code. When a lease goes bad Apple often sends no lease-end event, and every
+// later key open fails with "Invalid CKC" until the process restarts, so the failure itself triggers a refresh.
+// Blocks until a refresh cycle has finished; 1 if the decrypt context came back.
+extern "C" int recovery_refresh_and_wait(int timeout_ms)
+{
+    if (!g_recovery_active.load()) return 0;
+    unsigned before = g_refresh_cycles.load();
+    schedule_recovery(kPlaybackErrSentinel);
+    if (!wait_for(timeout_ms, [before] { return g_refresh_cycles.load() != before; })) return 0;
+    return recovery_wait_idle(0) && is_preshare_ctx_ready();
 }
 
 // Called once leaseMgr and FHinstance are ready (drm_lib_init).

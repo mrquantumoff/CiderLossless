@@ -371,6 +371,7 @@ impl DrmManager {
             ctx: ptr::null_mut(),
             epoch: 0,
             current_uri: String::new(),
+            current_adam: String::new(),
         })
     }
 }
@@ -380,6 +381,7 @@ pub struct HybrisKeySession {
     ctx: *mut c_void,
     epoch: c_uint,
     current_uri: String,
+    current_adam: String,
 }
 
 // Safety: HybrisKeySession is used sequentially per stream and the underlying
@@ -410,6 +412,7 @@ impl FairPlayKeySession for HybrisKeySession {
         self.ctx = ctx;
         self.epoch = epoch;
         self.current_uri = key_uri.to_string();
+        self.current_adam = adam_id.to_string();
         Ok(())
     }
 
@@ -420,7 +423,15 @@ impl FairPlayKeySession for HybrisKeySession {
         if self.ctx.is_null() {
             return Err(DrmError::NotReady);
         }
-        let ret = unsafe { ffi::hybris_backend_decrypt(self.ctx, self.epoch, data.as_mut_ptr(), data.len() as u32) };
+        let mut ret = unsafe { ffi::hybris_backend_decrypt(self.ctx, self.epoch, data.as_mut_ptr(), data.len() as u32) };
+        if ret == ffi::HYBRIS_ERR_STALE_CONTEXT {
+            // A lease refresh freed the context before touching `data`; reopen the same key and decrypt again.
+            let (adam, uri) = (std::mem::take(&mut self.current_adam), std::mem::take(&mut self.current_uri));
+            self.ctx = ptr::null_mut();
+            if self.open_key(&adam, &uri).is_ok() {
+                ret = unsafe { ffi::hybris_backend_decrypt(self.ctx, self.epoch, data.as_mut_ptr(), data.len() as u32) };
+            }
+        }
         match ret {
             0 => Ok(()),
             ffi::HYBRIS_ERR_STALE_CONTEXT => {
