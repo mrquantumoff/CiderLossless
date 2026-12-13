@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  drm-and-engine:
+    name: DRM library + Rust engine
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential xxd libssl-dev libcurl4-openssl-dev libvlc-dev vlc-plugin-base
+
+      - name: Build libdrm_client.so and Android stubs
+        run: make -C drm all
+
+      - name: DRM unit tests
+        run: make -C drm test
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+
+      - name: cargo test
+        working-directory: engine
+        run: cargo test --locked
+
+      - name: cargo build --release
+        working-directory: engine
+        run: cargo build --release --locked
+
+      - name: Package engine bundle
+        run: ./scripts/package-engine.sh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cider-lossless-engine-linux-x86_64
+          path: dist/cider-lossless-engine-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  plugin:
+    name: Cider plugin
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: plugin/package-lock.json
+
+      - name: npm ci
+        working-directory: plugin
+        run: npm ci
+
+      - name: Build plugin
+        working-directory: plugin
+        run: npm run build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cider-lossless-plugin
+          path: plugin/dist/
+          if-no-files-found: error

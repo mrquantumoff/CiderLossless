@@ -1,0 +1,25 @@
+# Rust
+/engine/target/
+
+# DRM build artifacts
+/drm/*.o
+/drm/native/*.o
+/drm/embedded_blobs/
+/drm/libdrm_client.so
+/drm/stubs/out/
+/drm/rootfs/
+
+# Plugin build artifacts
+/plugin/node_modules/
+/plugin/dist/
+/plugin/*.zip
+
+# OS / Editor
+.DS_Store
+*.swp
+.env
+
+# DRM test binaries
+/drm/tests/*_test
+/drm/tests/test_drm_linux
+/drm/build-windows/

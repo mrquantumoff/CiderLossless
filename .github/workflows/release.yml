@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential xxd libssl-dev libcurl4-openssl-dev libvlc-dev vlc-plugin-base
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: plugin/package-lock.json
+
+      - name: Build DRM library
+        run: make -C drm all
+
+      - name: Build engine
+        working-directory: engine
+        run: cargo build --release --locked
+
+      - name: Build plugin
+        working-directory: plugin
+        run: npm ci && npm run build
+
+      - name: Package
+        run: |
+          ./scripts/package-engine.sh dist
+          (cd plugin/dist && zip -r ../../dist/cider-lossless-plugin.zip .)
+          (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS)
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --title "$GITHUB_REF_NAME" --generate-notes \
+            dist/cider-lossless-engine-linux-x86_64.tar.gz \
+            dist/cider-lossless-plugin.zip \
+            dist/SHA256SUMS

@@ -1,0 +1,32 @@
+{
+  "name": "cider-lossless-plugin",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "license": "BSD-2-Clause",
+  "description": "Cider plugin for FairPlay/ALAC lossless playback via CiderLossless Rust engine, with automatic Dolby Atmos routing and live bitrate UI",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc -b && vite build",
+    "preview": "vite preview",
+    "typecheck": "vue-tsc -b"
+  },
+  "dependencies": {
+    "@paralleldrive/cuid2": "^2.2.2",
+    "lodash": "^4.17.21",
+    "pinia": "^3.0.4",
+    "vue": "^3.5.35"
+  },
+  "devDependencies": {
+    "@ciderapp/pluginkit": "github:ciderapp/pluginkit#cider-4",
+    "@types/musickit": "ciderapp/musickit-types",
+    "@types/node": "^20.14.9",
+    "@vitejs/plugin-vue": "^5.2.1",
+    "typescript": "^5.8.0",
+    "vite": "^6.2.0",
+    "vite-plugin-css-injected-by-js": "^3.5.2",
+    "vite-tsconfig-paths": "^5.1.4",
+    "vue-tsc": "^2.2.8",
+    "yaml": "^2.7.0"
+  }
+}

@@ -1,0 +1,331 @@
+use std::ffi::{c_char, c_int, c_void, CString};
+use std::ptr;
+use std::sync::Mutex;
+
+use thiserror::Error;
+
+use crate::cache::StreamReader;
+
+#[repr(C)]
+struct LibVlcInstance {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct LibVlcMedia {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct LibVlcMediaPlayer {
+    _private: [u8; 0],
+}
+
+type LibVlcMediaOpenCb = unsafe extern "C" fn(opaque: *mut c_void, datap: *mut *mut c_void, sizep: *mut u64) -> c_int;
+type LibVlcMediaReadCb = unsafe extern "C" fn(opaque: *mut c_void, buf: *mut u8, len: usize) -> isize;
+type LibVlcMediaSeekCb = unsafe extern "C" fn(opaque: *mut c_void, offset: u64) -> c_int;
+type LibVlcMediaCloseCb = unsafe extern "C" fn(opaque: *mut c_void);
+
+#[allow(dead_code)]
+const LIBVLC_NOTHING_SPECIAL: c_int = 0;
+const LIBVLC_OPENING: c_int = 1;
+const LIBVLC_BUFFERING: c_int = 2;
+const LIBVLC_PLAYING: c_int = 3;
+const LIBVLC_PAUSED: c_int = 4;
+const LIBVLC_STOPPED: c_int = 5;
+const LIBVLC_ENDED: c_int = 6;
+const LIBVLC_ERROR: c_int = 7;
+
+extern "C" {
+    fn libvlc_new(argc: c_int, argv: *const *const c_char) -> *mut LibVlcInstance;
+    fn libvlc_release(instance: *mut LibVlcInstance);
+    fn libvlc_set_user_agent(instance: *mut LibVlcInstance, name: *const c_char, http: *const c_char);
+    fn libvlc_set_app_id(
+        instance: *mut LibVlcInstance,
+        id: *const c_char,
+        version: *const c_char,
+        icon: *const c_char,
+    );
+
+    fn libvlc_media_new_callbacks(
+        instance: *mut LibVlcInstance,
+        open_cb: Option<LibVlcMediaOpenCb>,
+        read_cb: Option<LibVlcMediaReadCb>,
+        seek_cb: Option<LibVlcMediaSeekCb>,
+        close_cb: Option<LibVlcMediaCloseCb>,
+        opaque: *mut c_void,
+    ) -> *mut LibVlcMedia;
+    fn libvlc_media_release(media: *mut LibVlcMedia);
+
+    fn libvlc_media_player_new(instance: *mut LibVlcInstance) -> *mut LibVlcMediaPlayer;
+    fn libvlc_media_player_release(mp: *mut LibVlcMediaPlayer);
+    fn libvlc_media_player_set_media(mp: *mut LibVlcMediaPlayer, media: *mut LibVlcMedia);
+    fn libvlc_media_player_play(mp: *mut LibVlcMediaPlayer) -> c_int;
+    fn libvlc_media_player_set_pause(mp: *mut LibVlcMediaPlayer, do_pause: c_int);
+    fn libvlc_media_player_stop(mp: *mut LibVlcMediaPlayer);
+    fn libvlc_media_player_get_state(mp: *mut LibVlcMediaPlayer) -> c_int;
+    fn libvlc_media_player_get_time(mp: *mut LibVlcMediaPlayer) -> i64;
+    fn libvlc_media_player_set_time(mp: *mut LibVlcMediaPlayer, time_ms: i64);
+    fn libvlc_media_player_get_length(mp: *mut LibVlcMediaPlayer) -> i64;
+
+    fn libvlc_audio_get_volume(mp: *mut LibVlcMediaPlayer) -> c_int;
+    fn libvlc_audio_set_volume(mp: *mut LibVlcMediaPlayer, volume: c_int) -> c_int;
+    fn libvlc_audio_get_mute(mp: *mut LibVlcMediaPlayer) -> c_int;
+    fn libvlc_audio_set_mute(mp: *mut LibVlcMediaPlayer, mute: c_int);
+}
+
+#[derive(Debug, Error)]
+pub enum VlcError {
+    #[error("libvlc_new failed — ensure libvlc is installed")]
+    InitFailed,
+    #[error("libvlc_media_player_new failed")]
+    PlayerFailed,
+    #[error("libvlc_media_new_callbacks failed")]
+    MediaFailed,
+    #[error("libvlc_media_player_play failed (code={0})")]
+    PlayFailed(i32),
+}
+
+struct CallbackBox {
+    reader: StreamReader,
+}
+
+unsafe extern "C" fn vlc_open_cb(opaque: *mut c_void, datap: *mut *mut c_void, sizep: *mut u64) -> c_int {
+    if opaque.is_null() {
+        return -1;
+    }
+    let cb = &mut *(opaque as *mut CallbackBox);
+    *datap = opaque;
+    *sizep = cb.reader.known_size().unwrap_or(u64::MAX);
+    0
+}
+
+unsafe extern "C" fn vlc_read_cb(opaque: *mut c_void, buf: *mut u8, len: usize) -> isize {
+    if opaque.is_null() || buf.is_null() {
+        return -1;
+    }
+    let cb = &mut *(opaque as *mut CallbackBox);
+    let slice = std::slice::from_raw_parts_mut(buf, len);
+    match cb.reader.read_blocking(slice) {
+        Ok(n) => n as isize,
+        Err(_) => -1,
+    }
+}
+
+unsafe extern "C" fn vlc_seek_cb(opaque: *mut c_void, offset: u64) -> c_int {
+    if opaque.is_null() {
+        return -1;
+    }
+    let cb = &mut *(opaque as *mut CallbackBox);
+    match cb.reader.seek_blocking(offset) {
+        Ok(()) => 0,
+        Err(_) => -1,
+    }
+}
+
+unsafe extern "C" fn vlc_close_cb(_opaque: *mut c_void) {
+    // Ownership remains with VlcPlayer::current_cb so stop/drop frees it safely once libvlc joins.
+}
+
+struct VlcInner {
+    inst: *mut LibVlcInstance,
+    mp: *mut LibVlcMediaPlayer,
+    current_cb: Option<Box<CallbackBox>>,
+    volume: i32,
+    muted: bool,
+}
+
+unsafe impl Send for VlcInner {}
+
+pub struct VlcPlayer {
+    inner: Mutex<VlcInner>,
+}
+
+unsafe impl Send for VlcPlayer {}
+unsafe impl Sync for VlcPlayer {}
+
+#[derive(Debug, Clone)]
+pub struct VlcStatus {
+    pub position_ms: i64,
+    #[allow(dead_code)]
+    pub length_ms: i64,
+    pub state: &'static str,
+    pub volume: i32,
+    pub muted: bool,
+}
+
+impl VlcPlayer {
+    pub fn new() -> Result<Self, VlcError> {
+        let arg_novideo = CString::new("--no-video").unwrap();
+        let arg_quiet = CString::new("--quiet").unwrap();
+        let argv = [arg_novideo.as_ptr(), arg_quiet.as_ptr()];
+
+        let inst = unsafe { libvlc_new(argv.len() as c_int, argv.as_ptr()) };
+        if inst.is_null() {
+            return Err(VlcError::InitFailed);
+        }
+
+        let name = CString::new("Cider Lossless").unwrap();
+        let agent = CString::new("CiderLossless/0.1.0").unwrap();
+        let app_id = CString::new("sh.cider.lossless").unwrap();
+        let version = CString::new("0.1.0").unwrap();
+        let icon = CString::new("audio-x-generic").unwrap();
+        unsafe {
+            libvlc_set_user_agent(inst, name.as_ptr(), agent.as_ptr());
+            libvlc_set_app_id(inst, app_id.as_ptr(), version.as_ptr(), icon.as_ptr());
+        }
+
+        let mp = unsafe { libvlc_media_player_new(inst) };
+        if mp.is_null() {
+            unsafe { libvlc_release(inst) };
+            return Err(VlcError::PlayerFailed);
+        }
+
+        Ok(Self {
+            inner: Mutex::new(VlcInner {
+                inst,
+                mp,
+                current_cb: None,
+                volume: 100,
+                muted: false,
+            }),
+        })
+    }
+
+    pub fn load_stream(&self, reader: StreamReader, start_ms: Option<i64>) -> Result<(), VlcError> {
+        let mut inner = self.inner.lock().unwrap();
+        Self::detach_locked(&mut inner);
+
+        let mut cb_box = Box::new(CallbackBox { reader });
+        let opaque = (&mut *cb_box as *mut CallbackBox) as *mut c_void;
+
+        let media = unsafe {
+            libvlc_media_new_callbacks(
+                inner.inst,
+                Some(vlc_open_cb),
+                Some(vlc_read_cb),
+                Some(vlc_seek_cb),
+                Some(vlc_close_cb),
+                opaque,
+            )
+        };
+        if media.is_null() {
+            return Err(VlcError::MediaFailed);
+        }
+
+        unsafe {
+            libvlc_media_player_set_media(inner.mp, media);
+            libvlc_media_release(media);
+            libvlc_audio_set_volume(inner.mp, inner.volume);
+            libvlc_audio_set_mute(inner.mp, if inner.muted { 1 } else { 0 });
+        }
+        inner.current_cb = Some(cb_box);
+
+        let ret = unsafe { libvlc_media_player_play(inner.mp) };
+        if ret != 0 {
+            Self::detach_locked(&mut inner);
+            return Err(VlcError::PlayFailed(ret));
+        }
+
+        if let Some(ms) = start_ms.filter(|&m| m > 0) {
+            unsafe { libvlc_media_player_set_time(inner.mp, ms) };
+        }
+        Ok(())
+    }
+
+    pub fn pause(&self) {
+        let inner = self.inner.lock().unwrap();
+        unsafe { libvlc_media_player_set_pause(inner.mp, 1) };
+    }
+
+    pub fn resume(&self) {
+        let inner = self.inner.lock().unwrap();
+        unsafe { libvlc_media_player_set_pause(inner.mp, 0) };
+    }
+
+    pub fn stop(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        Self::detach_locked(&mut inner);
+    }
+
+    pub fn seek_ms(&self, pos_ms: i64) {
+        if pos_ms < 0 {
+            return;
+        }
+        let inner = self.inner.lock().unwrap();
+        let st = unsafe { libvlc_media_player_get_state(inner.mp) };
+        if st == LIBVLC_PLAYING || st == LIBVLC_PAUSED || st == LIBVLC_BUFFERING {
+            unsafe { libvlc_media_player_set_time(inner.mp, pos_ms) };
+        }
+    }
+
+    pub fn set_volume(&self, volume: i32) {
+        let clamped = volume.clamp(0, 150);
+        let mut inner = self.inner.lock().unwrap();
+        inner.volume = clamped;
+        unsafe { libvlc_audio_set_volume(inner.mp, clamped) };
+    }
+
+    pub fn set_mute(&self, muted: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.muted = muted;
+        unsafe { libvlc_audio_set_mute(inner.mp, if muted { 1 } else { 0 }) };
+    }
+
+    pub fn status(&self) -> VlcStatus {
+        let inner = self.inner.lock().unwrap();
+        let raw_state = unsafe { libvlc_media_player_get_state(inner.mp) };
+        let state = match raw_state {
+            LIBVLC_OPENING | LIBVLC_BUFFERING => "loading",
+            LIBVLC_PLAYING => "playing",
+            LIBVLC_PAUSED => "paused",
+            LIBVLC_STOPPED => "idle",
+            LIBVLC_ENDED => "ended",
+            LIBVLC_ERROR => "error",
+            _ => "idle",
+        };
+        let pos = unsafe { libvlc_media_player_get_time(inner.mp) }.max(0);
+        let len = unsafe { libvlc_media_player_get_length(inner.mp) }.max(0);
+        let vol = if raw_state == LIBVLC_PLAYING || raw_state == LIBVLC_PAUSED {
+            let live = unsafe { libvlc_audio_get_volume(inner.mp) };
+            if live >= 0 { live } else { inner.volume }
+        } else {
+            inner.volume
+        };
+        let muted = if raw_state == LIBVLC_PLAYING || raw_state == LIBVLC_PAUSED {
+            (unsafe { libvlc_audio_get_mute(inner.mp) }) == 1
+        } else {
+            inner.muted
+        };
+
+        VlcStatus {
+            position_ms: pos,
+            length_ms: len,
+            state,
+            volume: vol,
+            muted,
+        }
+    }
+
+    fn detach_locked(inner: &mut VlcInner) {
+        if let Some(ref cb) = inner.current_cb {
+            cb.reader.abort();
+        }
+        unsafe {
+            libvlc_media_player_stop(inner.mp);
+            libvlc_media_player_set_media(inner.mp, ptr::null_mut());
+        }
+        inner.current_cb = None;
+    }
+}
+
+impl Drop for VlcPlayer {
+    fn drop(&mut self) {
+        let mut inner = self.inner.lock().unwrap();
+        Self::detach_locked(&mut inner);
+        unsafe {
+            libvlc_media_player_release(inner.mp);
+            libvlc_release(inner.inst);
+        }
+    }
+}
