@@ -43,6 +43,7 @@ build_hybris() {
     # output in $out, skips the NDK fixture tests, and lets GCC 14+ accept the pointer-type
     # mismatches in windows_hook_table.c (as MSYS2's GCC 16 build of upstream does).
     local script="$src/.cider-build.sh"
+    # shellcheck disable=SC2016 # the ${cflags[@]} below is text in upstream's script, not ours
     sed -e "s#/tmp/hybris-x86_64-build#$out/build#g" \
         -e "s#/tmp/hybris-linker#$out/hybris-linker#g" \
         -e 's/gcc -c "\${cflags\[@\]}" -x c/gcc -c "${cflags[@]}" -fpermissive -x c/' \
