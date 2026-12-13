@@ -4,10 +4,14 @@
 #
 # Builds the libhybris-win loader (libhybris-core.dll, hybris-linker/q.so) from a pinned commit,
 # libdrm_client.dll from drm/, the engine for x86_64-pc-windows-gnu, and the plugin, then bundles
-# VLC's runtime and the MinGW DLLs they import. The installer is made with NSIS in Docker.
+# VLC's runtime and the MinGW DLLs they import into build/windows/stage, and packs that with
+# scripts/pack-windows-installer.sh. With --stage-only it stops after staging (CI packs the stage
+# in another job, since the UCRT MinGW and NSIS live on different distributions).
 #
-# Needs: x86_64-w64-mingw32-gcc/g++ (a UCRT MinGW, as upstream's MSYS2 UCRT64 build uses), gcc,
-# rustup target x86_64-pc-windows-gnu, node/npm, 7z, curl, docker.
+# Needs: x86_64-w64-mingw32-gcc/g++ (a UCRT MinGW, as upstream's MSYS2 UCRT64 build uses; Arch's
+# mingw-w64-gcc is one, Ubuntu's is not), gcc, rustup target x86_64-pc-windows-gnu, node/npm, 7z,
+# curl, file, and makensis or docker.
+# Node 22's npm; newer npm refuses the plugin's git dependency.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -115,7 +119,7 @@ make -C "$root/drm" MINGW_CC="$MINGW-gcc" MINGW_CXX="$MINGW-g++" windows-build >
     CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="$MINGW-gcc" \
     cargo build --release --locked --target x86_64-pc-windows-gnu)
 
-(cd "$root/plugin" && npm ci --silent && npm run build --silent)
+(cd "$root/plugin" && npm ci && npm run build)
 
 stage="$work/stage"
 rm -rf "$stage"
@@ -138,12 +142,8 @@ cp "$vlc/COPYING.txt" "$stage/LICENSE.vlc.txt"
 bundle_mingw_runtime "$stage" "$stage/libdrm_client.dll" "$stage/libhybris-core.dll" \
     "$stage/hybris-linker/q.so" "$stage/cider-lossless-engine.exe"
 
-docker image inspect cider-lossless-nsis > /dev/null 2>&1 ||
-    printf 'FROM ubuntu:24.04\nRUN apt-get update && apt-get install -y --no-install-recommends nsis && rm -rf /var/lib/apt/lists/*\n' |
-    docker build -q -t cider-lossless-nsis - > /dev/null
-
-setup="CiderLossless-$version-windows-x64-setup.exe"
-docker run --rm --user "$(id -u):$(id -g)" \
-    -v "$root/installer/windows:/src:ro" -v "$stage:/stage:ro" -v "$dist:/out" \
-    cider-lossless-nsis makensis -V2 -DVERSION="$version" -DSTAGE=/stage -DOUTFILE="/out/$setup" /src/cider-lossless.nsi
-echo "$dist/$setup"
+if [ "${1:-}" = "--stage-only" ]; then
+    echo "$stage"
+    exit 0
+fi
+"$root/scripts/pack-windows-installer.sh" "$stage" "$version" "$dist"

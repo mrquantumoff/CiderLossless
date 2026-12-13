@@ -8,7 +8,36 @@ permissions:
   contents: write
 
 jobs:
+  windows:
+    # The Windows loader and DRM DLLs must be built with a UCRT MinGW, which Arch ships and
+    # Ubuntu does not. The stage is packed into the installer by the build job, where NSIS is.
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - name: Install build tools
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git mingw-w64-gcc rustup 7zip file
+          rustup default stable
+          rustup target add x86_64-pc-windows-gnu
+
+      - uses: actions/checkout@v4
+
+      # Arch's own npm refuses the plugin's git dependency; use the Node the other jobs use.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build and stage
+        run: ./scripts/build-windows.sh --stage-only
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-stage
+          path: build/windows/stage
+          if-no-files-found: error
+
   build:
+    needs: windows
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -17,7 +46,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential xxd libssl-dev libcurl4-openssl-dev libvlc-dev vlc-plugin-base
+            build-essential xxd libssl-dev libcurl4-openssl-dev libvlc-dev vlc-plugin-base nsis
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -42,12 +71,19 @@ jobs:
         working-directory: plugin
         run: npm ci && npm run build
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-stage
+          path: windows-stage
+
       - name: Package
         run: |
           ./scripts/package-engine.sh dist
           tar -C plugin/dist -czf dist/cider-lossless-plugin.tar.gz .
           (cd plugin/dist && zip -r ../../dist/cider-lossless-plugin.zip .)
-          (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS)
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' engine/Cargo.toml | head -1)"
+          ./scripts/pack-windows-installer.sh windows-stage "$version" dist
+          (cd dist && sha256sum *.tar.gz *.zip *-setup.exe > SHA256SUMS)
 
       - name: Publish GitHub release
         env:
@@ -62,5 +98,6 @@ jobs:
             dist/cider-lossless-engine-linux-x86_64.tar.gz \
             dist/cider-lossless-plugin.tar.gz \
             dist/cider-lossless-plugin.zip \
+            dist/*-windows-x64-setup.exe \
             install.sh \
             dist/SHA256SUMS
