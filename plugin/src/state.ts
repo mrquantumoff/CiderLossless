@@ -44,12 +44,86 @@ export interface LibsFetchStatus {
   message: string | null;
 }
 
+export type DownloadFormat = "flac" | "wav";
+
+export type DownloadItemStatus =
+  | "queued"
+  | "downloading"
+  | "encoding"
+  | "tagging"
+  | "completed"
+  | "skipped"
+  | "failed"
+  | "cancelled";
+
+export type LyricsStatus = "pending" | "downloaded" | "none" | "disabled" | "failed";
+
 export interface EngineSettings {
   storefront: string;
   language: string;
   hi_res: boolean;
   max_cache_mb: number;
+  download_dir: string;
+  download_format: DownloadFormat;
+  flac_compression_level: number;
+  download_lyrics: boolean;
+  download_tos_acknowledged: boolean;
 }
+
+export interface DownloadJobSnapshot {
+  id: string;
+  track_id: string;
+  title: string | null;
+  artist: string | null;
+  album: string | null;
+  status: DownloadItemStatus;
+  stage: string | null;
+  progress_pct: number;
+  bytes_downloaded: number;
+  total_bytes: number | null;
+  format: string | null;
+  sample_rate: number | null;
+  bit_depth: number | null;
+  output_path: string | null;
+  lyrics_status: LyricsStatus;
+  error: string | null;
+}
+
+export interface DownloadSummary {
+  state: "idle" | "scanning" | "downloading" | "paused" | string;
+  paused: boolean;
+  scan_message: string | null;
+  scan_error: string | null;
+  scan_found: number;
+  total: number;
+  queued: number;
+  completed: number;
+  skipped: number;
+  failed: number;
+  cancelled: number;
+  active: DownloadJobSnapshot | null;
+}
+
+export interface DownloadsPage {
+  summary: DownloadSummary;
+  items: DownloadJobSnapshot[];
+  total_items: number;
+}
+
+export const emptyDownloadSummary: DownloadSummary = {
+  state: "idle",
+  paused: false,
+  scan_message: null,
+  scan_error: null,
+  scan_found: 0,
+  total: 0,
+  queued: 0,
+  completed: 0,
+  skipped: 0,
+  failed: 0,
+  cancelled: 0,
+  active: null,
+};
 
 export interface CacheUsage {
   tracks: number;
@@ -145,6 +219,7 @@ export const losslessState = reactive({
   libsFetch: { state: "idle", message: null } as LibsFetchStatus,
   engineSettings: null as EngineSettings | null,
   playback: null as PlaybackSnapshot | null,
+  downloads: { ...emptyDownloadSummary } as DownloadSummary,
   routing: { route: "cider", reason: "Idle" } as RoutingDecision,
   quality: { ...emptyQuality } as DisplayQuality,
   lastBridgeError: null as string | null,

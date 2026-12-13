@@ -1,6 +1,9 @@
 // The one place that touches Cider internals. Everything here was checked against Cider
 // 4.0.x at runtime; keep host lookups in this file so a Cider update breaks one module.
 
+import { v3 } from "@ciderapp/pluginkit";
+import type { EnqueueTrackPayload } from "./engineClient";
+
 type AnyRecord = Record<string, any>;
 
 function ciderApp(): AnyRecord | null {
@@ -133,4 +136,111 @@ export function notify(title: string, subtitle?: string): void {
   } catch {
     // Notifications are best-effort.
   }
+}
+
+export interface CurrentTrackInfo {
+  trackId: string;
+  title: string;
+  artist: string;
+  album: string;
+  albumId: string | null;
+  isLibraryAlbum: boolean;
+}
+
+export function currentTrackInfo(): CurrentTrackInfo | null {
+  const item = appleMusicStore()?.nowPlayingItem as AnyRecord | null;
+  if (!item) return null;
+  const params = item.attributes?.playParams;
+  const id = String(
+    params?.catalogId ?? item.relationships?.catalog?.data?.[0]?.id ?? params?.id ?? item.id ?? ""
+  ).trim();
+  if (!id || id.startsWith("i.")) return null;
+
+  const relAlbum = item.relationships?.albums?.data?.[0];
+  const rawAlbumId = String(relAlbum?.id ?? params?.albumId ?? "").trim();
+  const albumId = rawAlbumId || null;
+  const isLibraryAlbum = Boolean(
+    albumId && (albumId.startsWith("l.") || relAlbum?.type === "library-albums")
+  );
+
+  return {
+    trackId: id,
+    title: String(item.attributes?.name ?? "Unknown Track"),
+    artist: String(item.attributes?.artistName ?? ""),
+    album: String(item.attributes?.albumName ?? ""),
+    albumId,
+    isLibraryAlbum,
+  };
+}
+
+export function extractCatalogTrack(item: AnyRecord): EnqueueTrackPayload | null {
+  if (!item || typeof item !== "object") return null;
+  if (typeof item.type === "string" && item.type.includes("music-video")) return null;
+  const params = item.attributes?.playParams;
+  const relCatalogId = item.relationships?.catalog?.data?.[0]?.id;
+  const directId = item.type === "library-songs" ? undefined : params?.id ?? item.id;
+  const candidate = String(params?.catalogId ?? relCatalogId ?? directId ?? "").trim();
+  if (!candidate || candidate.startsWith("i.")) return null;
+  return {
+    track_id: candidate,
+    title: typeof item.attributes?.name === "string" ? item.attributes.name : undefined,
+    artist: typeof item.attributes?.artistName === "string" ? item.attributes.artistName : undefined,
+    album: typeof item.attributes?.albumName === "string" ? item.attributes.albumName : undefined,
+  };
+}
+
+async function fetchPaginatedV3Tracks(
+  startPath: string,
+  baseParams: Record<string, string | number>,
+  onProgress?: (found: number) => void
+): Promise<EnqueueTrackPayload[]> {
+  const tracks: EnqueueTrackPayload[] = [];
+  const seen = new Set<string>();
+  let offset = 0;
+  const limit = 100;
+
+  while (true) {
+    const resp: any = await v3<any>(startPath, { ...baseParams, limit, offset });
+    const body = resp?.data?.data ? resp.data : resp;
+    const items: AnyRecord[] = Array.isArray(body?.data) ? body.data : [];
+    for (const item of items) {
+      const parsed = extractCatalogTrack(item);
+      if (parsed && !seen.has(parsed.track_id)) {
+        seen.add(parsed.track_id);
+        tracks.push(parsed);
+      }
+    }
+    onProgress?.(tracks.length);
+
+    if (!body?.next || items.length === 0) break;
+    const nextMatch = typeof body.next === "string" ? /[?&]offset=(\d+)/.exec(body.next) : null;
+    if (nextMatch) {
+      const nextOffset = Number(nextMatch[1]);
+      if (!Number.isFinite(nextOffset) || nextOffset <= offset) break;
+      offset = nextOffset;
+    } else {
+      offset += items.length;
+    }
+  }
+
+  return tracks;
+}
+
+export async function fetchLibraryTracksViaCider(
+  onProgress?: (found: number) => void
+): Promise<EnqueueTrackPayload[]> {
+  return fetchPaginatedV3Tracks("/v1/me/library/songs", { include: "catalog" }, onProgress);
+}
+
+export async function fetchResourceTracksViaCider(
+  kind: "album" | "playlist",
+  id: string,
+  isLibrary: boolean,
+  storefront?: string
+): Promise<EnqueueTrackPayload[]> {
+  const sf = storefront || ciderStorefront() || "us";
+  const path = isLibrary
+    ? `/v1/me/library/${kind}s/${encodeURIComponent(id)}/tracks`
+    : `/v1/catalog/${sf}/${kind}s/${encodeURIComponent(id)}/tracks`;
+  return fetchPaginatedV3Tracks(path, isLibrary ? { include: "catalog" } : {});
 }

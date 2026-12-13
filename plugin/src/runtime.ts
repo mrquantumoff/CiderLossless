@@ -10,6 +10,7 @@ export interface PluginRuntime {
   badge: QualityBadge;
   openSettings: () => void;
   openDetails: () => void;
+  openDownloads: () => void;
 }
 
 let runtime: PluginRuntime | null = null;

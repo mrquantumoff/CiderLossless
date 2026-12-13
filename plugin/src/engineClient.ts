@@ -1,5 +1,8 @@
 import {
   CacheUsage,
+  DownloadItemStatus,
+  DownloadsPage,
+  DownloadSummary,
   DrmStatus,
   EngineSettings,
   LibsFetchStatus,
@@ -13,10 +16,35 @@ export interface PlayTrackPayload {
   start_ms?: number;
 }
 
+export interface EnqueueTrackPayload {
+  track_id: string;
+  title?: string;
+  artist?: string;
+  album?: string;
+}
+
+export interface PickFolderResult {
+  cancelled: boolean;
+  path: string | null;
+  settings: EngineSettings | null;
+}
+
+export class EngineError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number,
+    public readonly code?: string
+  ) {
+    super(message);
+    this.name = "EngineError";
+  }
+}
+
 interface StateEvent {
   drm?: DrmStatus;
   playback?: PlaybackSnapshot;
   libs_fetch?: LibsFetchStatus;
+  downloads?: DownloadSummary;
 }
 
 export class EngineClient {
@@ -62,6 +90,7 @@ export class EngineClient {
       if (data.drm) losslessState.drm = data.drm;
       if (data.playback) losslessState.playback = data.playback;
       if (data.libs_fetch) losslessState.libsFetch = data.libs_fetch;
+      if (data.downloads) losslessState.downloads = data.downloads;
       this.onStateUpdate?.();
     });
 
@@ -89,13 +118,15 @@ export class EngineClient {
     });
     if (!resp.ok) {
       let msg = `HTTP ${resp.status}`;
+      let code: string | undefined;
       try {
-        const body = (await resp.json()) as { error?: string };
+        const body = (await resp.json()) as { error?: string; code?: string };
         if (body.error) msg = body.error;
+        if (body.code) code = body.code;
       } catch {
         // keep the status text
       }
-      throw new Error(msg);
+      throw new EngineError(msg, resp.status, code);
     }
     return (await resp.json()) as T;
   }
@@ -110,6 +141,7 @@ export class EngineClient {
       drm: DrmStatus;
       playback: PlaybackSnapshot;
       libs_fetch: LibsFetchStatus;
+      downloads?: DownloadSummary;
       settings: EngineSettings;
     }>("/api/v1/health");
     losslessState.connected = true;
@@ -117,6 +149,7 @@ export class EngineClient {
     losslessState.drm = res.drm;
     losslessState.playback = res.playback;
     losslessState.libsFetch = res.libs_fetch;
+    if (res.downloads) losslessState.downloads = res.downloads;
     losslessState.engineSettings = res.settings;
   }
 
@@ -180,5 +213,122 @@ export class EngineClient {
       method: "PUT",
       body: JSON.stringify({ enabled, target_lufs: targetLufs }),
     });
+  }
+
+  async acknowledgeDownloadTos(): Promise<EngineSettings> {
+    const s = await this.post<EngineSettings>("/api/v1/downloads/acknowledge-tos");
+    losslessState.engineSettings = s;
+    return s;
+  }
+
+  async listDownloads(
+    opts: { status?: DownloadItemStatus; offset?: number; limit?: number } = {}
+  ): Promise<DownloadsPage> {
+    const qs = new URLSearchParams();
+    if (opts.status) qs.set("status", opts.status);
+    if (opts.offset !== undefined) qs.set("offset", String(opts.offset));
+    if (opts.limit !== undefined) qs.set("limit", String(opts.limit));
+    const query = qs.toString();
+    const page = await this.request<DownloadsPage>(`/api/v1/downloads${query ? `?${query}` : ""}`);
+    losslessState.downloads = page.summary;
+    return page;
+  }
+
+  async enqueueDownloads(
+    tracks: EnqueueTrackPayload[],
+    opts: { storefront?: string; overwrite?: boolean; acknowledge_tos?: boolean } = {}
+  ): Promise<DownloadSummary> {
+    const summary = await this.post<DownloadSummary>("/api/v1/downloads/enqueue", {
+      tracks,
+      ...opts,
+    });
+    losslessState.downloads = summary;
+    return summary;
+  }
+
+  async downloadAlbum(
+    albumId: string,
+    opts: { isLibrary?: boolean; storefront?: string; overwrite?: boolean; acknowledge_tos?: boolean } = {}
+  ): Promise<DownloadSummary> {
+    const summary = await this.post<DownloadSummary>("/api/v1/downloads/album", {
+      album_id: albumId,
+      is_library: opts.isLibrary ?? false,
+      storefront: opts.storefront,
+      overwrite: opts.overwrite ?? false,
+      acknowledge_tos: opts.acknowledge_tos ?? false,
+    });
+    losslessState.downloads = summary;
+    return summary;
+  }
+
+  async downloadPlaylist(
+    playlistId: string,
+    opts: { isLibrary?: boolean; storefront?: string; overwrite?: boolean; acknowledge_tos?: boolean } = {}
+  ): Promise<DownloadSummary> {
+    const summary = await this.post<DownloadSummary>("/api/v1/downloads/playlist", {
+      playlist_id: playlistId,
+      is_library: opts.isLibrary ?? false,
+      storefront: opts.storefront,
+      overwrite: opts.overwrite ?? false,
+      acknowledge_tos: opts.acknowledge_tos ?? false,
+    });
+    losslessState.downloads = summary;
+    return summary;
+  }
+
+  async downloadLibrary(
+    opts: { storefront?: string; overwrite?: boolean; acknowledge_tos?: boolean } = {}
+  ): Promise<DownloadSummary> {
+    const summary = await this.post<DownloadSummary>("/api/v1/downloads/library", opts);
+    losslessState.downloads = summary;
+    return summary;
+  }
+
+  async pauseDownloads(): Promise<DownloadSummary> {
+    const summary = await this.post<DownloadSummary>("/api/v1/downloads/pause");
+    losslessState.downloads = summary;
+    return summary;
+  }
+
+  async resumeDownloads(): Promise<DownloadSummary> {
+    const summary = await this.post<DownloadSummary>("/api/v1/downloads/resume");
+    losslessState.downloads = summary;
+    return summary;
+  }
+
+  async cancelAllDownloads(): Promise<DownloadSummary> {
+    const summary = await this.post<DownloadSummary>("/api/v1/downloads/cancel");
+    losslessState.downloads = summary;
+    return summary;
+  }
+
+  async clearFinishedDownloads(): Promise<DownloadSummary> {
+    const summary = await this.post<DownloadSummary>("/api/v1/downloads/clear");
+    losslessState.downloads = summary;
+    return summary;
+  }
+
+  async retryFailedDownloads(id?: string): Promise<DownloadSummary> {
+    const summary = await this.post<DownloadSummary>("/api/v1/downloads/retry", id ? { id } : {});
+    losslessState.downloads = summary;
+    return summary;
+  }
+
+  async cancelDownloadItem(id: string): Promise<DownloadSummary> {
+    const summary = await this.post<DownloadSummary>(
+      `/api/v1/downloads/item/${encodeURIComponent(id)}/cancel`
+    );
+    losslessState.downloads = summary;
+    return summary;
+  }
+
+  async pickDownloadFolder(): Promise<PickFolderResult> {
+    const res = await this.post<PickFolderResult>("/api/v1/downloads/pick-folder");
+    if (res.settings) losslessState.engineSettings = res.settings;
+    return res;
+  }
+
+  async openDownloadFolder(): Promise<void> {
+    await this.post("/api/v1/downloads/open-folder");
   }
 }

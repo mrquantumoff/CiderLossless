@@ -1,12 +1,18 @@
 import { defineCustomElement } from "vue";
 import type { App } from "vue";
 import { createPinia } from "pinia";
-import { addMainMenuEntry, definePluginContext } from "@ciderapp/pluginkit";
+import {
+  addMainMenuEntry,
+  addMediaItemContextMenuEntry,
+  definePluginContext,
+} from "@ciderapp/pluginkit";
 import { openModal } from "./modal";
 
 import PluginConfig from "./plugin.config";
+import DownloadsPanel from "./components/DownloadsPanel.vue";
 import QualityPopover from "./components/QualityPopover.vue";
 import SettingsPanel from "./components/SettingsPanel.vue";
+import { downloadContextItem } from "./downloadActions";
 import { EngineClient } from "./engineClient";
 import { PlaybackBridge } from "./playbackBridge";
 import { QualityBadge } from "./qualityBadge";
@@ -23,6 +29,7 @@ function configureApp(app: App) {
 const CustomElements = {
   "quality-popover": defineCustomElement(QualityPopover, { shadowRoot: false, configureApp }),
   settings: defineCustomElement(SettingsPanel, { shadowRoot: false, configureApp }),
+  downloads: defineCustomElement(DownloadsPanel, { shadowRoot: false, configureApp }),
 };
 
 const { plugin, setupConfig, customElementName } = definePluginContext({
@@ -38,13 +45,21 @@ const { plugin, setupConfig, customElementName } = definePluginContext({
 
     const openSettings = () => openModal(customElementName("settings"));
     const openDetails = () => openModal(customElementName("quality-popover"));
+    const openDownloads = () => openModal(customElementName("downloads"));
 
     const badge = new QualityBadge(openDetails);
     const engine = new EngineClient(cfg.value.engineUrl, () => badge.update());
     const bridge = new PlaybackBridge(engine, () => cfg.value, () => badge.update());
-    setPluginRuntime({ engine, bridge, badge, openSettings, openDetails }, () => cfg.value);
+    setPluginRuntime({ engine, bridge, badge, openSettings, openDetails, openDownloads }, () => cfg.value);
 
     addMainMenuEntry({ label: "Cider Lossless…", onClick: openSettings });
+    addMainMenuEntry({ label: "Cider Lossless Downloads…", onClick: openDownloads });
+    addMediaItemContextMenuEntry({
+      label: "Download Lossless",
+      onClick: (item) => {
+        downloadContextItem(item);
+      },
+    });
 
     // Read-only handle for troubleshooting from Cider's devtools.
     (globalThis as any).__ciderLossless = losslessState;

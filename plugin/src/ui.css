@@ -231,3 +231,92 @@ dialog.clossless-modal::backdrop {
   opacity: 0.45;
   cursor: default;
 }
+.cl-ui .cl-input--grow {
+  flex: 1 1 0;
+  width: auto;
+  max-width: none;
+  min-width: 140px;
+}
+
+/* Downloads, progress bars, filters, and first-download ToS dialog. */
+.cl-ui .cl-tile--warn {
+  background: color-mix(in srgb, #ffb340 12%, var(--st-tile));
+}
+.cl-ui .cl-tos-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 8px;
+}
+.cl-ui .cl-dl-summary-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.cl-ui .cl-dl-active {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 2px;
+}
+.cl-ui .cl-progress {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--textDefault) 12%, var(--st-tile));
+}
+.cl-ui .cl-progress--sub {
+  height: 4px;
+}
+.cl-ui .cl-progress__bar {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--st-accent);
+  transition: width 0.18s ease;
+}
+.cl-ui .cl-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 0;
+}
+.cl-ui .cl-pill {
+  flex: 0 0 auto;
+  height: 26px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--st-btn);
+  color: var(--st-text-2);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s, color 0.15s;
+}
+.cl-ui .cl-pill:hover {
+  background: var(--st-btn-hi);
+  color: var(--st-text);
+}
+.cl-ui .cl-pill.is-active {
+  background: var(--st-accent);
+  color: #fff;
+}
+.cl-ui .cl-dl-list {
+  max-height: 280px;
+  overflow-y: auto;
+}
+.cl-ui .cl-dl-item {
+  align-items: center;
+}
+.cl-ui .cl-dl-item-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.cl-ui .cl-dl-more {
+  justify-content: center;
+}

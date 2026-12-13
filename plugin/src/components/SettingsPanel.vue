@@ -6,6 +6,8 @@ import PluginConfig from "../plugin.config";
 import { AtmosRoutingMode, CacheUsage, formatBytes, losslessState } from "../state";
 import { applyPluginSettings, getPluginRuntime, usePluginConfig } from "../runtime";
 import { ciderNormalization, ciderStorefront } from "../cider";
+import { downloadEntireLibrary } from "../downloadActions";
+import { EngineError } from "../engineClient";
 import { checkForUpdate, INSTALL_COMMAND } from "../updates";
 
 const cfg = usePluginConfig();
@@ -20,6 +22,21 @@ const message = ref("");
 const error = ref("");
 const cache = ref<CacheUsage | null>(null);
 const copied = ref(false);
+const downloadDirInput = ref(state.engineSettings?.download_dir ?? "");
+const downloadDirRef = ref<HTMLInputElement | null>(null);
+const libraryScanMsg = ref("");
+
+const flacLevels = [
+  { value: 0, label: "0 — Fastest" },
+  { value: 1, label: "1" },
+  { value: 2, label: "2" },
+  { value: 3, label: "3" },
+  { value: 4, label: "4" },
+  { value: 5, label: "5 — Balanced" },
+  { value: 6, label: "6" },
+  { value: 7, label: "7" },
+  { value: 8, label: "8 — Smallest" },
+];
 
 const cacheSizes = [512, 1024, 2048, 5120, 10240, 20480, 51200];
 const atmosModes: { value: AtmosRoutingMode; label: string; desc: string }[] = [
@@ -97,6 +114,12 @@ function setEngine(patch: Record<string, unknown>) {
   });
 }
 
+function setDownloadSetting(patch: Record<string, unknown>) {
+  run(async () => {
+    await engine()?.updateSettings(patch);
+  });
+}
+
 async function refreshCache() {
   try {
     cache.value = (await engine()?.cacheUsage()) ?? null;
@@ -109,6 +132,64 @@ const clearCache = () =>
   run(async () => {
     cache.value = (await engine()?.clearCache()) ?? null;
   }, "Cache cleared.");
+
+const downloadDirDirty = computed(
+  () =>
+    !!state.engineSettings &&
+    downloadDirInput.value.trim() !== "" &&
+    downloadDirInput.value.trim() !== state.engineSettings.download_dir
+);
+
+const saveDownloadDir = () =>
+  run(async () => {
+    const val = downloadDirInput.value.trim();
+    if (!val) return;
+    const s = await engine()?.updateSettings({ download_dir: val });
+    if (s) downloadDirInput.value = s.download_dir;
+  }, "Download folder saved.");
+
+const browseDownloadDir = () =>
+  run(async () => {
+    try {
+      const res = await engine()?.pickDownloadFolder();
+      if (res && !res.cancelled && res.path) {
+        downloadDirInput.value = res.path;
+        message.value = "Download folder updated.";
+      }
+    } catch (e) {
+      if (e instanceof EngineError && e.code === "picker_unavailable") {
+        downloadDirRef.value?.focus();
+      }
+      throw e;
+    }
+  });
+
+const openDownloadDir = () => run(() => engine()!.openDownloadFolder());
+
+const startLibraryDownload = () =>
+  run(async () => {
+    libraryScanMsg.value = "";
+    try {
+      const started = await downloadEntireLibrary((msg) => {
+        libraryScanMsg.value = msg;
+      });
+      if (started) {
+        message.value = "Library download started. Open Downloads to track progress.";
+      }
+    } finally {
+      libraryScanMsg.value = "";
+    }
+  });
+
+const openDownloads = () => getPluginRuntime()?.openDownloads();
+
+watch(
+  () => state.engineSettings?.download_dir,
+  (dir) => {
+    if (typeof dir === "string") downloadDirInput.value = dir;
+  },
+  { immediate: true }
+);
 
 async function copyInstallCommand() {
   await navigator.clipboard.writeText(INSTALL_COMMAND);
@@ -327,6 +408,102 @@ onMounted(() => {
             :disabled="!cfg.showQualityBadge"
             @update:model-value="cfg.showFormatInfo = $event"
           />
+        </div>
+      </div>
+
+      <div class="st-head">Downloads</div>
+      <div class="st-group">
+        <div class="st-tile cl-tile--stack">
+          <div class="st-text">
+            <div class="st-title">Download folder</div>
+            <div class="st-desc">Organized as Artist / Album / Track, with .lrc lyrics beside each file.</div>
+          </div>
+          <div class="cl-inline">
+            <input
+              ref="downloadDirRef"
+              v-model="downloadDirInput"
+              class="cl-input cl-input--grow"
+              type="text"
+              spellcheck="false"
+              placeholder="~/Music/CiderLossless"
+              :disabled="!state.engineSettings || busy"
+              @keydown.enter.prevent="saveDownloadDir"
+            />
+            <button v-if="downloadDirDirty" class="cl-btn cl-btn--primary" :disabled="busy" @click="saveDownloadDir">
+              Save
+            </button>
+            <button class="cl-btn" :disabled="!state.engineSettings || busy" @click="browseDownloadDir">Browse…</button>
+            <button class="cl-btn" :disabled="!state.engineSettings || busy" @click="openDownloadDir">Open</button>
+          </div>
+        </div>
+        <div class="st-tile">
+          <div class="st-text">
+            <div class="st-title">Audio format</div>
+            <div class="st-desc">Store downloaded lossless tracks as compressed FLAC or uncompressed WAV.</div>
+          </div>
+          <select
+            class="cl-select"
+            aria-label="Download audio format"
+            :value="state.engineSettings?.download_format ?? 'flac'"
+            :disabled="!state.engineSettings || busy"
+            @change="setDownloadSetting({ download_format: ($event.target as HTMLSelectElement).value })"
+          >
+            <option value="flac">FLAC (Lossless compressed)</option>
+            <option value="wav">WAV (Uncompressed PCM)</option>
+          </select>
+        </div>
+        <div class="st-tile">
+          <div class="st-text">
+            <div class="st-title">FLAC compression level</div>
+            <div class="st-desc">0 is fastest; 8 gives the smallest files (same lossless audio).</div>
+          </div>
+          <select
+            class="cl-select"
+            aria-label="FLAC compression level"
+            :value="state.engineSettings?.flac_compression_level ?? 5"
+            :disabled="!state.engineSettings || busy || state.engineSettings.download_format === 'wav'"
+            @change="setDownloadSetting({ flac_compression_level: Number(($event.target as HTMLSelectElement).value) })"
+          >
+            <option v-for="lvl in flacLevels" :key="lvl.value" :value="lvl.value">{{ lvl.label }}</option>
+          </select>
+        </div>
+        <div class="st-tile">
+          <div class="st-text">
+            <div class="st-title">Download lyrics</div>
+            <div class="st-desc">Save synced .lrc lyrics beside each track and embed them in audio tags.</div>
+          </div>
+          <StSwitch
+            label="Download lyrics"
+            :model-value="state.engineSettings?.download_lyrics ?? true"
+            :disabled="!state.engineSettings || busy"
+            @update:model-value="setDownloadSetting({ download_lyrics: $event })"
+          />
+        </div>
+        <div class="st-tile cl-tile--accent">
+          <div class="st-text">
+            <div class="st-title">Download entire library</div>
+            <div class="st-desc">
+              {{
+                libraryScanMsg ||
+                state.downloads.scan_message ||
+                (state.downloads.total
+                  ? `${state.downloads.completed}/${state.downloads.total} completed (${state.downloads.queued} queued)`
+                  : "Queue every Apple Music song in your library for offline FLAC/WAV download.")
+              }}
+            </div>
+          </div>
+          <div class="cl-inline">
+            <button class="cl-btn" :disabled="!state.connected" @click="openDownloads">
+              {{ state.downloads.queued || state.downloads.active ? `Downloads (${state.downloads.queued + (state.downloads.active ? 1 : 0)})` : "Downloads…" }}
+            </button>
+            <button
+              class="cl-btn cl-btn--primary"
+              :disabled="!state.connected || !state.drm.fairplay_ready || busy || state.downloads.state === 'scanning'"
+              @click="startLibraryDownload"
+            >
+              {{ state.downloads.state === "scanning" || libraryScanMsg ? "Scanning…" : "Download Entire Library" }}
+            </button>
+          </div>
         </div>
       </div>
 
