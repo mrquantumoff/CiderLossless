@@ -1,12 +1,15 @@
-import { EngineClient } from "./engineClient";
-import { PlaybackBridge } from "./playbackBridge";
+import { saveConfig } from "@ciderapp/pluginkit";
+import type { EngineClient } from "./engineClient";
+import type { PlaybackBridge } from "./playbackBridge";
+import type { QualityBadge } from "./qualityBadge";
 import { defaultSettings, PluginSettings } from "./state";
-import { PlayerUiBadge } from "./uiBadge";
 
 export interface PluginRuntime {
   engine: EngineClient;
   bridge: PlaybackBridge;
-  badge: PlayerUiBadge;
+  badge: QualityBadge;
+  openSettings: () => void;
+  openDetails: () => void;
 }
 
 let runtime: PluginRuntime | null = null;
@@ -23,4 +26,14 @@ export function getPluginRuntime(): PluginRuntime | null {
 
 export function usePluginConfig(): PluginSettings {
   return configGetter ? configGetter() : defaultSettings;
+}
+
+/** Persists plugin settings and applies them to the running bridge, badge and engine client. */
+export function applyPluginSettings() {
+  saveConfig();
+  const cfg = usePluginConfig();
+  if (!runtime) return;
+  runtime.engine.setBaseUrl(cfg.engineUrl);
+  runtime.badge.setEnabled(cfg.showQualityBadge);
+  runtime.bridge.reevaluate();
 }

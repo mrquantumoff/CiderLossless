@@ -1,11 +1,22 @@
-import { DrmStatus, losslessState, PlaybackSnapshot } from "./state";
+import {
+  CacheUsage,
+  DrmStatus,
+  EngineSettings,
+  LibsFetchStatus,
+  losslessState,
+  PlaybackSnapshot,
+} from "./state";
 
 export interface PlayTrackPayload {
   track_id: string;
   storefront?: string;
-  language?: string;
-  hi_res?: boolean;
   start_ms?: number;
+}
+
+interface StateEvent {
+  drm?: DrmStatus;
+  playback?: PlaybackSnapshot;
+  libs_fetch?: LibsFetchStatus;
 }
 
 export class EngineClient {
@@ -21,56 +32,45 @@ export class EngineClient {
 
   setBaseUrl(url: string) {
     const normalized = url.replace(/\/+$/, "");
-    if (normalized !== this.baseUrl) {
-      this.baseUrl = normalized;
-      this.disconnectEvents();
-      this.connectEvents();
-    }
+    if (normalized === this.baseUrl) return;
+    this.baseUrl = normalized;
+    this.connectEvents();
   }
 
-  getBaseUrl(): string {
-    return this.baseUrl;
-  }
-
+  /**
+   * The event stream doubles as Cider's presence signal: the engine stops playback
+   * a few seconds after the last stream closes, so music ends when Cider quits.
+   */
   connectEvents() {
     this.disconnectEvents();
-    try {
-      const es = new EventSource(`${this.baseUrl}/api/v1/events`);
-      this.eventSource = es;
+    const es = new EventSource(`${this.baseUrl}/api/v1/events`);
+    this.eventSource = es;
 
-      es.addEventListener("open", () => {
-        losslessState.connected = true;
-      });
+    es.addEventListener("open", () => {
+      losslessState.connected = true;
+      this.refreshInfo().catch(() => {});
+    });
 
-      es.addEventListener("state", (evt: MessageEvent) => {
-        try {
-          const data = JSON.parse(evt.data) as {
-            drm?: DrmStatus;
-            playback?: PlaybackSnapshot;
-          };
-          losslessState.connected = true;
-          if (data.drm) {
-            losslessState.drm = data.drm;
-          }
-          if (data.playback) {
-            losslessState.playback = data.playback;
-          }
-          this.onStateUpdate?.();
-        } catch {
-          // ignore malformed SSE event
-        }
-      });
+    es.addEventListener("state", (evt: MessageEvent) => {
+      let data: StateEvent;
+      try {
+        data = JSON.parse(evt.data);
+      } catch {
+        return;
+      }
+      losslessState.connected = true;
+      if (data.drm) losslessState.drm = data.drm;
+      if (data.playback) losslessState.playback = data.playback;
+      if (data.libs_fetch) losslessState.libsFetch = data.libs_fetch;
+      this.onStateUpdate?.();
+    });
 
-      es.addEventListener("error", () => {
-        losslessState.connected = false;
-        this.disconnectEvents();
-        this.reconnectTimer = window.setTimeout(() => {
-          this.connectEvents();
-        }, 3000);
-      });
-    } catch {
+    es.addEventListener("error", () => {
       losslessState.connected = false;
-    }
+      this.disconnectEvents();
+      this.reconnectTimer = window.setTimeout(() => this.connectEvents(), 3000);
+      this.onStateUpdate?.();
+    });
   }
 
   disconnectEvents() {
@@ -78,19 +78,14 @@ export class EngineClient {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.eventSource) {
-      this.eventSource.close();
-      this.eventSource = null;
-    }
+    this.eventSource?.close();
+    this.eventSource = null;
   }
 
   private async request<T>(path: string, init?: RequestInit): Promise<T> {
     const resp = await fetch(`${this.baseUrl}${path}`, {
       ...init,
-      headers: {
-        "Content-Type": "application/json",
-        ...(init?.headers ?? {}),
-      },
+      headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
     });
     if (!resp.ok) {
       let msg = `HTTP ${resp.status}`;
@@ -98,97 +93,92 @@ export class EngineClient {
         const body = (await resp.json()) as { error?: string };
         if (body.error) msg = body.error;
       } catch {
-        // fallback to status
+        // keep the status text
       }
       throw new Error(msg);
     }
     return (await resp.json()) as T;
   }
 
-  async health(): Promise<{
-    engine: string;
-    version: string;
-    drm: DrmStatus;
-    playback: PlaybackSnapshot;
-  }> {
+  private post<T>(path: string, body?: unknown): Promise<T> {
+    return this.request<T>(path, { method: "POST", body: body === undefined ? undefined : JSON.stringify(body) });
+  }
+
+  async refreshInfo(): Promise<void> {
     const res = await this.request<{
-      engine: string;
       version: string;
       drm: DrmStatus;
       playback: PlaybackSnapshot;
+      libs_fetch: LibsFetchStatus;
+      settings: EngineSettings;
     }>("/api/v1/health");
     losslessState.connected = true;
     losslessState.engineVersion = res.version;
     losslessState.drm = res.drm;
     losslessState.playback = res.playback;
-    return res;
+    losslessState.libsFetch = res.libs_fetch;
+    losslessState.engineSettings = res.settings;
   }
 
-  async login(username: string, password: string): Promise<DrmStatus> {
-    const drm = await this.request<DrmStatus>("/api/v1/drm/login", {
-      method: "POST",
-      body: JSON.stringify({ username, password }),
-    });
-    losslessState.drm = drm;
-    return drm;
+  async login(username: string, password: string): Promise<void> {
+    losslessState.drm = await this.post<DrmStatus>("/api/v1/drm/login", { username, password });
   }
 
-  async submitChallenge(answer: string): Promise<DrmStatus> {
-    const drm = await this.request<DrmStatus>("/api/v1/drm/challenge", {
-      method: "POST",
-      body: JSON.stringify({ answer }),
-    });
-    losslessState.drm = drm;
-    return drm;
+  async submitChallenge(answer: string): Promise<void> {
+    losslessState.drm = await this.post<DrmStatus>("/api/v1/drm/challenge", { answer });
   }
 
-  async logout(): Promise<DrmStatus> {
-    const drm = await this.request<DrmStatus>("/api/v1/drm/logout", {
-      method: "POST",
-    });
-    losslessState.drm = drm;
-    return drm;
+  async logout(): Promise<void> {
+    losslessState.drm = await this.post<DrmStatus>("/api/v1/drm/logout");
   }
 
-  async playTrack(payload: PlayTrackPayload): Promise<PlaybackSnapshot> {
-    const snap = await this.request<PlaybackSnapshot>("/api/v1/playback/play", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
-    losslessState.playback = snap;
-    return snap;
+  async fetchLibs(): Promise<void> {
+    losslessState.libsFetch = await this.post<LibsFetchStatus>("/api/v1/drm/fetch-libs");
+  }
+
+  async updateSettings(patch: Partial<EngineSettings>): Promise<EngineSettings> {
+    const s = await this.request<EngineSettings>("/api/v1/settings", { method: "PUT", body: JSON.stringify(patch) });
+    losslessState.engineSettings = s;
+    return s;
+  }
+
+  cacheUsage(): Promise<CacheUsage> {
+    return this.request<CacheUsage>("/api/v1/cache");
+  }
+
+  clearCache(): Promise<CacheUsage> {
+    return this.post<CacheUsage>("/api/v1/cache/clear");
+  }
+
+  async playTrack(payload: PlayTrackPayload): Promise<void> {
+    losslessState.playback = await this.post<PlaybackSnapshot>("/api/v1/playback/play", payload);
   }
 
   async pause(): Promise<void> {
-    await this.request("/api/v1/playback/pause", { method: "POST" });
+    await this.post("/api/v1/playback/pause");
   }
 
   async resume(): Promise<void> {
-    await this.request("/api/v1/playback/resume", { method: "POST" });
+    await this.post("/api/v1/playback/resume");
   }
 
   async stop(): Promise<void> {
-    await this.request("/api/v1/playback/stop", { method: "POST" });
+    await this.post("/api/v1/playback/stop");
   }
 
   async seek(positionMs: number): Promise<void> {
-    await this.request("/api/v1/playback/seek", {
-      method: "POST",
-      body: JSON.stringify({ position_ms: Math.max(0, Math.round(positionMs)) }),
-    });
+    await this.post("/api/v1/playback/seek", { position_ms: Math.max(0, Math.round(positionMs)) });
   }
 
+  /** `volume` is Cider's effective linear volume, 0–1. */
   async setVolume(volume: number): Promise<void> {
-    await this.request("/api/v1/playback/volume", {
-      method: "POST",
-      body: JSON.stringify({ volume: Math.max(0, Math.min(100, Math.round(volume))) }),
-    });
+    await this.post("/api/v1/playback/volume", { volume });
   }
 
-  async setMute(muted: boolean): Promise<void> {
-    await this.request("/api/v1/playback/mute", {
-      method: "POST",
-      body: JSON.stringify({ muted }),
+  async setNormalization(enabled: boolean, targetLufs: number): Promise<void> {
+    await this.request("/api/v1/playback/normalization", {
+      method: "PUT",
+      body: JSON.stringify({ enabled, target_lufs: targetLufs }),
     });
   }
 }

@@ -6,13 +6,20 @@ export type AtmosRoutingMode =
   | "force-lossless"
   | "force-cider";
 
+/** Plugin-only preferences, stored by Cider. Engine settings live in the engine. */
 export interface PluginSettings {
   engineUrl: string;
-  storefront: string;
-  hiRes: boolean;
   atmosMode: AtmosRoutingMode;
-  showPlayerBadge: boolean;
+  showQualityBadge: boolean;
+  checkForUpdates: boolean;
 }
+
+export const defaultSettings: PluginSettings = {
+  engineUrl: "http://127.0.0.1:10769",
+  atmosMode: "auto",
+  showQualityBadge: true,
+  checkForUpdates: true,
+};
 
 export interface PendingChallenge {
   kind: string;
@@ -27,6 +34,24 @@ export interface DrmStatus {
   account_hint: string | null;
   last_error: string | null;
   pending_challenge: PendingChallenge | null;
+}
+
+export interface LibsFetchStatus {
+  state: "idle" | "running" | "done" | "failed";
+  message: string | null;
+}
+
+export interface EngineSettings {
+  storefront: string;
+  language: string;
+  hi_res: boolean;
+  max_cache_mb: number;
+}
+
+export interface CacheUsage {
+  tracks: number;
+  bytes: number;
+  max_bytes: number;
 }
 
 export interface AudioFormatInfo {
@@ -54,37 +79,43 @@ export interface PlaybackSnapshot {
   muted: boolean;
   format: AudioFormatInfo | null;
   error: string | null;
+  normalization: { enabled: boolean; target_lufs: number; gain_db: number | null };
+  sampled_at_ms: number;
 }
 
 export interface RoutingDecision {
   route: "lossless" | "cider";
   reason: string;
-  atmosEnabled: boolean;
-  trackHasAtmos: boolean;
 }
 
+/** What the quality badge and details popover show. */
 export interface DisplayQuality {
-  source: "lossless" | "cider-atmos" | "cider-aac" | "idle";
-  badgeLabel: string;
-  detailLine: string;
-  codec: string;
-  tier: string;
+  kind: "hi-res" | "lossless" | "atmos" | "aac" | "none";
+  label: string;
+  /** e.g. "ALAC · 24-bit · 96 kHz · 4,212 kbps" */
+  detail: string;
+  source: "engine" | "cider";
+  codec: string | null;
   sampleRateHz: number | null;
   bitDepth: number | null;
   bitrateKbps: number | null;
   channels: number | null;
-  isHiRes: boolean;
-  isAtmos: boolean;
   isAppleDigitalMaster: boolean;
   cached: boolean;
 }
 
-export const defaultSettings: PluginSettings = {
-  engineUrl: "http://127.0.0.1:10769",
-  storefront: "us",
-  hiRes: true,
-  atmosMode: "auto",
-  showPlayerBadge: true,
+export const emptyQuality: DisplayQuality = {
+  kind: "none",
+  label: "",
+  detail: "",
+  source: "cider",
+  codec: null,
+  sampleRateHz: null,
+  bitDepth: null,
+  bitrateKbps: null,
+  channels: null,
+  isAppleDigitalMaster: false,
+  cached: false,
 };
 
 export const losslessState = reactive({
@@ -98,42 +129,13 @@ export const losslessState = reactive({
     last_error: null,
     pending_challenge: null,
   } as DrmStatus,
-  playback: {
-    state: "idle",
-    track_id: null,
-    title: null,
-    artist: null,
-    album: null,
-    artwork_url: null,
-    duration_ms: 0,
-    position_ms: 0,
-    volume: 100,
-    muted: false,
-    format: null,
-    error: null,
-  } as PlaybackSnapshot,
-  routing: {
-    route: "cider",
-    reason: "Idle",
-    atmosEnabled: false,
-    trackHasAtmos: false,
-  } as RoutingDecision,
-  quality: {
-    source: "idle",
-    badgeLabel: "LOSSLESS",
-    detailLine: "Waiting for playback",
-    codec: "",
-    tier: "",
-    sampleRateHz: null,
-    bitDepth: null,
-    bitrateKbps: null,
-    channels: null,
-    isHiRes: false,
-    isAtmos: false,
-    isAppleDigitalMaster: false,
-    cached: false,
-  } as DisplayQuality,
+  libsFetch: { state: "idle", message: null } as LibsFetchStatus,
+  engineSettings: null as EngineSettings | null,
+  playback: null as PlaybackSnapshot | null,
+  routing: { route: "cider", reason: "Idle" } as RoutingDecision,
+  quality: { ...emptyQuality } as DisplayQuality,
   lastBridgeError: null as string | null,
+  update: null as { version: string; url: string } | null,
 });
 
 export function formatSampleRate(hz: number | null): string {
@@ -145,4 +147,10 @@ export function formatSampleRate(hz: number | null): string {
 export function formatBitrate(kbps: number | null): string {
   if (!kbps || kbps <= 0) return "";
   return `${kbps.toLocaleString()} kbps`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(0)} MB`;
+  return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 }

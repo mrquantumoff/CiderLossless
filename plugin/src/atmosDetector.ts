@@ -1,126 +1,26 @@
-import { useCider, useCiderAudio } from "@ciderapp/pluginkit";
-import { AtmosRoutingMode, RoutingDecision } from "./state";
+import { isCiderAtmosEnabled } from "./cider";
+import { AtmosRoutingMode, losslessState, RoutingDecision } from "./state";
 
-/**
- * Inspects Cider's config and CiderAudio runtime to determine whether Dolby Atmos /
- * Spatial Audio playback is currently enabled in Cider.
- */
-export function isCiderAtmosEnabled(): boolean {
-  try {
-    const cider = useCider() as any;
-    const cfg = cider?.config;
-
-    // Check known Cider 2/3/4 config paths for Atmos / Spatial Audio
-    const candidates: unknown[] = [
-      cfg?.audio?.dolbyAtmos,
-      cfg?.audio?.atmos,
-      cfg?.audio?.spatialAudio,
-      cfg?.audio?.spatial,
-      cfg?.audio?.atmosEnabled,
-      cfg?.playback?.dolbyAtmos,
-      cfg?.playback?.atmos,
-      cfg?.playback?.spatialAudio,
-      cfg?.general?.dolbyAtmos,
-      cfg?.general?.atmos,
-      cfg?.audioLabs?.spatial,
-      cfg?.audioLabs?.dolbyAtmos,
-      cfg?.audioLabs?.atmos,
-    ];
-
-    for (const val of candidates) {
-      if (val === true) return true;
-      if (typeof val === "string") {
-        const lower = val.toLowerCase();
-        if (lower === "on" || lower === "always" || lower === "auto" || lower === "atmos" || lower === "enabled") {
-          return true;
-        }
-      }
-    }
-
-    // Check Cider's Pinia appleMusicStore / audioStore if exposed
-    const store = (globalThis as any)?.__PLUGINSYS__?.Stores?.appleMusicStore;
-    if (store?.atmosEnabled === true || store?.dolbyAtmos === true || store?.spatialAudio === true) {
-      return true;
-    }
-
-    // Check CiderAudio AudioLabs spatializer state
-    const audio = useCiderAudio() as any;
-    if (audio?.atmosEnabled === true || audio?.spatialEnabled === true) {
-      return true;
-    }
-  } catch {
-    // Host not initialized yet
-  }
-
-  return false;
-}
-
-/**
- * Checks whether the current Apple Music media item advertises Dolby Atmos
- * in its `attributes.audioTraits`.
- */
 export function doesTrackHaveAtmos(item: any): boolean {
-  const traits: unknown = item?.attributes?.audioTraits ?? item?.audioTraits;
-  if (!Array.isArray(traits)) return false;
-  return traits.some(
-    (t) => typeof t === "string" && (t.toLowerCase() === "atmos" || t.toLowerCase() === "spatial")
-  );
+  const traits: unknown = item?.attributes?.audioTraits;
+  return Array.isArray(traits) && traits.some((t) => t === "atmos" || t === "spatial");
 }
 
-/**
- * Decides whether to route playback to Cider (for Dolby Atmos) or to the
- * local Rust Lossless engine (for ALAC).
- */
-export function decidePlaybackRoute(
-  item: any,
-  mode: AtmosRoutingMode,
-  engineReady: boolean
-): RoutingDecision {
+function trackHasLossless(item: any): boolean {
+  const traits: unknown = item?.attributes?.audioTraits;
+  return Array.isArray(traits) && traits.some((t) => t === "lossless" || t === "hi-res-lossless");
+}
+
+/** Atmos tracks go to Cider when Cider's Atmos is on; everything lossless goes to the engine. */
+export function decidePlaybackRoute(item: any, mode: AtmosRoutingMode): RoutingDecision {
   const atmosEnabled = isCiderAtmosEnabled();
-  const trackHasAtmos = doesTrackHaveAtmos(item);
+  const cider = (reason: string): RoutingDecision => ({ route: "cider", reason });
 
-  if (mode === "force-cider") {
-    return {
-      route: "cider",
-      reason: "Forced Cider playback in settings",
-      atmosEnabled,
-      trackHasAtmos,
-    };
-  }
-
-  if (mode === "always-cider-when-atmos-on" && atmosEnabled) {
-    return {
-      route: "cider",
-      reason: "Cider Atmos is enabled",
-      atmosEnabled,
-      trackHasAtmos,
-    };
-  }
-
-  if (mode === "auto" && atmosEnabled && trackHasAtmos) {
-    return {
-      route: "cider",
-      reason: "Cider Atmos is enabled and track supports Dolby Atmos",
-      atmosEnabled,
-      trackHasAtmos,
-    };
-  }
-
-  if (!engineReady) {
-    return {
-      route: "cider",
-      reason: "Lossless engine not ready (offline or FairPlay signed out)",
-      atmosEnabled,
-      trackHasAtmos,
-    };
-  }
-
-  return {
-    route: "lossless",
-    reason: atmosEnabled
-      ? "Cider Atmos is enabled, but track has no Atmos mix — playing ALAC Lossless"
-      : "Playing ALAC Lossless via Rust engine",
-    atmosEnabled,
-    trackHasAtmos,
-  };
+  if (mode === "force-cider") return cider("Lossless engine is turned off in settings");
+  if (mode === "always-cider-when-atmos-on" && atmosEnabled) return cider("Cider's Dolby Atmos is on");
+  if (mode === "auto" && atmosEnabled && doesTrackHaveAtmos(item)) return cider("Dolby Atmos track with Atmos on in Cider");
+  if (!trackHasLossless(item)) return cider("This track has no lossless version");
+  if (!losslessState.connected) return cider("Lossless engine is not running");
+  if (!losslessState.drm.fairplay_ready) return cider("Sign in to the lossless engine to play ALAC");
+  return { route: "lossless", reason: "Playing ALAC through the lossless engine" };
 }
