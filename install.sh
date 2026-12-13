@@ -163,14 +163,14 @@ asset_url() {
 }
 
 installed=$(cat "$INSTALL_DIR/VERSION" 2>/dev/null || true)
-plugin_current() {
+plugin_present() {
     local d
     while read -r d; do
         [ -n "$d" ] || continue
-        grep -q "^version: \"\?${tag#v}\"\?$" "$d/$PLUGIN_ID/plugin.yml" 2>/dev/null || return 1
+        [ -f "$d/$PLUGIN_ID/plugin.js" ] || return 1
     done < <(cider_plugin_dirs)
 }
-if [ "$installed" = "$tag" ] && [ "$FORCE" = 0 ] && { [ "$NO_PLUGIN" = 1 ] || plugin_current; }; then
+if [ "$installed" = "$tag" ] && [ "$FORCE" = 0 ] && { [ "$NO_PLUGIN" = 1 ] || plugin_present; }; then
     echo "CiderLossless $tag is already installed and up to date (use --force to reinstall)."
     exit 0
 fi
