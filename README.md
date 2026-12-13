@@ -12,9 +12,12 @@ A custom Rust clone of [Adam-desktop](https://github.com/silentone12725/Adam-des
    - Streams decrypted fragments progressively to a local disk cache (`src/cache.rs`) and plays them natively through `libVLC` (`src/vlc.rs`).
    - Exposes a local HTTP + SSE API on `http://127.0.0.1:10769` (`src/server.rs`) with live codec, bit depth, sample rate, and measured bitrate (kbps).
 3. **`plugin/` (`cider-lossless-plugin`)** — A Cider PluginKit v4 plugin that:
-   - **Automatic Dolby Atmos routing**: If Cider has Atmos/Spatial Audio enabled (and the track has Dolby Atmos in Auto mode, or for all tracks in Always-Cider mode), plays the track natively from Cider; otherwise mutes Cider's AAC audio and routes playback to the Rust Lossless engine while keeping Cider's scrubber, queue, lyrics, and volume slider in sync.
-   - **Live UI quality badge & popover**: Updates Cider's player UI with real-time `LOSSLESS` / `HI-RES LOSSLESS` / `DOLBY ATMOS` / `AAC` badge, codec, bit depth, sample rate, and live bitrate (kbps).
-   - **Built-in Settings & FairPlay Sign-In**: Configure engine URL, storefront, Hi-Res toggle, Atmos routing mode, and Apple ID FairPlay sign-in (with 2FA support) directly inside Cider Settings.
+   - **Routes playback**: Dolby Atmos tracks play in Cider while its Atmos is on (Auto mode); everything else mutes Cider and plays through the engine, with Cider's queue, transport, scrubber and lyrics kept in sync (adaptive clock sync, typically within ~10–30 ms).
+   - **Follows Cider's audio settings**: its volume and Sound Check, including the Sound Check target loudness (e.g. -9 LUFS).
+   - **Quality badge in Cider's own badge row**: Lossless / Hi-Res / Atmos / AAC next to the Cider Audio badge, with bit depth and sample rate (e.g. `24/44.1`, can be hidden). Click it for codec, bitrate, Sound Check gain and routing details.
+   - **Settings inside Cider** (main menu → *Cider Lossless…*, or Settings → Plugins): Apple ID sign-in/out with 2FA, FairPlay library download, Hi-Res, Atmos routing, cache size and clearing, engine address.
+   - **Update notifications** when a new release is published.
+   - Playback stops automatically when Cider quits.
 
 ## Quick Start
 
@@ -35,11 +38,11 @@ This downloads the checksum-verified libraries into `~/.config/cider-lossless/dr
 ```bash
 make run
 # or directly:
-./engine/target/release/cider-lossless-engine --port 10769 --storefront us --hi-res
+./engine/target/release/cider-lossless-engine --port 10769
 ```
 
 ### 4. Load the plugin in Cider
-Copy or symlink `plugin/dist` (`plugin.js` and `plugin.yml`) into your Cider plugins directory (e.g. `~/.config/sh.cider.genten/plugins/dev.ciderlossless.plugin/`), restart Cider, open **Settings → Plugins → Cider Lossless**, and sign in with your Apple ID to enable FairPlay ALAC decryption.
+Copy or symlink `plugin/dist` (`plugin.js` and `plugin.yml`) into your Cider plugins directory (e.g. `~/.config/sh.cider.genten/plugins/dev.ciderlossless.plugin/`), restart Cider, open **Cider Lossless…** from the main menu, and sign in with your Apple ID to enable FairPlay ALAC decryption.
 
 ## API Endpoints (Engine)
 - `GET /api/v1/health` — Engine version, DRM status, and current playback snapshot
@@ -50,7 +53,11 @@ Copy or symlink `plugin/dist` (`plugin.js` and `plugin.yml`) into your Cider plu
 - `GET /api/v1/track/{id}/info` — Catalog metadata & lossless/hi-res/atmos capability flags
 - `POST /api/v1/playback/play` — `{ "track_id": "...", "storefront": "us", "hi_res": true, "start_ms": 0 }`
 - `POST /api/v1/playback/{pause,resume,stop,seek,volume,mute}`
+- `PUT /api/v1/playback/normalization` — `{ "enabled": true, "target_lufs": -9 }`
 - `GET /api/v1/playback/status`
+- `POST /api/v1/drm/fetch-libs` — Download Apple's FairPlay libraries in the background
+- `GET`/`PUT /api/v1/settings` — `{ "storefront", "language", "hi_res", "max_cache_mb" }`, saved to `~/.config/cider-lossless/settings.json`
+- `GET /api/v1/cache`, `POST /api/v1/cache/clear`
 
 ## Install
 
@@ -58,15 +65,9 @@ Copy or symlink `plugin/dist` (`plugin.js` and `plugin.yml`) into your Cider plu
 curl -fsSL https://raw.githubusercontent.com/mrquantumoff/CiderLossless/main/install.sh | bash
 ```
 
-While the repository is private, authenticate both requests with a GitHub token:
+The installer downloads the latest release, verifies checksums, installs the engine to `~/.local/share/cider-lossless`, fetches Apple's FairPlay libraries, installs the plugin into Cider (native and Flatpak), and starts a `cider-lossless-engine` systemd user service. Pass options after `bash -s --`: `--install-deps`, `--version vX.Y.Z`, `--skip-fairplay`, `--no-service`, `--no-plugin`, `--force`, `--uninstall`.
 
-```sh
-curl -fsSL -H "Authorization: Bearer $(gh auth token)" \
-  https://raw.githubusercontent.com/mrquantumoff/CiderLossless/main/install.sh \
-  | GITHUB_TOKEN="$(gh auth token)" bash
-```
-
-The installer downloads the latest release, verifies checksums, installs the engine to `~/.local/share/cider-lossless`, fetches Apple's FairPlay libraries, installs the plugin into Cider (native and Flatpak), and starts a `cider-lossless-engine` systemd user service. Pass options after `bash -s --`: `--install-deps`, `--version vX.Y.Z`, `--skip-fairplay`, `--no-service`, `--no-plugin`, `--uninstall`.
+Run the same command again to update: it replaces the engine and plugin in place (keeping your sign-in, settings and cache) and does nothing if you're already on the latest version.
 
 ## Releases
 
