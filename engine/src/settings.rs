@@ -66,6 +66,8 @@ pub struct EngineSettings {
     pub download_tos_acknowledged: bool,
     /// How many tracks download at the same time (1..=MAX_PARALLEL_DOWNLOADS).
     pub max_parallel_downloads: u8,
+    /// Encode FLAC with the system `ffmpeg` instead of the built-in encoder.
+    pub use_ffmpeg_for_flac: bool,
 }
 
 pub const MAX_PARALLEL_DOWNLOADS: u8 = 8;
@@ -83,6 +85,7 @@ impl Default for EngineSettings {
             download_lyrics: true,
             download_tos_acknowledged: false,
             max_parallel_downloads: 3,
+            use_ffmpeg_for_flac: false,
         }
     }
 }
@@ -110,6 +113,7 @@ pub struct SettingsPatch {
     pub download_lyrics: Option<bool>,
     pub download_tos_acknowledged: Option<bool>,
     pub max_parallel_downloads: Option<u8>,
+    pub use_ffmpeg_for_flac: Option<bool>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -212,6 +216,9 @@ impl SettingsStore {
                 )));
             }
             next.max_parallel_downloads = n;
+        }
+        if let Some(ffmpeg) = patch.use_ffmpeg_for_flac {
+            next.use_ffmpeg_for_flac = ffmpeg;
         }
 
         if let Some(dir) = self.path.parent() {

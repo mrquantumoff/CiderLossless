@@ -69,6 +69,9 @@ export interface EngineSettings {
   download_lyrics: boolean;
   download_tos_acknowledged: boolean;
   max_parallel_downloads: number;
+  use_ffmpeg_for_flac: boolean;
+  /** Reported by the engine: whether `ffmpeg` is on its PATH. */
+  ffmpeg_available?: boolean;
 }
 
 export const MAX_PARALLEL_DOWNLOADS = 8;

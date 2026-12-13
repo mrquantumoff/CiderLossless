@@ -469,6 +469,24 @@ onMounted(() => {
         </div>
         <div class="st-tile">
           <div class="st-text">
+            <div class="st-title">Encode FLAC with FFmpeg</div>
+            <div class="st-desc">
+              {{
+                state.engineSettings?.ffmpeg_available === false
+                  ? "FFmpeg was not found. Install ffmpeg to use this fix and to download Hi-Res tracks above 96 kHz as FLAC."
+                  : "Fix for oversized FLAC files from the built-in encoder; also compresses better. Hi-Res tracks above 96 kHz always use FFmpeg."
+              }}
+            </div>
+          </div>
+          <StSwitch
+            label="Encode FLAC with FFmpeg"
+            :model-value="state.engineSettings?.use_ffmpeg_for_flac ?? false"
+            :disabled="!state.engineSettings || busy || state.engineSettings.download_format === 'wav' || state.engineSettings.ffmpeg_available === false"
+            @update:model-value="setDownloadSetting({ use_ffmpeg_for_flac: $event })"
+          />
+        </div>
+        <div class="st-tile">
+          <div class="st-text">
             <div class="st-title">Parallel downloads</div>
             <div class="st-desc">How many tracks download at the same time.</div>
           </div>

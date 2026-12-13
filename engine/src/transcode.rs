@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -406,6 +407,126 @@ impl<S: SamplePuller> Source for StreamingFlacSource<'_, S> {
     }
 }
 
+/// Highest sample rate flacenc 0.5.1 accepts; Hi-Res tracks above it need FFmpeg.
+const BUILTIN_FLAC_MAX_SAMPLE_RATE: usize = 96_000;
+
+#[derive(Debug, Clone, Copy)]
+pub struct FlacOptions {
+    pub level: u8,
+    pub use_ffmpeg: bool,
+}
+
+/// Finds an `ffmpeg` executable on `PATH`.
+pub fn find_ffmpeg() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("ffmpeg"))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Encodes with FFmpeg when the user asked for it or when the track's sample rate is
+/// above what the built-in encoder supports; otherwise uses the built-in encoder.
+fn encode_flac<S: SamplePuller>(
+    puller: &mut S,
+    out_path: &Path,
+    flac: FlacOptions,
+    cancel: &AtomicBool,
+) -> anyhow::Result<u64> {
+    let rate = puller.sample_rate();
+    if !flac.use_ffmpeg && rate <= BUILTIN_FLAC_MAX_SAMPLE_RATE {
+        return encode_stream_to_flac(puller, out_path, flac.level, cancel);
+    }
+    let ffmpeg = find_ffmpeg().ok_or_else(|| {
+        if flac.use_ffmpeg {
+            anyhow::anyhow!("FFmpeg FLAC encoding is enabled but `ffmpeg` was not found on PATH")
+        } else {
+            anyhow::anyhow!(
+                "{rate} Hz audio needs FFmpeg to encode FLAC (the built-in encoder stops at \
+                 {BUILTIN_FLAC_MAX_SAMPLE_RATE} Hz); install ffmpeg or download as WAV"
+            )
+        }
+    })?;
+    encode_stream_to_flac_ffmpeg(puller, out_path, flac.level, &ffmpeg, cancel)
+}
+
+/// Pipes decoded PCM into `ffmpeg` and lets its FLAC encoder write `out_path`.
+fn encode_stream_to_flac_ffmpeg<S: SamplePuller>(
+    puller: &mut S,
+    out_path: &Path,
+    compression_level: u8,
+    ffmpeg: &Path,
+    cancel: &AtomicBool,
+) -> anyhow::Result<u64> {
+    let channels = puller.channels();
+    let bits = puller.bits_per_sample();
+    let rate = puller.sample_rate();
+    // FFmpeg reads s32 samples left-aligned and keeps the top `bits_per_raw_sample` bits.
+    let (input_format, sample_format, shift) = match bits {
+        16 => ("s16le", "s16", 0),
+        17..=24 => ("s32le", "s32", 32 - bits),
+        _ => anyhow::bail!("unsupported PCM bit depth {bits} for FFmpeg FLAC output"),
+    };
+
+    let mut child = Command::new(ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-f", input_format])
+        .args(["-ar", &rate.to_string(), "-ac", &channels.to_string(), "-i", "pipe:0"])
+        .args(["-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact"])
+        .args(["-c:a", "flac", "-sample_fmt", sample_format])
+        .args(["-bits_per_raw_sample", &bits.to_string()])
+        .args(["-compression_level", &compression_level.to_string(), "-f", "flac", "-y"])
+        .arg(out_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to start {}", ffmpeg.display()))?;
+
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    let stderr_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        text
+    });
+
+    let pumped = (|| -> anyhow::Result<u64> {
+        let mut stdin = BufWriter::new(child.stdin.take().expect("stdin is piped"));
+        let mut samples = Vec::new();
+        let mut bytes = Vec::new();
+        let mut frames = 0u64;
+        loop {
+            samples.clear();
+            let read = puller.pull_frames(4096, &mut samples, cancel)?;
+            if read == 0 {
+                break;
+            }
+            if cancel.load(Ordering::SeqCst) {
+                anyhow::bail!("download cancelled");
+            }
+            bytes.clear();
+            if bits == 16 {
+                bytes.extend(samples.iter().flat_map(|&v| (v as i16).to_le_bytes()));
+            } else {
+                bytes.extend(samples.iter().flat_map(|&v| (v << shift).to_le_bytes()));
+            }
+            stdin.write_all(&bytes).context("FFmpeg stopped reading audio")?;
+            frames += read as u64;
+        }
+        stdin.flush().context("FFmpeg stopped reading audio")?;
+        Ok(frames)
+    })();
+
+    if pumped.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().context("failed to wait for FFmpeg")?;
+    let stderr_text = stderr_reader.join().unwrap_or_default();
+    let frames = pumped?;
+    if !status.success() {
+        anyhow::bail!("FFmpeg FLAC encoding failed ({status}): {}", stderr_text.trim());
+    }
+    Ok(frames)
+}
+
 /// Encoder config that only allows verbatim (and constant) subframes without stereo
 /// decorrelation, so a frame's size is bounded by its raw PCM size.
 fn verbatim_fallback_config(
@@ -743,7 +864,7 @@ pub fn transcode_m4a_to_output(
     m4a_path: &Path,
     out_part_path: &Path,
     format: DownloadFormat,
-    flac_level: u8,
+    flac: FlacOptions,
     meta: &TrackMetadata,
     cancel: &AtomicBool,
 ) -> anyhow::Result<TranscodeResult> {
@@ -758,9 +879,7 @@ pub fn transcode_m4a_to_output(
     let channels = decoder.channels();
 
     let total_frames = match format {
-        DownloadFormat::Flac => {
-            encode_stream_to_flac(&mut decoder, out_part_path, flac_level, cancel)?
-        }
+        DownloadFormat::Flac => encode_flac(&mut decoder, out_part_path, flac, cancel)?,
         DownloadFormat::Wav => encode_stream_to_wav(&mut decoder, out_part_path, cancel)?,
     };
 
@@ -985,6 +1104,43 @@ mod tests {
     }
 
     #[test]
+    fn ffmpeg_flac_is_bit_exact_tagged_and_handles_hi_res_rates() {
+        if find_ffmpeg().is_none() {
+            eprintln!("skipping: ffmpeg not on PATH");
+            return;
+        }
+        let dir = temp_dir("ffmpeg");
+        let cancel = AtomicBool::new(false);
+        let meta = sample_meta();
+
+        // (rate, bits, use_ffmpeg): 192 kHz goes to FFmpeg even when not requested.
+        for (sr, bd, use_ffmpeg) in [(44100usize, 16usize, true), (48000, 24, true), (192000, 24, false)] {
+            let pcm = synthetic_wave(10_000, 2, bd as u32);
+            let path = dir.join(format!("ff_{sr}_{bd}.part.flac"));
+            let mut puller = SlicePuller {
+                samples: pcm.clone(),
+                channels: 2,
+                bits_per_sample: bd,
+                sample_rate: sr,
+                pos_frames: 0,
+            };
+            let frames = encode_flac(&mut puller, &path, FlacOptions { level: 5, use_ffmpeg }, &cancel).unwrap();
+            assert_eq!(frames, 10_000);
+            apply_tags(&path, DownloadFormat::Flac, &meta).unwrap();
+
+            assert_eq!(decode_audio_with_symphonia(&path, "flac", bd as u32), pcm, "{sr}/{bd}");
+            let tagged = lofty::read_from_path(&path).unwrap();
+            assert_eq!(tagged.properties().sample_rate(), Some(sr as u32));
+            assert_eq!(tagged.properties().bit_depth(), Some(bd as u8));
+            let tag = tagged.tag(TagType::VorbisComments).unwrap();
+            assert_eq!(tag.get_string(&ItemKey::TrackTitle), Some("Test Track"));
+            assert_eq!(tag.pictures().len(), 1);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn roundtrips_16bit_and_24bit_wav_bit_exact_with_tags() {
         let dir = temp_dir("wav");
         let cancel = AtomicBool::new(false);
@@ -1092,7 +1248,7 @@ mod tests {
                     &frag_m4a,
                     &out_flac,
                     DownloadFormat::Flac,
-                    lvl,
+                    FlacOptions { level: lvl, use_ffmpeg: false },
                     &meta,
                     &cancel,
                 )
@@ -1148,7 +1304,7 @@ mod tests {
                 &frag_m4a,
                 &out_wav,
                 DownloadFormat::Wav,
-                5,
+                FlacOptions { level: 5, use_ffmpeg: false },
                 &meta,
                 &cancel,
             )

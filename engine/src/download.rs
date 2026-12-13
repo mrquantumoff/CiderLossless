@@ -23,7 +23,7 @@ use crate::config::EngineConfig;
 use crate::drm::{DrmError, DrmManager, FairPlayKeySession};
 use crate::download_index::{scan_untracked, DownloadIndex, IndexEntry};
 use crate::settings::{DownloadFormat, EngineSettings, SettingsStore, MAX_PARALLEL_DOWNLOADS};
-use crate::transcode::{transcode_m4a_to_output, TrackMetadata};
+use crate::transcode::{transcode_m4a_to_output, FlacOptions, TrackMetadata};
 
 const MAX_ARTWORK_CACHE_ENTRIES: usize = 64;
 const MAX_DECRYPT_ATTEMPTS: usize = 3;
@@ -1283,7 +1283,11 @@ impl DownloadManager {
             snap.status = DownloadItemStatus::Encoding;
             snap.stage = Some(match format {
                 DownloadFormat::Flac => {
-                    format!("Encoding FLAC (level {})…", settings.flac_compression_level)
+                    format!(
+                        "Encoding FLAC (level {}{})…",
+                        settings.flac_compression_level,
+                        if settings.use_ffmpeg_for_flac { ", FFmpeg" } else { "" }
+                    )
                 }
                 DownloadFormat::Wav => "Encoding WAV…".into(),
             });
@@ -1295,7 +1299,10 @@ impl DownloadManager {
                 &active_m4a_path,
                 &out_paths.audio_part_path,
                 format,
-                settings.flac_compression_level,
+                FlacOptions {
+                    level: settings.flac_compression_level,
+                    use_ffmpeg: settings.use_ffmpeg_for_flac,
+                },
                 &meta,
                 cancel,
             )
@@ -1324,7 +1331,10 @@ impl DownloadManager {
                                 &active_m4a_path,
                                 &out_paths.audio_part_path,
                                 format,
-                                settings.flac_compression_level,
+                                FlacOptions {
+                                    level: settings.flac_compression_level,
+                                    use_ffmpeg: settings.use_ffmpeg_for_flac,
+                                },
                                 &meta,
                                 cancel,
                             )
@@ -1475,7 +1485,7 @@ impl DownloadManager {
         m4a_path: &Path,
         out_part_path: &Path,
         format: DownloadFormat,
-        flac_level: u8,
+        flac: FlacOptions,
         meta: &TrackMetadata,
         cancel: &Arc<AtomicBool>,
     ) -> anyhow::Result<crate::transcode::TranscodeResult> {
@@ -1484,7 +1494,7 @@ impl DownloadManager {
         let meta = meta.clone();
         let cancel = Arc::clone(cancel);
         tokio::task::spawn_blocking(move || {
-            transcode_m4a_to_output(&m4a_path, &out_part_path, format, flac_level, &meta, &cancel)
+            transcode_m4a_to_output(&m4a_path, &out_part_path, format, flac, &meta, &cancel)
         })
         .await
         .map_err(|e| anyhow::anyhow!("transcode worker panicked: {e}"))?

@@ -145,8 +145,22 @@ async fn handle_fetch_libs(State(state): State<AppState>) -> Response {
     }
 }
 
-async fn handle_get_settings(State(state): State<AppState>) -> Json<EngineSettings> {
-    Json(state.settings.get())
+/// Settings plus facts about the machine the UI needs to describe them.
+#[derive(Serialize)]
+struct SettingsView {
+    #[serde(flatten)]
+    settings: EngineSettings,
+    ffmpeg_available: bool,
+}
+
+impl SettingsView {
+    fn new(settings: EngineSettings) -> Self {
+        Self { settings, ffmpeg_available: crate::transcode::find_ffmpeg().is_some() }
+    }
+}
+
+async fn handle_get_settings(State(state): State<AppState>) -> Json<SettingsView> {
+    Json(SettingsView::new(state.settings.get()))
 }
 
 async fn handle_put_settings(State(state): State<AppState>, Json(patch): Json<SettingsPatch>) -> Response {
@@ -154,7 +168,7 @@ async fn handle_put_settings(State(state): State<AppState>, Json(patch): Json<Se
         Ok(s) => {
             cache::enforce_cache_limit(&state.config.cache_dir, s.max_cache_bytes());
             state.downloads.wake();
-            Json(s).into_response()
+            Json(SettingsView::new(s)).into_response()
         }
         Err(e @ SettingsError::Invalid(_)) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
