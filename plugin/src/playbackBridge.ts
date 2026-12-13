@@ -41,6 +41,8 @@ const HARD_SEEK_MS = 300;
 const SEEK_COOLDOWN_MS = 3000;
 /** Cider events caused by our own seeks are ignored for this long. */
 const SELF_SEEK_GRACE_MS = 900;
+/** After a song change, don't steer Cider until its clock belongs to the new song. */
+const NEW_SONG_SYNC_HOLD_MS = 5000;
 /** A Cider "seeked" event counts as the user's if a seek action ran this recently. */
 const USER_SEEK_WINDOW_MS = 3000;
 const NATIVE_RATE = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "playbackRate")!;
@@ -82,6 +84,7 @@ export class PlaybackBridge {
   private acceptedGain: number | null = null;
   private selfSeekUntil = 0;
   private lastSeekAt = 0;
+  private holdSyncUntil = 0;
   private rateShadowEl: HTMLAudioElement | null = null;
   private lastCiderTime = -1;
   private currentId: string | null = null;
@@ -140,7 +143,12 @@ export class PlaybackBridge {
   }
 
   private async routeTrack(item: any, id: string | null) {
+    const prevId = this.currentId;
     this.currentId = id;
+    // A different song than before: Cider's clock may still hold the previous song's position
+    // for a moment, so never take the start position from it.
+    const newSong = prevId !== null && prevId !== id;
+    if (newSong) this.holdSyncUntil = Date.now() + NEW_SONG_SYNC_HOLD_MS;
     if (!id) {
       this.useCider();
       return;
@@ -149,6 +157,15 @@ export class PlaybackBridge {
     losslessState.routing = decision;
     if (decision.route === "cider") {
       this.useCider();
+      return;
+    }
+
+    // Same song re-routed (engine reconnect, setting change) and the engine already has it:
+    // keep playing instead of restarting it.
+    const pb = losslessState.playback;
+    if (!newSong && this.routeLossless && pb?.track_id === id && ["playing", "paused", "loading"].includes(pb.state)) {
+      this.muteCider();
+      await this.syncAudioLevel();
       return;
     }
 
@@ -161,7 +178,7 @@ export class PlaybackBridge {
       await this.engine.playTrack({
         track_id: id,
         storefront: ciderStorefront() ?? undefined,
-        start_ms: startPositionMs(),
+        start_ms: newSong ? 0 : startPositionMs(),
       });
       if (!isCiderPlaying()) await this.engine.pause();
       losslessState.lastBridgeError = null;
@@ -282,6 +299,14 @@ export class PlaybackBridge {
       return;
     }
     const drift = ciderTime * 1000 - engineMs;
+    if (now < this.holdSyncUntil) {
+      // Cider still reports the previous song's time; wait until it has reset near the start.
+      if (ciderTime * 1000 > engineMs + 5000) {
+        this.setCiderRate(1);
+        return;
+      }
+      this.holdSyncUntil = 0;
+    }
     if (Math.abs(drift) > HARD_SEEK_MS) {
       this.setCiderRate(1);
       if (now - this.lastSeekAt < SEEK_COOLDOWN_MS) return;
