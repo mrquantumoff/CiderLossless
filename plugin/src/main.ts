@@ -14,6 +14,7 @@ import QualityPopover from "./components/QualityPopover.vue";
 import SettingsPanel from "./components/SettingsPanel.vue";
 import { downloadContextItem } from "./downloadActions";
 import { EngineClient } from "./engineClient";
+import { PageDownloads } from "./pageDownloads";
 import { PlaybackBridge } from "./playbackBridge";
 import { QualityBadge } from "./qualityBadge";
 import { setPluginRuntime } from "./runtime";
@@ -68,6 +69,7 @@ const { plugin, setupConfig, customElementName } = definePluginContext({
     badge.setEnabled(cfg.value.showQualityBadge, cfg.value.showFormatInfo !== false);
     badge.start();
     bridge.start();
+    new PageDownloads().start();
     startUpdateChecks(() => cfg.value.checkForUpdates);
   },
 });

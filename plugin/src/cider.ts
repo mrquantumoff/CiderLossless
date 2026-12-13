@@ -244,3 +244,47 @@ export async function fetchResourceTracksViaCider(
     : `/v1/catalog/${sf}/${kind}s/${encodeURIComponent(id)}/tracks`;
   return fetchPaginatedV3Tracks(path, isLibrary ? { include: "catalog" } : {});
 }
+
+export type ContainerType = "albums" | "library-albums" | "playlists" | "library-playlists";
+
+export interface ContainerRef {
+  type: ContainerType;
+  id: string;
+}
+
+const CONTAINER_ROUTE_TYPES: Record<string, ContainerType> = {
+  album: "albums",
+  "library-album": "library-albums",
+  playlist: "playlists",
+  "library-playlist": "library-playlists",
+};
+
+/** The album or playlist shown in the active tab, from Cider's tab router path
+ *  (`/am/container/<album|library-album|playlist|library-playlist>/<id>?…`). */
+export function currentContainer(): ContainerRef | null {
+  let path = "";
+  try {
+    path = String(ciderApp()?.PodRouter?.()?.currentPath ?? "");
+  } catch {
+    return null;
+  }
+  const m = /^\/am\/container\/([a-z-]+)\/([^/?#]+)/.exec(path);
+  const type = m && CONTAINER_ROUTE_TYPES[m[1]];
+  return type ? { type, id: decodeURIComponent(m[2]) } : null;
+}
+
+/** Apple's `audioTraits` for an album ("lossless", "hi-res-lossless", "atmos", …). Playlists
+ *  carry none, so they resolve to an empty list. */
+export async function fetchContainerAudioTraits(ref: ContainerRef): Promise<string[]> {
+  if (ref.type !== "albums" && ref.type !== "library-albums") return [];
+  const sf = ciderStorefront() || "us";
+  const isLibrary = ref.type === "library-albums";
+  const path = isLibrary
+    ? `/v1/me/library/albums/${encodeURIComponent(ref.id)}`
+    : `/v1/catalog/${sf}/albums/${encodeURIComponent(ref.id)}`;
+  const resp: any = await v3<any>(path, isLibrary ? { include: "catalog" } : {});
+  const body = resp?.data?.data ? resp.data : resp;
+  const item = body?.data?.[0];
+  const attrs = isLibrary ? item?.relationships?.catalog?.data?.[0]?.attributes : item?.attributes;
+  return Array.isArray(attrs?.audioTraits) ? attrs.audioTraits.map(String) : [];
+}
