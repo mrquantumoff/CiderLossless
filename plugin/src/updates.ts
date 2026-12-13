@@ -6,6 +6,8 @@ const RELEASES_API = "https://api.github.com/repos/mrquantumoff/CiderLossless/re
 const CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
 const NOTIFIED_KEY = "clossless.notifiedUpdate";
 
+export const IS_WINDOWS = /Windows/.test(navigator.userAgent);
+
 export const INSTALL_COMMAND =
   "curl -fsSL https://raw.githubusercontent.com/mrquantumoff/CiderLossless/main/install.sh | bash";
 

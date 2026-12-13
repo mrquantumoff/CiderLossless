@@ -8,7 +8,7 @@ import { applyPluginSettings, getPluginRuntime, usePluginConfig } from "../runti
 import { ciderNormalization, ciderStorefront } from "../cider";
 import { downloadEntireLibrary } from "../downloadActions";
 import { EngineError } from "../engineClient";
-import { checkForUpdate, INSTALL_COMMAND } from "../updates";
+import { checkForUpdate, INSTALL_COMMAND, IS_WINDOWS } from "../updates";
 
 const cfg = usePluginConfig();
 const state = losslessState;
@@ -244,9 +244,13 @@ onMounted(() => {
         <div class="st-tile cl-tile--accent cl-tile--stack">
           <div class="st-text">
             <div class="st-title">Cider Lossless {{ state.update.version }} is available</div>
-            <div class="st-desc">Run the installer again to update the engine and this plugin, then restart Cider.</div>
+            <div v-if="IS_WINDOWS" class="st-desc">
+              Download the Windows installer from the
+              <a :href="state.update.url" target="_blank" rel="noopener">release page</a> and run it, then restart Cider.
+            </div>
+            <div v-else class="st-desc">Run the installer again to update the engine and this plugin, then restart Cider.</div>
           </div>
-          <div class="cl-inline">
+          <div v-if="!IS_WINDOWS" class="cl-inline">
             <code class="cl-code">{{ INSTALL_COMMAND }}</code>
             <button class="cl-btn" @click="copyInstallCommand">{{ copied ? "Copied" : "Copy" }}</button>
           </div>
@@ -260,8 +264,13 @@ onMounted(() => {
           <div class="st-text">
             <div class="st-title">Can't reach the engine</div>
             <div class="st-desc">
-              Nothing is answering at <code>{{ cfg.engineUrl }}</code>. Start it with
-              <code>systemctl --user start cider-lossless-engine</code>, or run the installer.
+              Nothing is answering at <code>{{ cfg.engineUrl }}</code>.
+              <template v-if="IS_WINDOWS">
+                Start it from the Start menu (<b>Start Cider Lossless engine</b>), or run the installer again.
+              </template>
+              <template v-else>
+                Start it with <code>systemctl --user start cider-lossless-engine</code>, or run the installer.
+              </template>
             </div>
           </div>
         </div>

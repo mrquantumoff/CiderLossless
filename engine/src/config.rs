@@ -28,7 +28,7 @@ impl EngineConfig {
             .join("cider-lossless");
 
         let drm_base_dir = config_dir.join("drm");
-        let lib64_dir = lib64_dir.unwrap_or_else(|| drm_base_dir.join("rootfs/system/lib64"));
+        let lib64_dir = lib64_dir.unwrap_or_else(|| drm_base_dir.join("rootfs").join("system").join("lib64"));
 
         // Default linker_dir: look next to binary, then in repo's drm/hybris-linker
         let linker_dir = linker_dir.unwrap_or_else(|| {
