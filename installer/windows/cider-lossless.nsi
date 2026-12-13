@@ -34,7 +34,8 @@ InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
 
 Var PluginDirs
 
-; Cider's data folder differs between builds: sh.cider.genten (its app id), Cider, or C2Windows,
+; Cider's data folder differs between builds: sh.cider.dotnet (Cider 4 on Windows), sh.cider.genten
+; (its Linux app id), Cider, or C2Windows,
 ; under %APPDATA% or, for the Microsoft Store build, its package's LocalCache\Roaming.
 ; Calls the function named by $R9 with $R8 = each "<data>\plugins" folder found.
 !macro ForEachCiderPluginsDir FUNC
@@ -49,6 +50,10 @@ Var PluginDirs
 !macroend
 
 !macro _CiderDataDir BASE FUNC
+    ${If} ${FileExists} "${BASE}\sh.cider.dotnet\*.*"
+        StrCpy $R8 "${BASE}\sh.cider.dotnet\plugins"
+        Call ${FUNC}
+    ${EndIf}
     ${If} ${FileExists} "${BASE}\sh.cider.genten\*.*"
         StrCpy $R8 "${BASE}\sh.cider.genten\plugins"
         Call ${FUNC}
@@ -99,7 +104,7 @@ Section "Install"
     StrCpy $PluginDirs ""
     !insertmacro ForEachCiderPluginsDir InstallPluginInto
     ${If} $R9 == 0
-        StrCpy $R8 "$APPDATA\sh.cider.genten\plugins"
+        StrCpy $R8 "$APPDATA\sh.cider.dotnet\plugins"
         Call InstallPluginInto
         MessageBox MB_OK|MB_ICONINFORMATION "Cider's data folder was not found, so the plugin was put in$\r$\n$R8\${PLUGIN_ID}$\r$\n$\r$\nIf Cider does not show Cider Lossless after a restart, copy the files from$\r$\n$INSTDIR\cider-plugin$\r$\ninto a ${PLUGIN_ID} folder inside Cider's plugins folder."
     ${EndIf}
