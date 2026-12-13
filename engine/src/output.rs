@@ -1,0 +1,192 @@
+//! Works out whether the engine's audio reaches the output device bit-perfect, from what
+//! PipeWire/PulseAudio report about our stream and its sink (`pactl -f json`, `pw-dump`).
+//!
+//! Bit-perfect here means: the engine applies no gain, the stream isn't attenuated, the
+//! sink's graph runs at the track's sample rate (no resampling), the sink volume is either
+//! 100% or applied in hardware, and the device format is wide enough for the track. Other
+//! apps mixing sound into the same device at the same time is not detected.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::process::Command;
+
+const PA_VOLUME_NORM: u64 = 65536;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OutputInfo {
+    pub device: String,
+    pub sample_rate: u32,
+    pub format: String,
+    pub bit_perfect: bool,
+    /// Why it isn't bit-perfect; empty when it is.
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamState {
+    pub sink_index: u64,
+    pub unity_volume: bool,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SinkState {
+    pub name: String,
+    pub description: String,
+    pub unity_volume: bool,
+    pub hardware_volume: bool,
+    pub graph_rate: u32,
+    pub format: String,
+}
+
+/// Bits of precision the sink format carries (f32 holds 24-bit PCM exactly).
+fn format_bits(format: &str) -> u32 {
+    let f = format.to_ascii_uppercase();
+    if f.starts_with("S16") || f.starts_with("U16") {
+        16
+    } else if f.starts_with("U8") || f.starts_with("S8") {
+        8
+    } else {
+        24
+    }
+}
+
+pub fn evaluate(stream: &StreamState, sink: &SinkState, source_rate: u32, source_bits: u32, engine_unity_gain: bool) -> OutputInfo {
+    let mut reasons = Vec::new();
+    if !engine_unity_gain || !stream.unity_volume || stream.muted {
+        reasons.push("Volume or Sound Check is changing the level".to_string());
+    }
+    if sink.graph_rate != source_rate {
+        reasons.push(format!(
+            "Resampled from {} to {} kHz",
+            fmt_khz(source_rate),
+            fmt_khz(sink.graph_rate)
+        ));
+    }
+    if !sink.unity_volume && !sink.hardware_volume {
+        reasons.push("System volume is applied in software".to_string());
+    }
+    if format_bits(&sink.format) < source_bits {
+        reasons.push(format!("Output is {}-bit", format_bits(&sink.format)));
+    }
+    OutputInfo {
+        device: if sink.description.is_empty() { sink.name.clone() } else { sink.description.clone() },
+        sample_rate: sink.graph_rate,
+        format: sink.format.clone(),
+        bit_perfect: reasons.is_empty(),
+        reasons,
+    }
+}
+
+fn fmt_khz(hz: u32) -> String {
+    let k = hz as f64 / 1000.0;
+    if (k - k.round()).abs() < 1e-9 { format!("{}", k as u64) } else { format!("{:.1}", k) }
+}
+
+fn all_channels_unity(volume: &Value) -> bool {
+    volume
+        .as_object()
+        .map(|chs| !chs.is_empty() && chs.values().all(|c| c["value"].as_u64() == Some(PA_VOLUME_NORM)))
+        .unwrap_or(false)
+}
+
+fn json_cmd(cmd: &str, args: &[&str]) -> Option<Value> {
+    let out = Command::new(cmd).args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+pub fn parse_stream(sink_inputs: &Value, pid: u32) -> Option<StreamState> {
+    let pid = pid.to_string();
+    sink_inputs.as_array()?.iter().find_map(|s| {
+        (s["properties"]["application.process.id"].as_str() == Some(pid.as_str())).then(|| StreamState {
+            sink_index: s["sink"].as_u64().unwrap_or(u64::MAX),
+            unity_volume: all_channels_unity(&s["volume"]),
+            muted: s["mute"].as_bool().unwrap_or(false),
+        })
+    })
+}
+
+/// Sink volume/flags from `pactl list sinks`, plus its live graph format from `pw-dump`.
+pub fn parse_sink(sinks: &Value, index: u64, pw_node: Option<&Value>) -> Option<SinkState> {
+    let s = sinks.as_array()?.iter().find(|s| s["index"].as_u64() == Some(index))?;
+    let flags = s["flags"].as_array().cloned().unwrap_or_default();
+    let spec = s["sample_specification"].as_str().unwrap_or("");
+    let spec_rate = spec.split_whitespace().find_map(|w| w.strip_suffix("Hz")?.parse().ok()).unwrap_or(0);
+    let spec_format = spec.split_whitespace().next().unwrap_or("").to_string();
+    let live = pw_node.and_then(|n| n.as_array()?.first()?.pointer("/info/params/Format/0").cloned());
+    let graph_rate = live.as_ref().and_then(|f| f["rate"].as_u64()).map(|r| r as u32).unwrap_or(spec_rate);
+    let format = live
+        .as_ref()
+        .and_then(|f| f["format"].as_str().map(str::to_string))
+        .unwrap_or(spec_format);
+    Some(SinkState {
+        name: s["name"].as_str().unwrap_or("").to_string(),
+        description: s["description"].as_str().unwrap_or("").to_string(),
+        unity_volume: all_channels_unity(&s["volume"]) && !s["mute"].as_bool().unwrap_or(false),
+        hardware_volume: flags.iter().any(|f| f.as_str() == Some("HW_VOLUME_CTRL")),
+        graph_rate,
+        format,
+    })
+}
+
+/// Probes the sound server for this process's stream. `None` if it can't be found (no
+/// PulseAudio-compatible server, `pactl` missing, or nothing playing).
+pub fn probe(source_rate: u32, source_bits: u32, engine_unity_gain: bool) -> Option<OutputInfo> {
+    let inputs = json_cmd("pactl", &["-f", "json", "list", "sink-inputs"])?;
+    let stream = parse_stream(&inputs, std::process::id())?;
+    let sinks = json_cmd("pactl", &["-f", "json", "list", "sinks"])?;
+    let name = sinks
+        .as_array()?
+        .iter()
+        .find(|s| s["index"].as_u64() == Some(stream.sink_index))?["name"]
+        .as_str()?
+        .to_string();
+    let node = json_cmd("pw-dump", &[name.as_str()]);
+    let sink = parse_sink(&sinks, stream.sink_index, node.as_ref())?;
+    Some(evaluate(&stream, &sink, source_rate, source_bits, engine_unity_gain))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn vol(v: u64) -> Value {
+        json!({ "front-left": { "value": v }, "front-right": { "value": v } })
+    }
+
+    #[test]
+    fn parses_and_evaluates_pipewire_state() {
+        let inputs = json!([
+            { "sink": 7, "properties": { "application.process.id": "1" }, "volume": vol(1), "mute": false },
+            { "sink": 3433, "properties": { "application.process.id": "42" }, "volume": vol(65536), "mute": false }
+        ]);
+        let stream = parse_stream(&inputs, 42).unwrap();
+        assert_eq!(stream.sink_index, 3433);
+        assert!(stream.unity_volume);
+
+        let sinks = json!([{ "index": 3433, "name": "alsa_output.analog", "description": "Speakers",
+            "sample_specification": "s32le 2ch 48000Hz", "volume": vol(36000), "mute": false,
+            "flags": ["HARDWARE", "HW_VOLUME_CTRL"] }]);
+        let node = json!([{ "info": { "params": { "Format": [{ "format": "S32LE", "rate": 44100 }] } } }]);
+        let sink = parse_sink(&sinks, 3433, Some(&node)).unwrap();
+        assert_eq!(sink.graph_rate, 44100);
+        assert!(sink.hardware_volume);
+
+        let ok = evaluate(&stream, &sink, 44100, 24, true);
+        assert!(ok.bit_perfect, "{:?}", ok.reasons);
+        assert_eq!(ok.device, "Speakers");
+
+        let resampled = evaluate(&stream, &sink, 96000, 24, true);
+        assert_eq!(resampled.reasons, vec!["Resampled from 96 to 44.1 kHz"]);
+        assert!(!evaluate(&stream, &sink, 44100, 24, false).bit_perfect);
+
+        let soft = SinkState { hardware_volume: false, ..sink.clone() };
+        assert_eq!(evaluate(&stream, &soft, 44100, 24, true).reasons, vec!["System volume is applied in software"]);
+        let s16 = SinkState { format: "S16LE".into(), ..sink };
+        assert_eq!(evaluate(&stream, &s16, 44100, 24, true).reasons, vec!["Output is 16-bit"]);
+    }
+}

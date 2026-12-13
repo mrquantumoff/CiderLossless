@@ -83,7 +83,17 @@ export interface PlaybackSnapshot {
   format: AudioFormatInfo | null;
   error: string | null;
   normalization: { enabled: boolean; target_lufs: number; gain_db: number | null };
+  output?: OutputInfo | null;
   sampled_at_ms: number;
+}
+
+/** What the sound server does with the engine's stream; see engine/src/output.rs. */
+export interface OutputInfo {
+  device: string;
+  sample_rate: number;
+  format: string;
+  bit_perfect: boolean;
+  reasons: string[];
 }
 
 export interface RoutingDecision {

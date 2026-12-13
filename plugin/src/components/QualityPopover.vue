@@ -28,6 +28,17 @@ const loudness = computed(() => {
   return `${n.target_lufs} LUFS · ${gain}`;
 });
 
+const outputInfo = computed(() => (q.value.source === "engine" ? state.playback?.output ?? null : null));
+const output = computed(() => {
+  const o = outputInfo.value;
+  return o ? `${o.device} · ${formatSampleRate(o.sample_rate)}` : null;
+});
+const bitPerfect = computed(() => {
+  const o = outputInfo.value;
+  if (!o) return null;
+  return o.bit_perfect ? "Yes" : `No: ${o.reasons.join(", ")}`;
+});
+
 const rows = computed(() =>
   [
     ["Codec", q.value.codec],
@@ -36,6 +47,8 @@ const rows = computed(() =>
     ["Bitrate", formatBitrate(q.value.bitrateKbps) || null],
     ["Channels", q.value.channels ? (q.value.channels === 2 ? "Stereo" : `${q.value.channels} ch`) : null],
     ["Sound Check", loudness.value],
+    ["Output", output.value],
+    ["Bit-perfect", bitPerfect.value],
     ["Playing from", source.value],
   ].filter((r): r is [string, string] => Boolean(r[1]))
 );

@@ -65,6 +65,8 @@ export class PlaybackBridge {
   private savedGain: number | null = null;
   private sentVolume = -1;
   private sentNormalization = "";
+  private lastRawGain: number | null = null;
+  private acceptedGain: number | null = null;
   private selfSeekUntil = 0;
   private lastResyncAt = 0;
   /** Learned from each correction's residual so the next seek lands on the engine clock. */
@@ -163,13 +165,28 @@ export class PlaybackBridge {
     if (wasLossless) this.engine.stop().catch(() => {});
   }
 
+  /**
+   * Cider's output gain, ignoring its transients: the gain node sits at 0 while a track loads
+   * and ramps during fades, which must not silence the engine. A reading is accepted once it
+   * holds for two ticks; until then the last accepted value is kept.
+   */
+  private stableOutputGain(userVolume: number): number | null {
+    const raw = ciderOutputGain();
+    if (raw === null) return null;
+    const settled = this.lastRawGain !== null && Math.abs(raw - this.lastRawGain) < 1e-4;
+    this.lastRawGain = raw;
+    const silent = raw < 1e-3 && userVolume >= 1e-3;
+    if (settled && !silent) this.acceptedGain = raw;
+    return this.acceptedGain;
+  }
+
   /** Mirrors Cider's effective volume and Sound Check settings (incl. its target LUFS). */
   private async syncAudioLevel() {
     // Prefer Cider's own output gain (volume × its normalization gain) so both paths are
     // equally loud; the engine's Sound Check estimate is only a fallback.
     const norm = ciderNormalization();
-    const output = ciderOutputGain();
     const userVolume = ciderVolume();
+    const output = this.stableOutputGain(userVolume);
     losslessState.ciderLoudness =
       output !== null && userVolume > 0
         ? { enabled: norm.enabled, targetLufs: norm.targetLufs, gainDb: 20 * Math.log10(Math.max(output, 1e-6) / userVolume) }

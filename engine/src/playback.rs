@@ -48,6 +48,8 @@ pub struct PlaybackSnapshot {
     pub format: Option<AudioFormatInfo>,
     pub error: Option<String>,
     pub normalization: NormalizationInfo,
+    /// Where the audio goes and whether it arrives bit-perfect; `None` until probed.
+    pub output: Option<crate::output::OutputInfo>,
     /// Unix time in ms when `position_ms` was sampled, so clients can extrapolate the clock.
     pub sampled_at_ms: u64,
 }
@@ -113,6 +115,7 @@ impl Default for PlaybackSnapshot {
             format: None,
             error: None,
             normalization: NormalizationInfo { enabled: false, target_lufs: loudness::DEFAULT_TARGET_LUFS, gain_db: None },
+            output: None,
             sampled_at_ms: 0,
         }
     }
@@ -144,6 +147,7 @@ pub struct PlaybackManager {
     gen_counter: AtomicU64,
     active_job: Mutex<Option<ActiveJob>>,
     snapshot: Mutex<PlaybackSnapshot>,
+    output: Mutex<Option<crate::output::OutputInfo>>,
     events_tx: broadcast::Sender<PlaybackSnapshot>,
 }
 
@@ -173,9 +177,11 @@ impl PlaybackManager {
             gen_counter: AtomicU64::new(0),
             active_job: Mutex::new(None),
             snapshot: Mutex::new(PlaybackSnapshot::default()),
+            output: Mutex::new(None),
             events_tx,
         });
         Self::spawn_clock(Arc::downgrade(&mgr));
+        Self::spawn_output_probe(Arc::downgrade(&mgr));
         mgr
     }
 
@@ -194,6 +200,35 @@ impl PlaybackManager {
             .expect("spawn clock thread");
     }
 
+    /// Every 2 s while playing, asks the sound server whether the output is bit-perfect.
+    fn spawn_output_probe(weak: std::sync::Weak<Self>) {
+        std::thread::Builder::new()
+            .name("output-probe".into())
+            .spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let Some(mgr) = weak.upgrade() else { break };
+                let playing = mgr.vlc.status().state == "playing";
+                let format = mgr.snapshot.lock().unwrap().format.clone();
+                let info = match (playing, format) {
+                    (true, Some(f)) => {
+                        let unity = mgr.level.lock().unwrap().vlc_volume() == 100;
+                        crate::output::probe(f.sample_rate, f.bit_depth, unity)
+                    }
+                    _ => None,
+                };
+                let changed = {
+                    let mut cur = mgr.output.lock().unwrap();
+                    let changed = *cur != info;
+                    *cur = info;
+                    changed
+                };
+                if changed {
+                    mgr.emit();
+                }
+            })
+            .expect("spawn output probe thread");
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<PlaybackSnapshot> {
         self.events_tx.subscribe()
     }
@@ -209,6 +244,7 @@ impl PlaybackManager {
             snap.volume = level.volume;
             snap.normalization = level.info();
         }
+        snap.output = self.output.lock().unwrap().clone();
         if snap.track_id.is_some() && snap.error.is_none() {
             // Preserve "loading" while VLC is still starting up
             if !(snap.state == "loading" && vlc_st.state == "idle") {

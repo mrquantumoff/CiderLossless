@@ -29,9 +29,13 @@ const CSS = `
 .${BADGE_CLASS} .clossless-format {
   font-size: 9.5px; font-weight: 700; line-height: 1; letter-spacing: 0.01em;
   font-variant-numeric: tabular-nums; white-space: nowrap;
-  color: var(--nowPlaying-textColor1, currentColor); opacity: 0.85;
+  color: currentColor; opacity: 0.85;
 }
 .${BADGE_CLASS}.is-hires .clossless-format { color: #ffcf4d; opacity: 1; }
+.${BADGE_CLASS} .clossless-bitperfect {
+  width: 9px; height: 9px; margin-left: -1px; background-color: currentColor; opacity: 0.85;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M4 12.5l5 5L20 6.5' fill='none' stroke='%23000' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat;
+}
 /* Cider's own quality badge would describe its muted stream; ours replaces it. */
 .badge-container.clossless-owns-quality > .quality-badge,
 .badge-container.clossless-owns-quality > .al-badge.clossless-native-quality { display: none !important; }
@@ -76,6 +80,10 @@ export class QualityBadge {
     this.render();
   }
 
+  private isBitPerfect(): boolean {
+    return losslessState.quality.source === "engine" && losslessState.playback?.output?.bit_perfect === true;
+  }
+
   private formatText(): string | null {
     const q = losslessState.quality;
     if (!this.showFormat || (q.kind !== "lossless" && q.kind !== "hi-res")) return null;
@@ -106,7 +114,7 @@ export class QualityBadge {
         badge?.remove();
         continue;
       }
-      const key = `${q.kind}|${q.label}|${this.formatText() ?? ""}`;
+      const key = `${q.kind}|${q.label}|${this.formatText() ?? ""}|${this.isBitPerfect()}`;
       if (!badge || badge.dataset.key !== key) {
         badge?.remove();
         badge = this.createBadge(container);
@@ -162,6 +170,12 @@ export class QualityBadge {
         badge.classList.add("has-format");
         badge.appendChild(text);
       }
+      if (this.isBitPerfect()) {
+        const check = document.createElement("span");
+        check.className = "clossless-bitperfect";
+        badge.classList.add("has-format");
+        badge.appendChild(check);
+      }
     }
 
     badge.addEventListener("click", (e) => {
@@ -206,7 +220,8 @@ export class QualityBadge {
     const content = document.createElement("span");
     content.className = "c-tooltip__content";
     for (const attr of scope) content.setAttribute(attr, "");
-    content.textContent = q.detail ? `${q.label} (${q.detail})` : q.label;
+    content.textContent =
+      (q.detail ? `${q.label} (${q.detail})` : q.label) + (this.isBitPerfect() ? " · Bit-perfect" : "");
     tip.appendChild(content);
     document.body.appendChild(tip);
 

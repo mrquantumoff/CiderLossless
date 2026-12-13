@@ -6,6 +6,7 @@ mod config;
 mod drm;
 mod libs;
 mod loudness;
+mod output;
 mod playback;
 mod server;
 mod settings;
