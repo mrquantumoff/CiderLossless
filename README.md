@@ -20,7 +20,8 @@ A custom Rust clone of [Adam-desktop](https://github.com/silentone12725/Adam-des
 
 ### 1. Build everything
 ```bash
-cd ~/git/CiderLossless
+git clone https://github.com/mrquantumoff/CiderLossless
+cd CiderLossless
 make all
 ```
 
@@ -38,7 +39,7 @@ make run
 ```
 
 ### 4. Load the plugin in Cider
-Copy or symlink `~/git/CiderLossless/plugin/dist` (`plugin.js` and `plugin.yml`) into your Cider plugins directory (e.g. `~/.config/sh.cider.genten/plugins/dev.ciderlossless.plugin/`), restart Cider, open **Settings → Plugins → Cider Lossless**, and sign in with your Apple ID to enable FairPlay ALAC decryption.
+Copy or symlink `plugin/dist` (`plugin.js` and `plugin.yml`) into your Cider plugins directory (e.g. `~/.config/sh.cider.genten/plugins/dev.ciderlossless.plugin/`), restart Cider, open **Settings → Plugins → Cider Lossless**, and sign in with your Apple ID to enable FairPlay ALAC decryption.
 
 ## API Endpoints (Engine)
 - `GET /api/v1/health` — Engine version, DRM status, and current playback snapshot

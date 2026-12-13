@@ -56,7 +56,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-if [ -t 1 ]; then B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; N=$'\e[0m'; else B= G= Y= R= N=; fi
+if [ -t 1 ]; then B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; N=$'\e[0m'; else B=''; G=''; Y=''; R=''; N=''; fi
 step() { printf '%s==>%s %s\n' "$B$G" "$N" "$*"; }
 warn() { printf '%swarning:%s %s\n' "$B$Y" "$N" "$*" >&2; }
 die()  { printf '%serror:%s %s\n' "$B$R" "$N" "$*" >&2; exit 1; }
@@ -66,7 +66,7 @@ have() { command -v "$1" >/dev/null 2>&1; }
 cider_plugin_dirs() {
     local d
     for d in "$CONFIG_HOME/sh.cider.genten" "$HOME/.var/app/sh.cider.genten/config/sh.cider.genten"; do
-        [ -d "$d" ] && echo "$d/plugins"
+        if [ -d "$d" ]; then echo "$d/plugins"; fi
     done
 }
 
@@ -82,7 +82,7 @@ uninstall() {
     rm -f "$BIN_DIR/cider-lossless-engine"
     rm -rf "$DATA_HOME/cider-lossless"
     local d
-    while read -r d; do [ -n "$d" ] && rm -rf "$d/$PLUGIN_ID"; done < <(cider_plugin_dirs)
+    while read -r d; do [ -n "$d" ] && rm -rf "${d:?}/$PLUGIN_ID"; done < <(cider_plugin_dirs)
     echo "Removed. Your FairPlay session and libraries remain in $CONFIG_HOME/cider-lossless;"
     echo "delete that directory to sign out completely."
 }
@@ -95,10 +95,17 @@ if [ "$UNINSTALL" = 1 ]; then uninstall; exit 0; fi
 [ "$(uname -m)" = x86_64 ] || die "CiderLossless currently supports x86_64 only (found $(uname -m))."
 for tool in curl tar sha256sum awk; do have "$tool" || die "'$tool' is required."; done
 
+# Read the linker cache once: `ldconfig -p | grep -q` makes ldconfig die of SIGPIPE,
+# which pipefail turns into a false "missing".
 missing_libs() {
-    local lib
+    local cache lib
+    cache=$( (ldconfig -p || /sbin/ldconfig -p) 2>/dev/null || true)
     for lib in libvlc.so.5 libcurl.so.4 libssl.so.3 libcrypto.so.3; do
-        ldconfig -p 2>/dev/null | grep -q "$lib" || echo "$lib"
+        case "$cache" in
+            *"$lib "*) ;;
+            *) compgen -G "/usr/lib*/$lib" >/dev/null || compgen -G "/usr/lib/*-linux-gnu/$lib" >/dev/null \
+                   || echo "$lib" ;;
+        esac
     done
 }
 

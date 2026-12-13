@@ -132,7 +132,7 @@ const atmosModes: { value: AtmosRoutingMode; label: string }[] = [
 
       <div v-else-if="!state.drm.libs_present" class="cl-warn">
         Android FairPlay libraries are missing. Run
-        <code>./scripts/fetch-fairplay-libs.sh</code> in <code>~/git/CiderLossless</code> and
+        the installer again (or <code>make fetch-fairplay</code> in a source checkout) and
         restart the engine.
       </div>
 
