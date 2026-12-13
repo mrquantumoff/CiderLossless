@@ -406,6 +406,78 @@ impl<S: SamplePuller> Source for StreamingFlacSource<'_, S> {
     }
 }
 
+/// Encoder config that only allows verbatim (and constant) subframes without stereo
+/// decorrelation, so a frame's size is bounded by its raw PCM size.
+fn verbatim_fallback_config(
+    compression_level: u8,
+) -> anyhow::Result<flacenc::error::Verified<FlacEncoderConfig>> {
+    let mut cfg = flac_config_for_level(compression_level);
+    cfg.stereo_coding.use_leftside = false;
+    cfg.stereo_coding.use_rightside = false;
+    cfg.stereo_coding.use_midside = false;
+    cfg.subframe_coding.use_fixed = false;
+    cfg.subframe_coding.use_lpc = false;
+    cfg.into_verified()
+        .map_err(|(_, e)| anyhow::anyhow!("invalid FLAC fallback configuration: {e}"))
+}
+
+/// Upper bound in bits for a frame whose subframes are all verbatim: samples plus
+/// generous room for the frame header, subframe headers and CRC-16.
+fn verbatim_frame_bits_bound(block_len: usize, channels: usize, bits_per_sample: usize) -> usize {
+    block_len * channels * bits_per_sample + 64 * 8
+}
+
+/// Same loop as `flacenc::encode_with_fixed_block_size`, but re-encodes any frame that
+/// comes out larger than raw PCM with the verbatim-only config. flacenc 0.5.1 keeps its
+/// Rice bit estimates in u32; loud 24-bit blocks overflow them, so a FIXED predictor
+/// whose residual takes hundreds of MB of unary bits can look like the cheapest choice.
+fn encode_frames_bounded<T: Source>(
+    config: &flacenc::error::Verified<FlacEncoderConfig>,
+    verbatim: &flacenc::error::Verified<FlacEncoderConfig>,
+    src: &mut T,
+    block_size: usize,
+) -> Result<flacenc::component::Stream, flacenc::error::EncodeError> {
+    let channels = src.channels();
+    let bits_per_sample = src.bits_per_sample();
+    let mut stream =
+        flacenc::component::Stream::new(src.sample_rate(), channels, bits_per_sample)?;
+    let mut buf = (
+        flacenc::source::FrameBuf::with_size(channels, block_size)?,
+        flacenc::source::Context::new(bits_per_sample, channels),
+    );
+
+    loop {
+        let read = src.read_samples(block_size, &mut buf)?;
+        if read == 0 {
+            break;
+        }
+        let frame_number = buf
+            .1
+            .current_frame_number()
+            .expect("context has a frame after a non-empty read");
+        let mut frame =
+            flacenc::encode_fixed_size_frame(config, &buf.0, frame_number, stream.stream_info())?;
+        if frame.count_bits() > verbatim_frame_bits_bound(read, channels, bits_per_sample) {
+            frame = flacenc::encode_fixed_size_frame(
+                verbatim,
+                &buf.0,
+                frame_number,
+                stream.stream_info(),
+            )?;
+        }
+        stream.add_frame(frame);
+    }
+
+    let (_, context) = buf;
+    stream
+        .stream_info_mut()
+        .set_md5_digest(&context.md5_digest());
+    stream
+        .stream_info_mut()
+        .set_total_samples(context.total_samples());
+    Ok(stream)
+}
+
 fn encode_stream_to_flac<S: SamplePuller>(
     puller: &mut S,
     out_path: &Path,
@@ -416,15 +488,17 @@ fn encode_stream_to_flac<S: SamplePuller>(
         .into_verified()
         .map_err(|(_, e)| anyhow::anyhow!("invalid FLAC encoder configuration: {e}"))?;
 
+    let verbatim = verbatim_fallback_config(compression_level)?;
+
     let frames_read = Arc::new(AtomicU64::new(0));
-    let source = StreamingFlacSource {
+    let mut source = StreamingFlacSource {
         puller,
         cancel,
         frames_read: Arc::clone(&frames_read),
         scratch: Vec::new(),
     };
 
-    let mut stream = flacenc::encode_with_fixed_block_size(&verified, source, verified.block_size)
+    let mut stream = encode_frames_bounded(&verified, &verbatim, &mut source, verified.block_size)
         .map_err(|e| anyhow::anyhow!("FLAC encoding failed: {e}"))?;
 
     if cancel.load(Ordering::SeqCst) {
@@ -817,6 +891,38 @@ mod tests {
         let d = std::env::temp_dir().join(format!("cl-transcode-{label}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// flacenc 0.5.1 encodes some loud, clipped 24-bit blocks hundreds of MB large (its
+    /// u32 Rice estimate overflows). No synthetic signal reproduces this reliably, so the
+    /// test reads a real offending block: raw s24le stereo, 4096 frames, at the path in
+    /// `CL_FLAC_OVERFLOW_BLOCK`.
+    #[test]
+    #[ignore = "needs CL_FLAC_OVERFLOW_BLOCK pointing at a real offending PCM block"]
+    fn flac_frames_never_exceed_raw_pcm_size() {
+        let path = std::env::var("CL_FLAC_OVERFLOW_BLOCK").expect("CL_FLAC_OVERFLOW_BLOCK");
+        let raw = std::fs::read(path).unwrap();
+        let samples: Vec<i32> = raw
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes([0, c[0], c[1], c[2]]) >> 8)
+            .collect();
+        let dir = temp_dir("overflow");
+        for level in 0u8..=8 {
+            let mut puller = SlicePuller {
+                samples: samples.clone(),
+                channels: 2,
+                bits_per_sample: 24,
+                sample_rate: 48000,
+                pos_frames: 0,
+            };
+            let out = dir.join(format!("l{level}.flac"));
+            encode_stream_to_flac(&mut puller, &out, level, &AtomicBool::new(false)).unwrap();
+            let size = std::fs::metadata(&out).unwrap().len() as usize;
+            assert!(size < raw.len() + 4096, "level {level}: {size} bytes for {} raw", raw.len());
+            assert_eq!(decode_audio_with_symphonia(&out, "flac", 24), samples, "level {level}");
+        }
     }
 
     #[test]
