@@ -78,7 +78,10 @@ export async function downloadCurrentAlbum(): Promise<boolean> {
       storefront
     );
     if (!tracks.length) throw new Error("No catalog tracks found in this album");
-    await rt.engine.enqueueDownloads(tracks, { storefront });
+    await rt.engine.enqueueDownloads(tracks, {
+      storefront,
+      group: downloadGroup("album", track.albumId, track.isLibraryAlbum),
+    });
   }
   notify("Album download queued", track.album || "Album");
   return true;
@@ -127,19 +130,25 @@ function unwrapMediaItem(raw: unknown): Record<string, any> | null {
   return null;
 }
 
-export async function downloadContextItem(rawItem: unknown): Promise<void> {
+/** Matches the engine's group key for album and playlist downloads (`library-albums:l.abc`). */
+export function downloadGroup(kind: "album" | "playlist", id: string, isLibrary: boolean): string {
+  return `${isLibrary ? "library-" : ""}${kind}s:${id}`;
+}
+
+/** Queues a song, album or playlist. Resolves to true once the engine accepted it. */
+export async function downloadContextItem(rawItem: unknown): Promise<boolean> {
   const rt = getPluginRuntime();
   const media = unwrapMediaItem(rawItem);
   // Cider PluginKit #6: addMediaItemContextMenuEntry may pass the menu entry itself instead of the item.
   if (!media) {
     rt?.openDownloads();
-    return;
+    return false;
   }
 
   try {
     const engineRt = requireReadyEngine();
     const ok = await ensureDownloadTosAccepted(engineRt.engine);
-    if (!ok) return;
+    if (!ok) return false;
 
     const storefront = ciderStorefront() ?? undefined;
     const type = String(media.type);
@@ -161,7 +170,7 @@ export async function downloadContextItem(rawItem: unknown): Promise<void> {
         { storefront }
       );
       notify("Download queued", title);
-      return;
+      return true;
     }
 
     if (type === "albums" || type === "library-albums") {
@@ -172,10 +181,13 @@ export async function downloadContextItem(rawItem: unknown): Promise<void> {
         if (!isTokenFallbackError(err)) throw err;
         const tracks = await fetchResourceTracksViaCider("album", id, isLibrary, storefront);
         if (!tracks.length) throw new Error("No catalog tracks found in this album");
-        await engineRt.engine.enqueueDownloads(tracks, { storefront });
+        await engineRt.engine.enqueueDownloads(tracks, {
+          storefront,
+          group: downloadGroup("album", id, isLibrary),
+        });
       }
       notify("Album download queued", title);
-      return;
+      return true;
     }
 
     if (type === "playlists" || type === "library-playlists") {
@@ -186,14 +198,19 @@ export async function downloadContextItem(rawItem: unknown): Promise<void> {
         if (!isTokenFallbackError(err)) throw err;
         const tracks = await fetchResourceTracksViaCider("playlist", id, isLibrary, storefront);
         if (!tracks.length) throw new Error("No catalog tracks found in this playlist");
-        await engineRt.engine.enqueueDownloads(tracks, { storefront });
+        await engineRt.engine.enqueueDownloads(tracks, {
+          storefront,
+          group: downloadGroup("playlist", id, isLibrary),
+        });
       }
       notify("Playlist download queued", title);
-      return;
+      return true;
     }
 
     rt?.openDownloads();
+    return false;
   } catch (err: any) {
     notify("Download failed", err?.message ?? String(err));
+    return false;
   }
 }

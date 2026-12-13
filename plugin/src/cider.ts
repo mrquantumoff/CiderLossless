@@ -288,3 +288,26 @@ export async function fetchContainerAudioTraits(ref: ContainerRef): Promise<stri
   const attrs = isLibrary ? item?.relationships?.catalog?.data?.[0]?.attributes : item?.attributes;
   return Array.isArray(attrs?.audioTraits) ? attrs.audioTraits.map(String) : [];
 }
+
+/** Catalog song IDs for library song IDs (`i.…`), for songs that have one. */
+export async function resolveLibraryCatalogIds(ids: string[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  for (let i = 0; i < ids.length; i += 100) {
+    const chunk = ids.slice(i, i + 100);
+    const resp: any = await v3<any>("/v1/me/library/songs", { ids: chunk.join(","), include: "catalog" });
+    const body = resp?.data?.data ? resp.data : resp;
+    for (const item of Array.isArray(body?.data) ? body.data : []) {
+      const catalog = extractCatalogTrack(item);
+      if (catalog && typeof item.id === "string") out.set(item.id, catalog.track_id);
+    }
+  }
+  return out;
+}
+
+/** Catalog song IDs of an album or playlist, in order. */
+export async function containerCatalogTrackIds(ref: ContainerRef): Promise<string[]> {
+  const kind = ref.type.includes("album") ? "album" : "playlist";
+  const isLibrary = ref.type.startsWith("library-");
+  const tracks = await fetchResourceTracksViaCider(kind, ref.id, isLibrary);
+  return tracks.map((t) => t.track_id);
+}

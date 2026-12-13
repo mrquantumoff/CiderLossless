@@ -68,11 +68,18 @@ export interface EngineSettings {
   flac_compression_level: number;
   download_lyrics: boolean;
   download_tos_acknowledged: boolean;
+  max_parallel_downloads: number;
 }
+
+export const MAX_PARALLEL_DOWNLOADS = 8;
 
 export interface DownloadJobSnapshot {
   id: string;
   track_id: string;
+  /** The ID the job was requested with (library `i.…` IDs stay here after resolving). */
+  source_id: string;
+  /** `albums:<id>`, `library-playlists:<id>`, … when queued from an album or playlist. */
+  group: string | null;
   title: string | null;
   artist: string | null;
   album: string | null;
@@ -102,6 +109,27 @@ export interface DownloadSummary {
   failed: number;
   cancelled: number;
   active: DownloadJobSnapshot | null;
+  active_items: DownloadJobSnapshot[];
+  max_parallel: number;
+  groups: DownloadGroupProgress[];
+}
+
+export interface DownloadGroupProgress {
+  id: string;
+  total: number;
+  done: number;
+  failed: number;
+  cancelled: number;
+  active: number;
+  queued: number;
+  progress_pct: number;
+}
+
+export interface DownloadLookupItem {
+  id: string;
+  job_id: string;
+  status: DownloadItemStatus;
+  progress_pct: number;
 }
 
 export interface DownloadsPage {
@@ -123,6 +151,9 @@ export const emptyDownloadSummary: DownloadSummary = {
   failed: 0,
   cancelled: 0,
   active: null,
+  active_items: [],
+  max_parallel: 1,
+  groups: [],
 };
 
 export interface CacheUsage {
@@ -141,6 +172,8 @@ export interface AudioFormatInfo {
   is_hi_res: boolean;
   is_apple_digital_master: boolean;
   cached: boolean;
+  /** Playing a downloaded FLAC/WAV from the download folder. */
+  local_file?: boolean;
 }
 
 export interface PlaybackSnapshot {
@@ -189,6 +222,7 @@ export interface DisplayQuality {
   channels: number | null;
   isAppleDigitalMaster: boolean;
   cached: boolean;
+  localFile: boolean;
 }
 
 export const emptyQuality: DisplayQuality = {
@@ -203,6 +237,7 @@ export const emptyQuality: DisplayQuality = {
   channels: null,
   isAppleDigitalMaster: false,
   cached: false,
+  localFile: false,
 };
 
 export const losslessState = reactive({

@@ -38,7 +38,8 @@ const statusBadge = computed(() => {
   if (dl.value.state === "scanning") return "Scanning library…";
   if (dl.value.state === "downloading") {
     const done = dl.value.completed + dl.value.skipped;
-    return `Downloading ${done}/${dl.value.total}`;
+    const running = dl.value.active_items?.length ?? 0;
+    return `Downloading ${done}/${dl.value.total}${running > 1 ? ` · ${running} at once` : ""}`;
   }
   if (dl.value.state === "paused") return "Paused";
   if (dl.value.total > 0) return `${dl.value.completed}/${dl.value.total} done`;
@@ -54,7 +55,7 @@ const badgeClass = computed(() => {
 const overallPct = computed(() => {
   if (dl.value.total <= 0) return 0;
   const done = dl.value.completed + dl.value.skipped + dl.value.failed + dl.value.cancelled;
-  const activeFrac = dl.value.active ? dl.value.active.progress_pct / 100 : 0;
+  const activeFrac = (dl.value.active_items ?? []).reduce((sum, j) => sum + j.progress_pct / 100, 0);
   return Math.min(100, Math.round(((done + activeFrac) / dl.value.total) * 100));
 });
 
@@ -180,8 +181,7 @@ watch(
     dl.value.failed,
     dl.value.cancelled,
     dl.value.queued,
-    dl.value.active?.id,
-    dl.value.active?.status,
+    (dl.value.active_items ?? []).map((j) => `${j.id}:${j.status}`).join(","),
   ],
   () => {
     if (filter.value === "cancelled" && dl.value.cancelled === 0) {
@@ -315,19 +315,19 @@ onUnmounted(() => {
             </div>
             <div class="cl-progress"><div class="cl-progress__bar" :style="{ width: `${overallPct}%` }" /></div>
 
-            <div v-if="dl.active" class="cl-dl-active">
+            <div v-for="job in dl.active_items ?? []" :key="job.id" class="cl-dl-active">
               <div class="cl-dl-summary-row">
                 <span class="st-desc">
-                  <strong>{{ dl.active.title || dl.active.track_id }}</strong>
-                  <template v-if="dl.active.artist"> — {{ dl.active.artist }}</template>
+                  <strong>{{ job.title || job.track_id }}</strong>
+                  <template v-if="job.artist"> — {{ job.artist }}</template>
                 </span>
-                <span class="st-desc">{{ dl.active.stage }} ({{ dl.active.progress_pct }}%)</span>
+                <span class="st-desc">{{ job.stage }} ({{ job.progress_pct }}%)</span>
               </div>
               <div class="cl-progress cl-progress--sub">
-                <div class="cl-progress__bar" :style="{ width: `${dl.active.progress_pct}%` }" />
+                <div class="cl-progress__bar" :style="{ width: `${job.progress_pct}%` }" />
               </div>
-              <div v-if="dl.active.total_bytes" class="st-desc">
-                {{ formatBytes(dl.active.bytes_downloaded) }} / {{ formatBytes(dl.active.total_bytes) }}
+              <div v-if="job.total_bytes" class="st-desc">
+                {{ formatBytes(job.bytes_downloaded) }} / {{ formatBytes(job.total_bytes) }}
               </div>
             </div>
 

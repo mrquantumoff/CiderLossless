@@ -11,7 +11,9 @@ const q = computed(() => state.quality);
 
 const source = computed(() =>
   q.value.source === "engine"
-    ? q.value.cached
+    ? q.value.localFile
+      ? "Downloaded file"
+      : q.value.cached
       ? "Lossless engine, from cache"
       : "Lossless engine"
     : "Cider"

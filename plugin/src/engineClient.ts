@@ -1,6 +1,7 @@
 import {
   CacheUsage,
   DownloadItemStatus,
+  DownloadLookupItem,
   DownloadsPage,
   DownloadSummary,
   DrmStatus,
@@ -236,7 +237,7 @@ export class EngineClient {
 
   async enqueueDownloads(
     tracks: EnqueueTrackPayload[],
-    opts: { storefront?: string; overwrite?: boolean; acknowledge_tos?: boolean } = {}
+    opts: { storefront?: string; overwrite?: boolean; acknowledge_tos?: boolean; group?: string } = {}
   ): Promise<DownloadSummary> {
     const summary = await this.post<DownloadSummary>("/api/v1/downloads/enqueue", {
       tracks,
@@ -244,6 +245,11 @@ export class EngineClient {
     });
     losslessState.downloads = summary;
     return summary;
+  }
+
+  /** Download status of the newest job for each catalog or library song ID. */
+  async lookupDownloads(ids: string[]): Promise<DownloadLookupItem[]> {
+    return this.post<DownloadLookupItem[]>("/api/v1/downloads/lookup", { ids });
   }
 
   async downloadAlbum(

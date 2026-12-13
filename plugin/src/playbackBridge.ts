@@ -420,6 +420,7 @@ export class PlaybackBridge {
         channels: fmt.channels || 2,
         isAppleDigitalMaster: fmt.is_apple_digital_master,
         cached: fmt.cached,
+        localFile: fmt.local_file === true,
       };
     }
 

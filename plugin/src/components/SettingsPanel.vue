@@ -3,7 +3,7 @@ import { computed, onMounted, ref, watch } from "vue";
 import StSwitch from "./StSwitch.vue";
 import { closeModalOf } from "../modal";
 import PluginConfig from "../plugin.config";
-import { AtmosRoutingMode, CacheUsage, formatBytes, losslessState } from "../state";
+import { AtmosRoutingMode, CacheUsage, formatBytes, losslessState, MAX_PARALLEL_DOWNLOADS } from "../state";
 import { applyPluginSettings, getPluginRuntime, usePluginConfig } from "../runtime";
 import { ciderNormalization, ciderStorefront } from "../cider";
 import { downloadEntireLibrary } from "../downloadActions";
@@ -465,6 +465,21 @@ onMounted(() => {
             @change="setDownloadSetting({ flac_compression_level: Number(($event.target as HTMLSelectElement).value) })"
           >
             <option v-for="lvl in flacLevels" :key="lvl.value" :value="lvl.value">{{ lvl.label }}</option>
+          </select>
+        </div>
+        <div class="st-tile">
+          <div class="st-text">
+            <div class="st-title">Parallel downloads</div>
+            <div class="st-desc">How many tracks download at the same time.</div>
+          </div>
+          <select
+            class="cl-select"
+            aria-label="Parallel downloads"
+            :value="state.engineSettings?.max_parallel_downloads ?? 3"
+            :disabled="!state.engineSettings || busy"
+            @change="setDownloadSetting({ max_parallel_downloads: Number(($event.target as HTMLSelectElement).value) })"
+          >
+            <option v-for="n in MAX_PARALLEL_DOWNLOADS" :key="n" :value="n">{{ n === 1 ? "1 (one at a time)" : n }}</option>
           </select>
         </div>
         <div class="st-tile">
