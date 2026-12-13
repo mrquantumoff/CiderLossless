@@ -252,6 +252,7 @@ pub enum DownloadError {
 #[derive(Debug, Error)]
 pub enum FolderPickerError {
     #[error("No native folder picker (zenity, kdialog, or yad) is installed")]
+    #[cfg_attr(windows, allow(dead_code))] // Windows always has its shell dialog
     Unavailable,
     #[error("Folder picker failed: {0}")]
     Failed(String),
@@ -2322,7 +2323,18 @@ fn clamp_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// Opens the shell's folder dialog.
+#[cfg(windows)]
+pub async fn pick_folder(initial_dir: &Path) -> Result<Option<PathBuf>, FolderPickerError> {
+    let _ = std::fs::create_dir_all(initial_dir);
+    let initial = initial_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::winpick::pick_folder(&initial))
+        .await
+        .map_err(|e| FolderPickerError::Failed(e.to_string()))?
+}
+
 /// Opens a native Linux directory chooser (`zenity`, `kdialog`, or `yad`) without invoking a shell.
+#[cfg(not(windows))]
 pub async fn pick_folder(initial_dir: &Path) -> Result<Option<PathBuf>, FolderPickerError> {
     let _ = std::fs::create_dir_all(initial_dir);
     let mut with_slash = initial_dir.to_string_lossy().into_owned();

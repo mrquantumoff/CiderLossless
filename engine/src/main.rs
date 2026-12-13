@@ -20,6 +20,8 @@ mod transcode;
 mod vlc;
 #[cfg(windows)]
 mod winlog;
+#[cfg(windows)]
+mod winpick;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
