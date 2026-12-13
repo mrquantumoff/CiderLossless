@@ -17,7 +17,7 @@ use tracing::warn;
 /// Vorbis comment / ID3 TXXX key holding the catalog song ID in files we write.
 pub const APPLE_MUSIC_ID_TAG: &str = "APPLE_MUSIC_ID";
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct IndexEntry {
     pub path: String,
     /// "FLAC" or "WAV".

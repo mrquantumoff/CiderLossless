@@ -1050,6 +1050,9 @@ impl DownloadManager {
             self.mark_cancelled(job_id);
             return;
         }
+        if !job.overwrite && self.skip_if_indexed(job_id, &[&job.snap.source_id, &track_id], None) {
+            return;
+        }
         if !self.drm.is_ready() {
             self.mark_failed(job_id, "FairPlay DRM is not ready — sign in again");
             return;
@@ -1071,6 +1074,11 @@ impl DownloadManager {
             {
                 Ok(Some(resolved)) => {
                     track_id = resolved.track_id;
+                    if !job.overwrite
+                        && self.skip_if_indexed(job_id, &[&track_id], Some(&job.snap.source_id))
+                    {
+                        return;
+                    }
                     self.update_job(job_id, |snap| {
                         snap.track_id = track_id.clone();
                         if resolved.title.is_some() {
@@ -1743,6 +1751,47 @@ impl DownloadManager {
         Some((bytes, mime))
     }
 
+    /// Marks the job skipped when the download index already has a file for any of `ids`,
+    /// wherever it is saved and in whichever format. `alias` (a library ID) is remembered
+    /// so later lookups by that ID find the file too.
+    fn skip_if_indexed(&self, job_id: &str, ids: &[&str], alias: Option<&str>) -> bool {
+        let Some((catalog_id, entry)) = ids.iter().find_map(|id| self.index.get(id)) else {
+            return false;
+        };
+        if let Some(alias) = alias.filter(|a| *a != catalog_id && !entry.aliases.iter().any(|x| x == a)) {
+            self.index.record(&catalog_id, Some(alias), entry.clone());
+        }
+        info!(job_id = %job_id, path = %entry.path, "Already downloaded; skipping");
+        let lyrics_status = if Path::new(&entry.path).with_extension("lrc").exists()
+            || Path::new(&entry.path).with_extension("txt").exists()
+        {
+            LyricsStatus::Downloaded
+        } else {
+            LyricsStatus::None
+        };
+        self.update_job(job_id, |snap| {
+            snap.track_id = catalog_id.clone();
+            snap.status = DownloadItemStatus::Skipped;
+            snap.stage = Some("Already downloaded".into());
+            snap.progress_pct = 100;
+            snap.format = Some(entry.format.clone());
+            snap.sample_rate = (entry.sample_rate > 0).then_some(entry.sample_rate);
+            snap.bit_depth = (entry.bit_depth > 0).then_some(entry.bit_depth);
+            snap.output_path = Some(entry.path.clone());
+            snap.lyrics_status = lyrics_status;
+            if snap.title.is_none() {
+                snap.title = entry.title.clone();
+            }
+            if snap.artist.is_none() {
+                snap.artist = entry.artist.clone();
+            }
+            if snap.album.is_none() {
+                snap.album = entry.album.clone();
+            }
+        });
+        true
+    }
+
     fn mark_skipped(&self, job_id: &str, reason: &str, lyrics_status: LyricsStatus) {
         self.update_job(job_id, |snap| {
             snap.status = DownloadItemStatus::Skipped;
@@ -2319,6 +2368,49 @@ mod tests {
         assert_eq!(s.failed, 7);
         assert!(s.active_items.is_empty());
         assert!(mgr.state.lock().unwrap().active.is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn songs_in_the_index_are_skipped_without_downloading_wherever_they_are_saved() {
+        let tmp = std::env::temp_dir().join(format!("cl-dl-indexed-{}", uuid::Uuid::new_v4()));
+        let (mgr, _) = make_test_mgr_with_worker(&tmp, true, true);
+        // Saved under a name the engine would not pick today.
+        let file = tmp.join("old name.flac");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(&file, b"flac").unwrap();
+        mgr.index().record(
+            "555",
+            Some("i.lib5"),
+            crate::download_index::IndexEntry {
+                path: file.to_string_lossy().into_owned(),
+                format: "FLAC".into(),
+                sample_rate: 48000,
+                bit_depth: 24,
+                title: Some("Five".into()),
+                ..Default::default()
+            },
+        );
+        let track = |id: &str| ResolvedTrack { track_id: id.into(), title: None, artist: None, album: None };
+        // DRM is not signed in: anything that would really download fails.
+        mgr.enqueue_resolved(vec![track("555"), track("i.lib5"), track("777")], None, None, None, false, None);
+        for _ in 0..200 {
+            if mgr.summary().queued == 0 && mgr.summary().active_items.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let st = mgr.state.lock().unwrap();
+        let by_source = |id: &str| st.jobs.iter().find(|j| j.snap.source_id == id).unwrap().snap.clone();
+        for id in ["555", "i.lib5"] {
+            let snap = by_source(id);
+            assert_eq!(snap.status, DownloadItemStatus::Skipped, "{id}");
+            assert_eq!(snap.track_id, "555");
+            assert_eq!(snap.output_path.as_deref(), Some(file.to_string_lossy().as_ref()));
+            assert_eq!(snap.title.as_deref(), Some("Five"));
+        }
+        assert_eq!(by_source("777").status, DownloadItemStatus::Failed);
+        drop(st);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
