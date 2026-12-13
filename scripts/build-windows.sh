@@ -27,6 +27,12 @@ VLC_SHA256=9d2b24d6bc4196b3da8d181a3878678ba272e2a7690321f8826da76a69b2fb9c
 VLC_PLUGINS=(access audio_filter audio_mixer audio_output codec demux logger misc packetizer stream_extractor stream_filter)
 MINGW=x86_64-w64-mingw32
 MINGW_BIN="$(dirname "$("$MINGW-gcc" -print-libgcc-file-name)")"
+# MSYS2 keeps the runtime DLLs next to the compiler and ships objdump unprefixed.
+MINGW_GCC_BIN="$(dirname "$(command -v "$MINGW-gcc")")"
+OBJDUMP="$(command -v "$MINGW-objdump" || command -v objdump)" || {
+    echo "build-windows: $MINGW-objdump not found; it lists the MinGW DLLs to bundle" >&2
+    exit 1
+}
 
 "$MINGW-gcc" -dumpspecs | grep -q ucrt || {
     echo "build-windows: $MINGW-gcc does not target UCRT; the loader and DRM DLLs must share the C runtime" >&2
@@ -97,11 +103,11 @@ bundle_mingw_runtime() {
         local bin="${queue[0]}"
         queue=("${queue[@]:1}")
         local dll
-        for dll in $("$MINGW-objdump" -p "$bin" | sed -n 's/^\s*DLL Name: //p'); do
+        for dll in $("$OBJDUMP" -p "$bin" | sed -n 's/^\s*DLL Name: //p'); do
             [ -n "${seen[$dll]:-}" ] && continue
             seen[$dll]=1
             local candidate
-            for candidate in "$MINGW_BIN/$dll" "/usr/$MINGW/bin/$dll"; do
+            for candidate in "$MINGW_BIN/$dll" "/usr/$MINGW/bin/$dll" "$MINGW_GCC_BIN/$dll"; do
                 if [ -f "$candidate" ]; then
                     cp "$candidate" "$stage/"
                     queue+=("$candidate")
