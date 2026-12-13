@@ -23,3 +23,7 @@
 /drm/tests/*_test
 /drm/tests/test_drm_linux
 /drm/build-windows/
+
+# Windows cross-build
+/build/
+/dist/
