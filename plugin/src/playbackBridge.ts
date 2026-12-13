@@ -6,6 +6,7 @@ import {
   ciderNormalization,
   ciderOutputGain,
   isCiderAtmosEnabled,
+  lastUserSeekTime,
   ciderPositionMs,
   ciderStorefront,
   ciderStreamFlavor,
@@ -24,13 +25,25 @@ import {
 } from "./state";
 
 const TICK_MS = 250;
-/** Cider's clock may lead or trail the engine by this much before it is pulled back. */
-const MAX_DRIFT_MS = 35;
-const RESYNC_COOLDOWN_MS = 2000;
-/** Bounds for the learned seek lead (Cider lands slightly behind where it is told to seek). */
-const MAX_SEEK_LEAD_MS = 400;
-/** Cider events caused by our own clock corrections are ignored for this long. */
+/*
+ * Clock sync. The engine is what you hear, so it is the master clock; Cider (muted) drives
+ * lyrics and the scrubber and follows it. Small drift is corrected by nudging the muted audio
+ * element's playbackRate, which is inaudible and, unlike seeking, doesn't make Cider rebuffer
+ * and lose its place. Only large offsets (user seeks, a late start) are fixed with a seek.
+ */
+/** Drift within this band leaves Cider at normal speed. */
+const DEADBAND_MS = 10;
+/** Rate change per ms of drift (100 ms ahead → 8% slower), capped at ±MAX_RATE_DELTA. */
+const RATE_GAIN = 0.0008;
+const MAX_RATE_DELTA = 0.08;
+/** Beyond this, seek Cider instead of slewing it. */
+const HARD_SEEK_MS = 300;
+const SEEK_COOLDOWN_MS = 3000;
+/** Cider events caused by our own seeks are ignored for this long. */
 const SELF_SEEK_GRACE_MS = 900;
+/** A Cider "seeked" event counts as the user's if a seek action ran this recently. */
+const USER_SEEK_WINDOW_MS = 3000;
+const NATIVE_RATE = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "playbackRate")!;
 
 /**
  * Where the engine should start. Cider keeps playing (muted) while the engine fetches and
@@ -68,10 +81,11 @@ export class PlaybackBridge {
   private lastRawGain: number | null = null;
   private acceptedGain: number | null = null;
   private selfSeekUntil = 0;
-  private lastResyncAt = 0;
+  private lastSeekAt = 0;
+  private rateShadowEl: HTMLAudioElement | null = null;
+  private lastCiderTime = -1;
+  private currentId: string | null = null;
   /** Learned from each correction's residual so the next seek lands on the engine clock. */
-  private seekLeadMs = 0;
-  private pendingResidualCheck = false;
   private engineWasReady = false;
 
   private readonly onPlay = () => this.ciderTransport("play");
@@ -105,6 +119,7 @@ export class PlaybackBridge {
 
   private tick() {
     this.bindAudioElement(ciderAudioElement());
+    lastUserSeekTime(); // installs the seek watcher early
     const item = appleMusicStore()?.nowPlayingItem;
     const id = catalogId(item);
 
@@ -125,6 +140,7 @@ export class PlaybackBridge {
   }
 
   private async routeTrack(item: any, id: string | null) {
+    this.currentId = id;
     if (!id) {
       this.useCider();
       return;
@@ -204,28 +220,81 @@ export class PlaybackBridge {
     }
   }
 
+  /** The engine's position for the track Cider is on, or null if it is playing something else. */
   private engineClockMs(): number | null {
     const pb = losslessState.playback;
-    if (!pb || pb.state !== "playing" || !pb.sampled_at_ms) return null;
+    if (!pb || pb.state !== "playing" || !pb.sampled_at_ms || pb.track_id !== this.currentId) return null;
     return pb.position_ms + Math.max(0, Date.now() - pb.sampled_at_ms);
+  }
+
+  /**
+   * Steers the muted audio element's real playback rate. Cider treats any outside change of
+   * `playbackRate` as the user picking a playback speed (and shows it), so while we steer, the
+   * element gets an own `playbackRate` property that keeps reporting Cider's value and takes
+   * Cider's writes; the real rate is set through the native setter.
+   */
+  private setCiderRate(rate: number) {
+    const el = ciderAudioElement();
+    if (!el) return;
+    if (rate === 1 && this.rateShadowEl !== el) return;
+    this.shadowRate(el);
+    if (Math.abs(NATIVE_RATE.get!.call(el) - rate) > 0.002) NATIVE_RATE.set!.call(el, rate);
+  }
+
+  private shadowRate(el: HTMLAudioElement) {
+    if (this.rateShadowEl === el) return;
+    this.unshadowRate();
+    let reported = NATIVE_RATE.get!.call(el) as number;
+    Object.defineProperty(el, "playbackRate", {
+      configurable: true,
+      get: () => reported,
+      set: (v: number) => {
+        reported = v;
+      },
+    });
+    this.rateShadowEl = el;
+  }
+
+  /** Hands the rate back to Cider, restoring whatever speed it last set. */
+  private unshadowRate() {
+    const el = this.rateShadowEl;
+    if (!el) return;
+    const reported = el.playbackRate;
+    delete (el as any).playbackRate;
+    try {
+      NATIVE_RATE.set!.call(el, reported);
+    } catch {
+      // ignore
+    }
+    this.rateShadowEl = null;
   }
 
   private syncClock() {
     const now = Date.now();
+    const el = ciderAudioElement();
     const engineMs = this.engineClockMs();
-    if (engineMs === null || !isCiderPlaying() || appleMusicStore()?.isSeeking) return;
-    if (now - this.lastResyncAt < RESYNC_COOLDOWN_MS) return;
-    const drift = ciderPositionMs() - engineMs;
-    if (this.pendingResidualCheck) {
-      // Whatever is left after the previous correction is seek latency; lead by it next time.
-      this.pendingResidualCheck = false;
-      this.seekLeadMs = Math.max(0, Math.min(MAX_SEEK_LEAD_MS, this.seekLeadMs - drift * 0.7));
+    const ciderTime = el?.currentTime ?? -1;
+    // Only steer a Cider clock that is actually running (not loading, stalled or seeking).
+    const advancing = ciderTime !== this.lastCiderTime;
+    this.lastCiderTime = ciderTime;
+    if (!el || engineMs === null || el.paused || el.seeking || el.readyState < 3 || !advancing || appleMusicStore()?.isSeeking) {
+      this.setCiderRate(1);
+      return;
     }
-    if (Math.abs(drift) <= MAX_DRIFT_MS) return;
-    this.lastResyncAt = now;
-    this.selfSeekUntil = now + SELF_SEEK_GRACE_MS;
-    this.pendingResidualCheck = true;
-    seekCider(engineMs + this.seekLeadMs);
+    const drift = ciderTime * 1000 - engineMs;
+    if (Math.abs(drift) > HARD_SEEK_MS) {
+      this.setCiderRate(1);
+      if (now - this.lastSeekAt < SEEK_COOLDOWN_MS) return;
+      // Never push Cider to (or past) the end of its track; that would skip the song.
+      const durationMs = el.duration * 1000;
+      if (Number.isFinite(durationMs) && engineMs > durationMs - 1500) return;
+      this.lastSeekAt = now;
+      this.selfSeekUntil = now + SELF_SEEK_GRACE_MS;
+      seekCider(engineMs);
+      return;
+    }
+    const delta = Math.abs(drift) <= DEADBAND_MS ? 0 : Math.max(-MAX_RATE_DELTA, Math.min(MAX_RATE_DELTA, drift * RATE_GAIN));
+    this.setCiderRate(1 - delta);
   }
 
   private ciderTransport(kind: "play" | "pause") {
@@ -240,12 +309,15 @@ export class PlaybackBridge {
 
   private ciderSeeked() {
     if (!this.routeLossless || Date.now() < this.selfSeekUntil) return;
-    this.lastResyncAt = Date.now();
+    // Only the user's seeks move the engine; Cider's own clock jumps are undone by syncClock.
+    if (Date.now() - lastUserSeekTime() > USER_SEEK_WINDOW_MS) return;
+    this.lastSeekAt = Date.now();
     this.engine.seek(ciderPositionMs()).catch(() => {});
   }
 
   private bindAudioElement(el: HTMLAudioElement | null) {
     if (el === this.boundEl) return;
+    if (this.rateShadowEl && this.rateShadowEl !== el) this.unshadowRate();
     if (this.boundEl) {
       this.boundEl.removeEventListener("play", this.onPlay);
       this.boundEl.removeEventListener("pause", this.onPause);
@@ -278,6 +350,7 @@ export class PlaybackBridge {
   }
 
   private unmuteCider() {
+    this.unshadowRate();
     if (!this.mutedByUs) return;
     const el = ciderAudioElement();
     if (el) el.muted = false;

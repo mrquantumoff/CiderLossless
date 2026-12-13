@@ -92,8 +92,34 @@ export function isCiderPlaying(): boolean {
   return appleMusicStore()?.isPlaying === true;
 }
 
+let internalSeek = false;
+let lastUserSeekAt = 0;
+const watchedStores = new WeakSet<object>();
+
+/** Seeks Cider for clock sync; not counted as a user seek. */
 export function seekCider(ms: number): void {
-  appleMusicStore()?.seekTo?.(Math.max(0, ms) / 1000);
+  internalSeek = true;
+  try {
+    appleMusicStore()?.seekTo?.(Math.max(0, ms) / 1000);
+  } finally {
+    internalSeek = false;
+  }
+}
+
+/**
+ * When the user last seeked through Cider (scrubber, lyrics, remote API). Cider's player also
+ * moves its own clock (e.g. skipping ahead after a stall); those don't go through the store's
+ * seek actions, so they are not counted and the engine doesn't follow them.
+ */
+export function lastUserSeekTime(): number {
+  const store = appleMusicStore();
+  if (store && typeof store.$onAction === "function" && !watchedStores.has(store)) {
+    watchedStores.add(store);
+    store.$onAction(({ name }: { name: string }) => {
+      if (!internalSeek && /seek/i.test(name)) lastUserSeekAt = Date.now();
+    });
+  }
+  return lastUserSeekAt;
 }
 
 export function ciderAudioElement(): HTMLAudioElement | null {

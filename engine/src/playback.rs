@@ -270,6 +270,7 @@ impl PlaybackManager {
             prev.stream.abort();
         }
         self.vlc.stop();
+        self.clock.lock().unwrap().restart(req.start_ms.unwrap_or(0), std::time::Instant::now());
 
         let settings = self.settings.get();
         let storefront = req.storefront.as_deref().unwrap_or(&settings.storefront);
@@ -472,6 +473,7 @@ impl PlaybackManager {
     }
 
     pub fn seek_ms(&self, pos_ms: i64) {
+        self.clock.lock().unwrap().restart(pos_ms, std::time::Instant::now());
         self.vlc.seek_ms(pos_ms);
         self.emit();
     }
