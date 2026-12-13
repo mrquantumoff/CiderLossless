@@ -69,6 +69,16 @@ export function ciderVolume(): number {
 }
 
 /**
+ * The amplitude Cider itself would play the current track at: its player's primary gain node
+ * carries volume × loudness-normalization gain, with Cider's own loudness source (Apple's
+ * audio analysis when available), caps and target LUFS. Null if the node isn't available.
+ */
+export function ciderOutputGain(): number | null {
+  const v = Number(appleMusicStore()?.player?.primaryGainNode?.gain?.value);
+  return Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+/**
  * Cider's playback clock in ms; lyrics and the scrubber follow it. The audio element's
  * clock is precise, while the store's `currentTime` only updates a few times a second.
  */

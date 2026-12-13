@@ -16,6 +16,11 @@ const source = computed(() =>
 );
 
 const loudness = computed(() => {
+  const c = state.ciderLoudness;
+  if (q.value.source === "engine" && c) {
+    if (!c.enabled) return "Off";
+    return `${c.targetLufs} LUFS · ${c.gainDb > 0 ? "+" : ""}${c.gainDb.toFixed(1)} dB`;
+  }
   const n = state.playback?.normalization;
   if (q.value.source !== "engine" || !n) return null;
   if (!n.enabled) return "Off";

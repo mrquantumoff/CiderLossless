@@ -4,6 +4,7 @@ import {
   appleMusicStore,
   ciderAudioElement,
   ciderNormalization,
+  ciderOutputGain,
   isCiderAtmosEnabled,
   ciderPositionMs,
   ciderStorefront,
@@ -30,6 +31,18 @@ const RESYNC_COOLDOWN_MS = 2000;
 const MAX_SEEK_LEAD_MS = 400;
 /** Cider events caused by our own clock corrections are ignored for this long. */
 const SELF_SEEK_GRACE_MS = 900;
+
+/**
+ * Where the engine should start. Cider keeps playing (muted) while the engine fetches and
+ * decrypts, so near the start of a track its position is just that loading time: start the
+ * engine at 0 to keep the intro, and the clock sync pulls Cider back. Further in, the user
+ * resumed or seeked mid-song, so follow Cider.
+ */
+const INTRO_GRACE_MS = 5000;
+function startPositionMs(): number {
+  const pos = ciderPositionMs();
+  return pos < INTRO_GRACE_MS ? 0 : Math.round(pos);
+}
 
 function catalogId(item: any): string | null {
   const params = item?.attributes?.playParams;
@@ -130,7 +143,7 @@ export class PlaybackBridge {
       await this.engine.playTrack({
         track_id: id,
         storefront: ciderStorefront() ?? undefined,
-        start_ms: Math.round(ciderPositionMs()),
+        start_ms: startPositionMs(),
       });
       if (!isCiderPlaying()) await this.engine.pause();
       losslessState.lastBridgeError = null;
@@ -152,12 +165,21 @@ export class PlaybackBridge {
 
   /** Mirrors Cider's effective volume and Sound Check settings (incl. its target LUFS). */
   private async syncAudioLevel() {
-    const volume = ciderVolume();
+    // Prefer Cider's own output gain (volume × its normalization gain) so both paths are
+    // equally loud; the engine's Sound Check estimate is only a fallback.
+    const norm = ciderNormalization();
+    const output = ciderOutputGain();
+    const userVolume = ciderVolume();
+    losslessState.ciderLoudness =
+      output !== null && userVolume > 0
+        ? { enabled: norm.enabled, targetLufs: norm.targetLufs, gainDb: 20 * Math.log10(Math.max(output, 1e-6) / userVolume) }
+        : null;
+    const volume = output ?? userVolume;
+    if (output !== null) norm.enabled = false;
     if (Math.abs(volume - this.sentVolume) > 0.0005) {
       this.sentVolume = volume;
       await this.engine.setVolume(volume).catch(() => {});
     }
-    const norm = ciderNormalization();
     const normKey = `${norm.enabled}|${norm.targetLufs}`;
     if (normKey !== this.sentNormalization) {
       this.sentNormalization = normKey;

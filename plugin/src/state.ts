@@ -138,6 +138,8 @@ export const losslessState = reactive({
   routing: { route: "cider", reason: "Idle" } as RoutingDecision,
   quality: { ...emptyQuality } as DisplayQuality,
   lastBridgeError: null as string | null,
+  /** Loudness gain mirrored from Cider's player, when available. */
+  ciderLoudness: null as { enabled: boolean; targetLufs: number; gainDb: number } | null,
   update: null as { version: string; url: string } | null,
 });
 
