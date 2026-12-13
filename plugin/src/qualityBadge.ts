@@ -23,8 +23,8 @@ const CSS = `
 }
 /* Lossless icon plus "24/44.1". */
 .${BADGE_CLASS}.has-format {
-  display: inline-flex !important; align-items: center; gap: 3px;
-  width: auto !important; padding: 0 6px 0 5px; border-radius: 999px !important;
+  display: inline-flex !important; align-items: center; gap: 5px;
+  width: auto !important; padding: 0 7px 0 6px; border-radius: 999px !important;
 }
 .${BADGE_CLASS} .clossless-format {
   font-size: 9.5px; font-weight: 700; line-height: 1; letter-spacing: 0.01em;

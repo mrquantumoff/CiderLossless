@@ -36,8 +36,17 @@ export function ciderStorefront(): string | null {
   return typeof id === "string" && /^[a-z]{2}$/.test(id) ? id : null;
 }
 
+/**
+ * Whether Cider would play Dolby Atmos right now. Besides the global switch, Cider keeps a
+ * per-output-device choice (`audio.atmos.devicePreferences[deviceId]`: "off", "binaural", ...)
+ * for the device in `audio.deviceOutput`, falling back to the "default" entry.
+ */
 export function isCiderAtmosEnabled(): boolean {
-  return ciderSetting<boolean>("audio.atmos.enabled") === true;
+  if (ciderSetting<boolean>("audio.atmos.enabled") !== true) return false;
+  const prefs = ciderSetting<Record<string, string>>("audio.atmos.devicePreferences") ?? {};
+  const device = ciderSetting<string>("audio.deviceOutput") || "default";
+  const pref = prefs[device] ?? prefs.default;
+  return pref !== "off";
 }
 
 export interface CiderNormalization {

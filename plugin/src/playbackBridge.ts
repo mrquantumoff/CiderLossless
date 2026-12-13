@@ -4,6 +4,7 @@ import {
   appleMusicStore,
   ciderAudioElement,
   ciderNormalization,
+  isCiderAtmosEnabled,
   ciderPositionMs,
   ciderStorefront,
   ciderStreamFlavor,
@@ -95,7 +96,7 @@ export class PlaybackBridge {
     const engineReady = losslessState.connected && losslessState.drm.fairplay_ready;
     // Traits can arrive after the item itself (e.g. a restored queue), so they are part of the key.
     const traits = (item?.attributes?.audioTraits ?? []).join(",");
-    const key = id ? `${id}|${traits}|${this.getSettings().atmosMode}|${engineReady}` : null;
+    const key = id ? `${id}|${traits}|${this.getSettings().atmosMode}|${isCiderAtmosEnabled()}|${engineReady}` : null;
     if (key !== this.trackKey) {
       this.trackKey = key;
       this.routeTrack(item, id).catch((e) => console.error("[CiderLossless] routing failed", e));
