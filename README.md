@@ -16,7 +16,7 @@ CiderLossless pairs a Cider plugin with a small local engine. The engine decrypt
 
 ## Requirements
 
-- Linux (x86_64) with Cider 4
+- Linux (x86_64) with Cider 4, or Windows 10 1709+ / 11 (x64, preview)
 - An Apple Music subscription
 - VLC (libvlc), libcurl and OpenSSL 3
 - FFmpeg (recommended): encodes FLAC downloads, and is required for Hi-Res tracks above 96 kHz
@@ -46,6 +46,16 @@ Options go after `bash -s --`:
 | `--no-plugin` | Install the engine only |
 | `--force` | Reinstall even if already up to date |
 | `--uninstall` | Remove CiderLossless |
+
+### Windows (preview)
+
+Download `CiderLossless-<version>-windows-x64-setup.exe` from a release marked *Pre-release* and run it. No admin rights are needed. Windows SmartScreen may warn about an unrecognised app; choose **More info → Run anyway**.
+
+The installer puts the engine in `%LOCALAPPDATA%\Programs\CiderLossless`, starts it now and at every logon, and copies the plugin into Cider's plugins folder. Restart Cider, open **Cider Lossless…** from the main menu, download the FairPlay libraries and sign in.
+
+The engine log is at `%APPDATA%\cider-lossless\engine.log` (Start menu → *Cider Lossless engine log*). Uninstall from *Settings → Apps*; your sign-in and settings in `%APPDATA%\cider-lossless` are kept. The bit-perfect indicator is Linux-only, and downloads are untested on Windows.
+
+`scripts/build-windows.sh` cross-builds the installer on Linux.
 
 ## Build from source
 

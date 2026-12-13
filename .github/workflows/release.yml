@@ -53,7 +53,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
+          # Tags like v0.4-preview are prereleases: install.sh and the plugin's update check
+          # follow releases/latest, which skips them.
+          prerelease=()
+          case "$GITHUB_REF_NAME" in *-*) prerelease=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" "${prerelease[@]}" \
             --title "$GITHUB_REF_NAME" --generate-notes \
             dist/cider-lossless-engine-linux-x86_64.tar.gz \
             dist/cider-lossless-plugin.tar.gz \
