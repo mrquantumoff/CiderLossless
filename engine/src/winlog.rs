@@ -1,7 +1,8 @@
 //! The Windows engine starts at logon without a console, so its stdout and stderr, which carry
 //! both the engine's log and the DRM library's, are pointed at a file in the config directory.
 
-use std::ffi::{c_int, c_void};
+use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::IntoRawHandle;
 use std::path::{Path, PathBuf};
 
@@ -14,8 +15,8 @@ extern "system" {
 }
 
 extern "C" {
-    fn _open_osfhandle(handle: isize, flags: c_int) -> c_int;
-    fn _dup2(from: c_int, to: c_int) -> c_int;
+    fn __acrt_iob_func(index: u32) -> *mut c_void;
+    fn _wfreopen(path: *const u16, mode: *const u16, stream: *mut c_void) -> *mut c_void;
 }
 
 pub fn log_path() -> PathBuf {
@@ -23,7 +24,9 @@ pub fn log_path() -> PathBuf {
 }
 
 /// Sends stdout and stderr to `path`, for Rust code (which reads the process's standard handles)
-/// and for C code (which writes through the C runtime's file descriptors 1 and 2) alike.
+/// and for C code (which writes through the C runtime's `stdout`/`stderr` streams) alike. A
+/// process started without standard handles has C streams bound to no file at all, so they are
+/// reopened on the log rather than pointed at a new descriptor.
 pub fn redirect_output(path: &Path) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -33,14 +36,13 @@ pub fn redirect_output(path: &Path) -> std::io::Result<()> {
     }
     let file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
     let handle = file.into_raw_handle();
+    let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mode: Vec<u16> = "a".encode_utf16().chain(Some(0)).collect();
     unsafe {
         SetStdHandle(STD_ERROR_HANDLE, handle);
         SetStdHandle(STD_OUTPUT_HANDLE, handle);
-        let fd = _open_osfhandle(handle as isize, 0);
-        if fd >= 0 {
-            _dup2(fd, 1);
-            _dup2(fd, 2);
-        }
+        _wfreopen(wide_path.as_ptr(), mode.as_ptr(), __acrt_iob_func(1));
+        _wfreopen(wide_path.as_ptr(), mode.as_ptr(), __acrt_iob_func(2));
     }
     Ok(())
 }
