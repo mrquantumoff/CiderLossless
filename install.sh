@@ -15,7 +15,11 @@
 #   --skip-fairplay   do not download Apple's FairPlay libraries now
 #   --no-service      do not install the systemd user service
 #   --no-plugin       do not install the Cider plugin
+#   --force           reinstall even if the installed version is already the latest
 #   --uninstall       remove everything this script installed (keeps the FairPlay session)
+#
+# Running it again updates an existing install (engine, plugin and service) in place;
+# your Apple ID session, settings and cache are kept.
 #
 # Installs, all per-user:
 #   ~/.local/share/cider-lossless/engine/          engine bundle
@@ -42,6 +46,7 @@ SKIP_FAIRPLAY=0
 NO_SERVICE=0
 NO_PLUGIN=0
 UNINSTALL=0
+FORCE=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -51,7 +56,8 @@ while [ $# -gt 0 ]; do
         --no-service) NO_SERVICE=1; shift ;;
         --no-plugin) NO_PLUGIN=1; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
-        -h|--help) sed -n '2,26p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --force) FORCE=1; shift ;;
+        -h|--help) sed -n '2,30p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "install.sh: unknown option $1" >&2; exit 2 ;;
     esac
 done
@@ -156,13 +162,30 @@ asset_url() {
         /"name": "/ && url != "" { n = $0; sub(/.*"name": "/, "", n); sub(/".*/, "", n); if (n == want) { print url; exit } url = "" }'
 }
 
+installed=$(cat "$INSTALL_DIR/VERSION" 2>/dev/null || true)
+plugin_current() {
+    local d
+    while read -r d; do
+        [ -n "$d" ] || continue
+        grep -q "^version: \"\?${tag#v}\"\?$" "$d/$PLUGIN_ID/plugin.yml" 2>/dev/null || return 1
+    done < <(cider_plugin_dirs)
+}
+if [ "$installed" = "$tag" ] && [ "$FORCE" = 0 ] && { [ "$NO_PLUGIN" = 1 ] || plugin_current; }; then
+    echo "CiderLossless $tag is already installed and up to date (use --force to reinstall)."
+    exit 0
+fi
+
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 ENGINE_TGZ=cider-lossless-engine-linux-x86_64.tar.gz
 PLUGIN_TGZ=cider-lossless-plugin.tar.gz
 
-step "Downloading CiderLossless $tag"
+if [ -n "$installed" ] && [ "$installed" != "$tag" ]; then
+    step "Updating CiderLossless $installed → $tag"
+else
+    step "Downloading CiderLossless $tag"
+fi
 for f in "$ENGINE_TGZ" "$PLUGIN_TGZ" SHA256SUMS; do
     url=$(asset_url "$f")
     [ -n "$url" ] || die "release $tag has no asset named $f."
@@ -246,6 +269,6 @@ case ":$PATH:" in *":$BIN_DIR:"*) ;; *) warn "$BIN_DIR is not on your PATH." ;; 
 cat <<EOF
 
 ${B}CiderLossless $tag installed.${N}
-Next: restart Cider, open Settings → Plugins → Cider Lossless, and sign in with your Apple ID.
+Next: restart Cider. Sign in from the Cider Lossless entry in Cider's main menu (first install only).
 Uninstall: re-run this installer with --uninstall.
 EOF
