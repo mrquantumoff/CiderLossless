@@ -5,7 +5,7 @@ import type { FailureNote } from "./state";
 const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/needs FFmpeg/i, "Hi-Res above 96 kHz needs FFmpeg. Install ffmpeg or download as WAV."],
   [/FFmpeg FLAC encoding is enabled but/i, "FFmpeg is enabled but not installed. Install ffmpeg or turn it off in Settings."],
-  [/Catalog lookup failed:.*status 404/i, "Not available in your Apple Music storefront."],
+  [/Catalog lookup failed:.*status 404/i, "Apple Music no longer has this song, or it is not available in your region."],
   [/Library track lookup failed:.*status 404/i, "This library song isn't in the Apple Music catalog (uploaded or removed)."],
   [/status 40[13]|user token/i, "Apple Music sign-in expired. Sign in again and retry."],
   [/FairPlay DRM is not ready/i, "Playback engine isn't signed in yet. Sign in, then retry."],
