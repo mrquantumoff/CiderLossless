@@ -66,7 +66,8 @@ pub struct EngineSettings {
     pub download_tos_acknowledged: bool,
     /// How many tracks download at the same time (1..=MAX_PARALLEL_DOWNLOADS).
     pub max_parallel_downloads: u8,
-    /// Encode FLAC with the system `ffmpeg` instead of the built-in encoder.
+    /// Encode FLAC with the system `ffmpeg` instead of the built-in encoder. When ffmpeg
+    /// is missing, tracks up to 96 kHz still use the built-in encoder.
     pub use_ffmpeg_for_flac: bool,
 }
 
@@ -85,7 +86,7 @@ impl Default for EngineSettings {
             download_lyrics: true,
             download_tos_acknowledged: false,
             max_parallel_downloads: 3,
-            use_ffmpeg_for_flac: false,
+            use_ffmpeg_for_flac: true,
         }
     }
 }
@@ -318,6 +319,7 @@ mod tests {
         assert!(loaded.download_lyrics);
         assert!(!loaded.download_tos_acknowledged);
         assert_eq!(loaded.max_parallel_downloads, 3);
+        assert!(loaded.use_ffmpeg_for_flac);
         assert!(!loaded.download_dir.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -424,8 +424,8 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// Encodes with FFmpeg when the user asked for it or when the track's sample rate is
-/// above what the built-in encoder supports; otherwise uses the built-in encoder.
+/// Encodes with FFmpeg when it is enabled and installed, or when the track's sample rate
+/// is above what the built-in encoder supports; otherwise uses the built-in encoder.
 fn encode_flac<S: SamplePuller>(
     puller: &mut S,
     out_path: &Path,
@@ -433,20 +433,16 @@ fn encode_flac<S: SamplePuller>(
     cancel: &AtomicBool,
 ) -> anyhow::Result<u64> {
     let rate = puller.sample_rate();
-    if !flac.use_ffmpeg && rate <= BUILTIN_FLAC_MAX_SAMPLE_RATE {
-        return encode_stream_to_flac(puller, out_path, flac.level, cancel);
+    let needs_ffmpeg = rate > BUILTIN_FLAC_MAX_SAMPLE_RATE;
+    let ffmpeg = if flac.use_ffmpeg || needs_ffmpeg { find_ffmpeg() } else { None };
+    match ffmpeg {
+        Some(ffmpeg) => encode_stream_to_flac_ffmpeg(puller, out_path, flac.level, &ffmpeg, cancel),
+        None if needs_ffmpeg => anyhow::bail!(
+            "{rate} Hz audio needs FFmpeg to encode FLAC (the built-in encoder stops at \
+             {BUILTIN_FLAC_MAX_SAMPLE_RATE} Hz); install ffmpeg or download as WAV"
+        ),
+        None => encode_stream_to_flac(puller, out_path, flac.level, cancel),
     }
-    let ffmpeg = find_ffmpeg().ok_or_else(|| {
-        if flac.use_ffmpeg {
-            anyhow::anyhow!("FFmpeg FLAC encoding is enabled but `ffmpeg` was not found on PATH")
-        } else {
-            anyhow::anyhow!(
-                "{rate} Hz audio needs FFmpeg to encode FLAC (the built-in encoder stops at \
-                 {BUILTIN_FLAC_MAX_SAMPLE_RATE} Hz); install ffmpeg or download as WAV"
-            )
-        }
-    })?;
-    encode_stream_to_flac_ffmpeg(puller, out_path, flac.level, &ffmpeg, cancel)
 }
 
 /// Pipes decoded PCM into `ffmpeg` and lets its FLAC encoder write `out_path`.
