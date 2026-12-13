@@ -22,6 +22,14 @@ dialog.clossless-modal[open] {
   flex-direction: column;
   animation: clossless-modal-in 0.18s ease-out;
 }
+/* The panel's custom element sits between the dialog and .cl-ui. As a plain block it takes
+ * its content's full height, so the dialog clipped the bottom instead of .cl-body scrolling. */
+dialog.clossless-modal > * {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
 dialog.clossless-modal::backdrop {
   background: rgb(0 0 0 / 40%);
 }
@@ -77,6 +85,11 @@ dialog.clossless-modal::backdrop {
   padding: 0 20px 20px;
   overflow-y: auto;
   min-height: 0;
+}
+/* The body scrolls; its sections keep their size instead of being squeezed to fit (which
+ * shrank the downloads list, itself a scroll box, to a sliver). */
+.cl-ui .cl-body > * {
+  flex-shrink: 0;
 }
 .cl-ui .st-head {
   margin-top: 10px;
