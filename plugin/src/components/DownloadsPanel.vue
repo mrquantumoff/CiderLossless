@@ -173,17 +173,21 @@ watch(filter, () => {
   refreshList();
 });
 
+// A string, so the watch fires only when a value changes. An array would be a new object on
+// every run, and refreshList() replaces the summary this reads: each response would trigger
+// another request, which in turn made refreshList discard every response as stale.
 watch(
-  () => [
-    state.connected,
-    dl.value.total,
-    dl.value.completed,
-    dl.value.skipped,
-    dl.value.failed,
-    dl.value.cancelled,
-    dl.value.queued,
-    (dl.value.active_items ?? []).map((j) => `${j.id}:${j.status}`).join(","),
-  ],
+  () =>
+    [
+      state.connected,
+      dl.value.total,
+      dl.value.completed,
+      dl.value.skipped,
+      dl.value.failed,
+      dl.value.cancelled,
+      dl.value.queued,
+      (dl.value.active_items ?? []).map((j) => `${j.id}:${j.status}`).join(","),
+    ].join("|"),
   () => {
     if (filter.value === "cancelled" && dl.value.cancelled === 0) {
       filter.value = "all";
