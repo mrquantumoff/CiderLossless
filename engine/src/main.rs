@@ -100,6 +100,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Attempt non-blocking resume of any previously saved FairPlay session
     if drm.libs_present() && drm.has_saved_session() {
+        drm.mark_resuming();
         let drm_resume = Arc::clone(&drm);
         tokio::task::spawn_blocking(move || {
             if let Err(e) = drm_resume.try_resume_session() {

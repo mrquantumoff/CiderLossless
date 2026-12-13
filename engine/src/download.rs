@@ -322,6 +322,69 @@ pub struct DownloadManager {
     index: Arc<DownloadIndex>,
     /// Untracked files the index scan could not match, so later scans skip them.
     unmatched_paths: Mutex<HashSet<String>>,
+    /// Where the job list is saved so it survives engine restarts.
+    queue_path: PathBuf,
+    /// Job IDs and statuses at the last save; progress ticks do not trigger a write.
+    saved_queue_signature: Mutex<u64>,
+}
+
+/// On-disk form of the job list (`downloads-queue.json`).
+#[derive(Serialize, Deserialize, Default)]
+struct SavedQueue {
+    paused: bool,
+    jobs: Vec<SavedJob>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedJob {
+    snap: DownloadJobSnapshot,
+    storefront: Option<String>,
+    language: Option<String>,
+    overwrite: bool,
+}
+
+/// Loads a saved job list. Jobs that were running when the engine stopped are queued again.
+fn load_saved_queue(path: &Path) -> (Vec<DownloadJob>, bool) {
+    let Some(saved) = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<SavedQueue>(&bytes).ok())
+    else {
+        return (Vec::new(), false);
+    };
+    let jobs = saved
+        .jobs
+        .into_iter()
+        .map(|j| {
+            let mut snap = j.snap;
+            if snap.status.is_pending_or_active() {
+                snap.status = DownloadItemStatus::Queued;
+                snap.stage = None;
+                snap.progress_pct = 0;
+                snap.bytes_downloaded = 0;
+            }
+            DownloadJob {
+                snap,
+                storefront: j.storefront,
+                language: j.language,
+                // Plugin tokens expire; the engine fetches its own when this is empty.
+                developer_token: None,
+                overwrite: j.overwrite,
+            }
+        })
+        .collect();
+    (jobs, saved.paused)
+}
+
+fn queue_signature(st: &DownloadState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    st.paused.hash(&mut h);
+    for j in &st.jobs {
+        j.snap.id.hash(&mut h);
+        j.snap.track_id.hash(&mut h);
+        (j.snap.status as u8).hash(&mut h);
+    }
+    h.finish()
 }
 
 impl DownloadManager {
@@ -344,6 +407,11 @@ impl DownloadManager {
 
         let (events_tx, _) = broadcast::channel(64);
         let index = Arc::new(DownloadIndex::load(config.config_dir.join("downloads-index.json")));
+        let queue_path = config.config_dir.join("downloads-queue.json");
+        let (jobs, paused) = load_saved_queue(&queue_path);
+        if !jobs.is_empty() {
+            info!(jobs = jobs.len(), "Restored download list from the last run");
+        }
         let mgr = Arc::new(Self {
             config,
             settings,
@@ -351,8 +419,8 @@ impl DownloadManager {
             stream_http,
             drm,
             state: Mutex::new(DownloadState {
-                jobs: Vec::new(),
-                paused: false,
+                jobs,
+                paused,
                 scanning: false,
                 scan_message: None,
                 scan_error: None,
@@ -365,6 +433,8 @@ impl DownloadManager {
             artwork_cache: Mutex::new(ArtworkCache::new()),
             index,
             unmatched_paths: Mutex::new(HashSet::new()),
+            queue_path,
+            saved_queue_signature: Mutex::new(0),
         });
 
         if spawn_worker {
@@ -379,8 +449,44 @@ impl DownloadManager {
     }
 
     fn emit(&self) {
+        self.save_queue_if_changed();
         let summary = self.summary();
         let _ = self.events_tx.send(summary);
+    }
+
+    /// Writes the job list when a job was added, removed or changed status.
+    fn save_queue_if_changed(&self) {
+        let json = {
+            let st = self.state.lock().unwrap();
+            let signature = queue_signature(&st);
+            let mut saved = self.saved_queue_signature.lock().unwrap();
+            if *saved == signature {
+                return;
+            }
+            *saved = signature;
+            let queue = SavedQueue {
+                paused: st.paused,
+                jobs: st
+                    .jobs
+                    .iter()
+                    .map(|j| SavedJob {
+                        snap: j.snap.clone(),
+                        storefront: j.storefront.clone(),
+                        language: j.language.clone(),
+                        overwrite: j.overwrite,
+                    })
+                    .collect(),
+            };
+            match serde_json::to_vec(&queue) {
+                Ok(json) => json,
+                Err(_) => return,
+            }
+        };
+        let tmp = self.queue_path.with_extension("json.tmp");
+        let result = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &self.queue_path));
+        if let Err(e) = result {
+            warn!(error = %e, path = %self.queue_path.display(), "Could not save download list");
+        }
     }
 
     pub fn summary(&self) -> DownloadSummary {
@@ -992,7 +1098,10 @@ impl DownloadManager {
                 let mut started = Vec::new();
                 {
                     let mut st = mgr.state.lock().unwrap();
-                    while !st.paused && st.active.len() < max {
+                    // Right after a restart the saved session is still resuming; queued
+                    // jobs would fail with "DRM not ready", so hold them for a moment.
+                    let drm_starting = mgr.drm.is_signing_in();
+                    while !drm_starting && !st.paused && st.active.len() < max {
                         let Some(job) = st
                             .jobs
                             .iter_mut()
@@ -1012,7 +1121,11 @@ impl DownloadManager {
                 }
 
                 if started.is_empty() {
-                    mgr.notify.notified().await;
+                    if mgr.drm.is_signing_in() {
+                        let _ = tokio::time::timeout(Duration::from_secs(1), mgr.notify.notified()).await;
+                    } else {
+                        mgr.notify.notified().await;
+                    }
                     continue;
                 }
                 mgr.emit();
@@ -2432,6 +2545,51 @@ mod tests {
             assert_eq!(snap.title.as_deref(), Some("Five"));
         }
         assert_eq!(by_source("777").status, DownloadItemStatus::Failed);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn job_list_survives_a_restart_and_running_jobs_are_queued_again() {
+        let tmp = std::env::temp_dir().join(format!("cl-dl-persist-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let track = |id: &str| ResolvedTrack { track_id: id.into(), title: Some(format!("T{id}")), artist: None, album: None };
+        {
+            let (mgr, _) = make_test_mgr(&tmp, true);
+            mgr.enqueue_resolved(
+                vec![track("1"), track("2"), track("3")],
+                Some("us".into()),
+                None,
+                Some("dev-token".into()),
+                false,
+                Some("albums:9".into()),
+            );
+            {
+                let mut st = mgr.state.lock().unwrap();
+                st.jobs[0].snap.status = DownloadItemStatus::Completed;
+                st.jobs[1].snap.status = DownloadItemStatus::Encoding;
+                st.jobs[1].snap.progress_pct = 80;
+            }
+            mgr.emit();
+        }
+
+        let (mgr, _) = make_test_mgr(&tmp, true);
+        let st = mgr.state.lock().unwrap();
+        let got: Vec<_> = st
+            .jobs
+            .iter()
+            .map(|j| (j.snap.track_id.as_str(), j.snap.status, j.snap.progress_pct, j.snap.group.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("1", DownloadItemStatus::Completed, 0, Some("albums:9")),
+                ("2", DownloadItemStatus::Queued, 0, Some("albums:9")),
+                ("3", DownloadItemStatus::Queued, 0, Some("albums:9")),
+            ]
+        );
+        assert_eq!(st.jobs[1].storefront.as_deref(), Some("us"));
+        assert!(st.jobs.iter().all(|j| j.developer_token.is_none()));
         drop(st);
         let _ = std::fs::remove_dir_all(&tmp);
     }

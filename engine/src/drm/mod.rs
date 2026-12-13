@@ -190,6 +190,21 @@ impl DrmManager {
         self.inner.lock().unwrap().fairplay_ready
     }
 
+    /// A sign-in or session resume is in progress; DRM may become ready shortly.
+    pub fn is_signing_in(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        !inner.fairplay_ready && inner.state == DrmState::SigningIn
+    }
+
+    /// Marks a session resume as started before it runs in the background, so work that
+    /// needs DRM waits for it instead of failing during startup.
+    pub fn mark_resuming(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.fairplay_ready {
+            inner.state = DrmState::SigningIn;
+        }
+    }
+
     #[cfg(test)]
     pub fn set_ready_for_test(&self, ready: bool) {
         let mut inner = self.inner.lock().unwrap();
