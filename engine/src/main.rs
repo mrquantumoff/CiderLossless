@@ -1,3 +1,6 @@
+// Started at logon on Windows; a console window would sit open for as long as the engine runs.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod alac;
 mod apple;
 mod cache;
@@ -14,6 +17,8 @@ mod server;
 mod settings;
 mod transcode;
 mod vlc;
+#[cfg(windows)]
+mod winlog;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -64,7 +69,10 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    let _ = winlog::redirect_output(&winlog::log_path());
     tracing_subscriber::fmt()
+        .with_ansi(cfg!(not(windows)))
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,cider_lossless_engine=debug")),
         )

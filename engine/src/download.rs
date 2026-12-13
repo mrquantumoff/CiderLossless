@@ -2383,7 +2383,8 @@ pub async fn pick_folder(initial_dir: &Path) -> Result<Option<PathBuf>, FolderPi
 
 pub fn open_folder(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let mut child = Command::new("xdg-open").arg(dir).spawn()?;
+    let opener = if cfg!(windows) { "explorer" } else { "xdg-open" };
+    let mut child = Command::new(opener).arg(dir).spawn()?;
     tokio::spawn(async move {
         let _ = child.wait().await;
     });

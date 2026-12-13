@@ -24,7 +24,7 @@ impl EngineConfig {
             .unwrap_or_else(|| PathBuf::from("."))
             .join("cider-lossless");
         let cache_dir = dirs::cache_dir()
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .unwrap_or_else(std::env::temp_dir)
             .join("cider-lossless");
 
         let drm_base_dir = config_dir.join("drm");
