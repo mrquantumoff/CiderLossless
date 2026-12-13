@@ -122,6 +122,14 @@ dialog.clossless-modal::backdrop {
 .cl-ui .cl-error {
   color: var(--st-danger);
 }
+.cl-ui .cl-error-raw {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--st-text-muted, var(--st-text));
+  opacity: 0.7;
+  overflow-wrap: anywhere;
+}
 .cl-ui .st-badge.cl-badge--warn {
   background: color-mix(in srgb, #ffb340 20%, var(--st-tile));
   color: #ffb340;

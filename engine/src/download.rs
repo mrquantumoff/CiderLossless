@@ -110,6 +110,27 @@ pub struct DownloadSummary {
     pub active_items: Vec<DownloadJobSnapshot>,
     pub max_parallel: usize,
     pub groups: Vec<GroupProgress>,
+    /// Up to `MAX_FAILURE_NOTES` failed jobs, most recently queued first.
+    pub failures: Vec<FailureNote>,
+}
+
+/// Why a job failed, for showing next to its album, playlist or the downloads card.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FailureNote {
+    pub title: Option<String>,
+    pub error: String,
+}
+
+const MAX_FAILURE_NOTES: usize = 3;
+
+fn failure_note(job: &DownloadJob) -> Option<FailureNote> {
+    if job.snap.status != DownloadItemStatus::Failed {
+        return None;
+    }
+    Some(FailureNote {
+        title: job.snap.title.clone(),
+        error: job.snap.error.clone().unwrap_or_else(|| "Unknown error".into()),
+    })
 }
 
 /// Progress of every album or playlist that has jobs in the list.
@@ -125,6 +146,8 @@ pub struct GroupProgress {
     pub queued: usize,
     /// 0..=100, counting partial progress of active jobs.
     pub progress_pct: u8,
+    /// Up to `MAX_FAILURE_NOTES` failed jobs in this group, most recently queued first.
+    pub failures: Vec<FailureNote>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -133,6 +156,7 @@ pub struct DownloadLookupItem {
     pub job_id: String,
     pub status: DownloadItemStatus,
     pub progress_pct: u8,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -843,6 +867,7 @@ impl DownloadManager {
                 job_id: job.snap.id.clone(),
                 status: job.snap.status,
                 progress_pct: job.snap.progress_pct,
+                error: job.snap.error.clone(),
             })
             .collect();
         drop(st);
@@ -854,6 +879,7 @@ impl DownloadManager {
                     job_id: String::new(),
                     status: DownloadItemStatus::Completed,
                     progress_pct: 100,
+                    error: None,
                 });
             }
         }
@@ -1813,6 +1839,7 @@ fn summarize_locked(st: &DownloadState, max_parallel: usize) -> DownloadSummary 
         .collect();
     let active = active_items.first().cloned();
     let groups = group_progress(&st.jobs);
+    let failures = st.jobs.iter().rev().filter_map(failure_note).take(MAX_FAILURE_NOTES).collect();
     let state = if st.scanning {
         "scanning"
     } else if active.is_some() {
@@ -1838,6 +1865,7 @@ fn summarize_locked(st: &DownloadState, max_parallel: usize) -> DownloadSummary 
         active_items,
         max_parallel,
         groups,
+        failures,
     }
 }
 
@@ -1876,6 +1904,13 @@ fn group_progress(jobs: &[DownloadJob]) -> Vec<GroupProgress> {
         .filter_map(|id| acc.remove(id))
         .map(|(mut g, pct_sum)| {
             g.progress_pct = (pct_sum / g.total.max(1) as u32).min(100) as u8;
+            g.failures = jobs
+                .iter()
+                .rev()
+                .filter(|j| j.snap.group.as_deref() == Some(g.id.as_str()))
+                .filter_map(failure_note)
+                .take(MAX_FAILURE_NOTES)
+                .collect();
             g
         })
         .collect()
@@ -2368,6 +2403,8 @@ mod tests {
             st.active.insert(active_id, Arc::new(AtomicBool::new(false)));
             st.jobs[2].snap.track_id = "333".into(); // library ID resolved to its catalog ID
             st.jobs[3].snap.status = DownloadItemStatus::Failed;
+            st.jobs[3].snap.title = Some("Four".into());
+            st.jobs[3].snap.error = Some("Catalog lookup failed: status 404".into());
         }
 
         let summary = mgr.summary();
@@ -2375,6 +2412,10 @@ mod tests {
         let g = &summary.groups[0];
         assert_eq!((g.id.as_str(), g.total, g.done, g.active, g.queued, g.failed), ("albums:9", 4, 1, 1, 1, 1));
         assert_eq!(g.progress_pct, 62); // (100 + 50 + 0 + 100) / 4
+        let notes = |f: &[FailureNote]| f.iter().map(|n| (n.title.clone(), n.error.clone())).collect::<Vec<_>>();
+        let expected = vec![(Some("Four".to_string()), "Catalog lookup failed: status 404".to_string())];
+        assert_eq!(notes(&g.failures), expected);
+        assert_eq!(notes(&summary.failures), expected);
         assert_eq!(summary.active_items.len(), 1);
         assert_eq!(summary.max_parallel, 3);
 

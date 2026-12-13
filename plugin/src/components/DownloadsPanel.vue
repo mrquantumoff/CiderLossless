@@ -4,6 +4,7 @@ import { closeModalOf } from "../modal";
 import { currentTrackInfo } from "../cider";
 import { downloadCurrentAlbum, downloadCurrentTrack, downloadEntireLibrary } from "../downloadActions";
 import { getPluginRuntime } from "../runtime";
+import { friendlyDownloadError } from "../downloadErrors";
 import { DownloadItemStatus, DownloadJobSnapshot, formatBytes, losslessState } from "../state";
 
 const state = losslessState;
@@ -395,7 +396,10 @@ onUnmounted(() => {
               <div class="st-desc">
                 {{ [item.artist, item.album].filter(Boolean).join(" · ") || item.stage }}
               </div>
-              <div v-if="item.error" class="st-desc cl-error">{{ item.error }}</div>
+              <div v-if="item.error" class="st-desc cl-error" :title="item.error">
+                {{ friendlyDownloadError(item.error) }}
+                <span v-if="friendlyDownloadError(item.error) !== item.error" class="cl-error-raw">{{ item.error }}</span>
+              </div>
               <div v-else-if="item.status === 'skipped' && item.stage" class="st-desc">{{ item.stage }}</div>
             </div>
             <div class="cl-inline">

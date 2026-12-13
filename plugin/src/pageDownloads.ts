@@ -7,6 +7,7 @@ import {
   type ContainerRef,
 } from "./cider";
 import { downloadContextItem } from "./downloadActions";
+import { describeFailures, friendlyDownloadError } from "./downloadErrors";
 import { getPluginRuntime } from "./runtime";
 import { losslessState, type DownloadGroupProgress, type DownloadLookupItem, type DownloadSummary } from "./state";
 
@@ -160,7 +161,9 @@ function groupState(g: DownloadGroupProgress | undefined): { state: DlState; tit
     const label = g.active > 0 ? "Downloading" : "Queued";
     return { state: g.active > 0 ? "active" : "queued", title: `${label} ${finished} of ${g.total} (${g.progress_pct}%) — click to view downloads` };
   }
-  if (g.failed > 0) return { state: "failed", title: `${g.failed} of ${g.total} failed — click to view downloads` };
+  if (g.failed > 0) {
+    return { state: "failed", title: `${g.failed} of ${g.total} failed — click to view downloads\n${describeFailures(g.failures, g.failed)}` };
+  }
   if (g.done === g.total) return { state: "done", title: `Downloaded (${g.total} tracks) — click to view downloads` };
   return { state: "idle", title: "Download Lossless" };
 }
@@ -177,7 +180,7 @@ function rowState(item: DownloadLookupItem | undefined): { state: DlState; title
     case "skipped":
       return { state: "done", title: "Downloaded — click to view downloads", pct: 100 };
     case "failed":
-      return { state: "failed", title: "Download failed — click to retry", pct: 0 };
+      return { state: "failed", title: `Download failed: ${friendlyDownloadError(item.error)}\nClick to retry`, pct: 0 };
     default:
       return { state: "idle", title: "Download Lossless", pct: 0 };
   }

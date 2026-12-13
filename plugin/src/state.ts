@@ -115,6 +115,13 @@ export interface DownloadSummary {
   active_items: DownloadJobSnapshot[];
   max_parallel: number;
   groups: DownloadGroupProgress[];
+  /** A few failed jobs, most recently queued first. */
+  failures?: FailureNote[];
+}
+
+export interface FailureNote {
+  title: string | null;
+  error: string;
 }
 
 export interface DownloadGroupProgress {
@@ -126,6 +133,7 @@ export interface DownloadGroupProgress {
   active: number;
   queued: number;
   progress_pct: number;
+  failures?: FailureNote[];
 }
 
 export interface DownloadLookupItem {
@@ -133,6 +141,7 @@ export interface DownloadLookupItem {
   job_id: string;
   status: DownloadItemStatus;
   progress_pct: number;
+  error?: string | null;
 }
 
 export interface DownloadsPage {
@@ -157,6 +166,7 @@ export const emptyDownloadSummary: DownloadSummary = {
   active_items: [],
   max_parallel: 1,
   groups: [],
+  failures: [],
 };
 
 export interface CacheUsage {

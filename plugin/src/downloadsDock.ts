@@ -1,4 +1,5 @@
 import { watch } from "vue";
+import { describeFailures, friendlyDownloadError } from "./downloadErrors";
 import { getPluginRuntime } from "./runtime";
 import { losslessState, type DownloadSummary } from "./state";
 
@@ -65,6 +66,8 @@ export class DownloadsDock {
   private wasBusy = false;
   private dismissed = false;
   private hideTimer: number | null = null;
+  /** A batch finished with failures: stay up (showing why) until dismissed or cleared. */
+  private showingFailures = false;
 
   start() {
     if (!document.getElementById(STYLE_ID)) {
@@ -110,8 +113,10 @@ export class DownloadsDock {
     if (busy && !this.wasBusy) this.dismissed = false; // a new batch brings the dock back
     const justFinished = this.wasBusy && !busy;
     this.wasBusy = busy;
+    if (busy || s.failed === 0) this.showingFailures = false;
+    else if (justFinished) this.showingFailures = true;
 
-    if (this.dismissed || (!busy && !justFinished && !this.hideTimer)) {
+    if (this.dismissed || (!busy && !justFinished && !this.hideTimer && !this.showingFailures)) {
       if (!busy && !this.hideTimer) this.hide();
       return;
     }
@@ -139,8 +144,12 @@ export class DownloadsDock {
         : `${s.queued} queued`;
     } else {
       title.textContent = s.failed > 0 ? `Downloads finished · ${s.failed} failed` : "Downloads complete";
-      sub.textContent = `${finished} of ${s.total} saved — click to view`;
+      const first = s.failures?.[0];
+      sub.textContent = first
+        ? `${first.title || "A track"}: ${friendlyDownloadError(first.error)}${s.failed > 1 ? ` (+${s.failed - 1} more)` : ""}`
+        : `${finished} of ${s.total} saved — click to view`;
     }
+    el.title = !busy && s.failed > 0 ? `${describeFailures(s.failures, s.failed)}\nClick to view downloads` : "";
     el.classList.add("is-visible");
 
     if (busy) {
@@ -148,7 +157,7 @@ export class DownloadsDock {
         clearTimeout(this.hideTimer);
         this.hideTimer = null;
       }
-    } else if (justFinished) {
+    } else if (justFinished && s.failed === 0) {
       this.hideTimer = window.setTimeout(() => {
         this.hideTimer = null;
         this.hide();
