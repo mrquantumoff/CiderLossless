@@ -170,6 +170,21 @@ export class EngineClient {
     losslessState.libsFetch = await this.post<LibsFetchStatus>("/api/v1/drm/fetch-libs");
   }
 
+  /** Downloads FFmpeg (Windows) and follows the download until it ends. */
+  async fetchFfmpeg(): Promise<void> {
+    const status = await this.post<LibsFetchStatus>("/api/v1/ffmpeg/fetch");
+    if (losslessState.engineSettings) losslessState.engineSettings.ffmpeg_fetch = status;
+    for (;;) {
+      await new Promise((r) => setTimeout(r, 2000));
+      const s = await this.request<EngineSettings>("/api/v1/settings");
+      losslessState.engineSettings = s;
+      if (s.ffmpeg_fetch?.state !== "running") {
+        if (s.ffmpeg_fetch?.state === "failed") throw new Error(s.ffmpeg_fetch.message ?? "FFmpeg download failed");
+        return;
+      }
+    }
+  }
+
   async updateSettings(patch: Partial<EngineSettings>): Promise<EngineSettings> {
     const s = await this.request<EngineSettings>("/api/v1/settings", { method: "PUT", body: JSON.stringify(patch) });
     losslessState.engineSettings = s;

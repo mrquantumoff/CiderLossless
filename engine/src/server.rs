@@ -25,6 +25,7 @@ use crate::download::{DownloadLookupItem, DownloadLookupRequest,
     PlaylistDownloadRequest,
 };
 use crate::drm::{DrmManager, DrmStatusSnapshot};
+use crate::ffmpeg::FfmpegFetcher;
 use crate::libs::{FetchStatus, LibFetcher};
 use crate::playback::{PlayTrackRequest, PlaybackManager, PlaybackSnapshot};
 use crate::settings::{EngineSettings, SettingsError, SettingsPatch, SettingsStore};
@@ -39,6 +40,7 @@ pub struct AppState {
     pub settings: Arc<SettingsStore>,
     pub drm: Arc<DrmManager>,
     pub libs: Arc<LibFetcher>,
+    pub ffmpeg: Arc<FfmpegFetcher>,
     pub catalog: Arc<CatalogClient>,
     pub playback: Arc<PlaybackManager>,
     pub downloads: Arc<DownloadManager>,
@@ -53,7 +55,7 @@ struct HealthResp {
     playback: PlaybackSnapshot,
     libs_fetch: FetchStatus,
     downloads: DownloadSummary,
-    settings: EngineSettings,
+    settings: SettingsView,
 }
 
 #[derive(Serialize)]
@@ -86,6 +88,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/drm/challenge", post(handle_drm_challenge))
         .route("/api/v1/drm/logout", post(handle_drm_logout))
         .route("/api/v1/drm/fetch-libs", post(handle_fetch_libs))
+        .route("/api/v1/ffmpeg/fetch", post(handle_fetch_ffmpeg))
         .route("/api/v1/settings", get(handle_get_settings).put(handle_put_settings))
         .route("/api/v1/cache", get(handle_cache_usage))
         .route("/api/v1/cache/clear", post(handle_cache_clear))
@@ -133,7 +136,7 @@ async fn handle_health(State(state): State<AppState>) -> Json<HealthResp> {
         playback: state.playback.snapshot(),
         libs_fetch: state.libs.status(),
         downloads: state.downloads.summary(),
-        settings: state.settings.get(),
+        settings: SettingsView::new(state.settings.get(), &state),
     })
 }
 
@@ -145,22 +148,41 @@ async fn handle_fetch_libs(State(state): State<AppState>) -> Response {
     }
 }
 
+async fn handle_fetch_ffmpeg(State(state): State<AppState>) -> Response {
+    if !crate::ffmpeg::DOWNLOADABLE {
+        return err_json(StatusCode::NOT_IMPLEMENTED, "Install FFmpeg with your package manager");
+    }
+    if state.ffmpeg.start() {
+        (StatusCode::ACCEPTED, Json(state.ffmpeg.status())).into_response()
+    } else {
+        err_json(StatusCode::CONFLICT, "An FFmpeg download is already running")
+    }
+}
+
 /// Settings plus facts about the machine the UI needs to describe them.
 #[derive(Serialize)]
 struct SettingsView {
     #[serde(flatten)]
     settings: EngineSettings,
     ffmpeg_available: bool,
+    /// The engine can download FFmpeg itself (Windows).
+    ffmpeg_downloadable: bool,
+    ffmpeg_fetch: FetchStatus,
 }
 
 impl SettingsView {
-    fn new(settings: EngineSettings) -> Self {
-        Self { settings, ffmpeg_available: crate::transcode::find_ffmpeg().is_some() }
+    fn new(settings: EngineSettings, state: &AppState) -> Self {
+        Self {
+            settings,
+            ffmpeg_available: crate::transcode::find_ffmpeg().is_some(),
+            ffmpeg_downloadable: crate::ffmpeg::DOWNLOADABLE,
+            ffmpeg_fetch: state.ffmpeg.status(),
+        }
     }
 }
 
 async fn handle_get_settings(State(state): State<AppState>) -> Json<SettingsView> {
-    Json(SettingsView::new(state.settings.get()))
+    Json(SettingsView::new(state.settings.get(), &state))
 }
 
 async fn handle_put_settings(State(state): State<AppState>, Json(patch): Json<SettingsPatch>) -> Response {
@@ -168,7 +190,7 @@ async fn handle_put_settings(State(state): State<AppState>, Json(patch): Json<Se
         Ok(s) => {
             cache::enforce_cache_limit(&state.config.cache_dir, s.max_cache_bytes());
             state.downloads.wake();
-            Json(SettingsView::new(s)).into_response()
+            Json(SettingsView::new(s, &state)).into_response()
         }
         Err(e @ SettingsError::Invalid(_)) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -685,6 +707,7 @@ mod tests {
             settings,
             drm: Arc::clone(&drm),
             libs,
+            ffmpeg: FfmpegFetcher::new(),
             catalog,
             playback,
             downloads,

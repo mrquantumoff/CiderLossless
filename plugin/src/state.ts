@@ -72,6 +72,9 @@ export interface EngineSettings {
   use_ffmpeg_for_flac: boolean;
   /** Reported by the engine: whether `ffmpeg` is on its PATH. */
   ffmpeg_available?: boolean;
+  /** Reported by the engine: it can download FFmpeg itself (Windows). */
+  ffmpeg_downloadable?: boolean;
+  ffmpeg_fetch?: LibsFetchStatus;
 }
 
 export const MAX_PARALLEL_DOWNLOADS = 8;

@@ -9,6 +9,7 @@ mod config;
 mod download;
 mod download_index;
 mod drm;
+mod ffmpeg;
 mod libs;
 mod loudness;
 mod output;
@@ -132,6 +133,7 @@ async fn main() -> anyhow::Result<()> {
         config: cfg.clone(),
         settings,
         libs: LibFetcher::new(cfg.lib64_dir.clone()),
+        ffmpeg: crate::ffmpeg::FfmpegFetcher::new(),
         drm,
         catalog,
         playback: Arc::clone(&playback),

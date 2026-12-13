@@ -416,12 +416,16 @@ pub struct FlacOptions {
     pub use_ffmpeg: bool,
 }
 
-/// Finds an `ffmpeg` executable on `PATH`.
+/// Finds FFmpeg: the copy downloaded from the plugin's settings (Windows), else `ffmpeg` on `PATH`.
 pub fn find_ffmpeg() -> Option<PathBuf> {
+    if crate::ffmpeg::DOWNLOADABLE {
+        if let Some(managed) = crate::ffmpeg::managed_path().filter(|p| p.is_file()) {
+            return Some(managed);
+        }
+    }
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join("ffmpeg"))
-        .find(|candidate| candidate.is_file())
+    let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    std::env::split_paths(&path).map(|dir| dir.join(exe)).find(|candidate| candidate.is_file())
 }
 
 /// Encodes with FFmpeg when it is enabled and installed, or when the track's sample rate
@@ -463,7 +467,15 @@ fn encode_stream_to_flac_ffmpeg<S: SamplePuller>(
         _ => anyhow::bail!("unsupported PCM bit depth {bits} for FFmpeg FLAC output"),
     };
 
-    let mut child = Command::new(ffmpeg)
+    let mut command = Command::new(ffmpeg);
+    #[cfg(windows)]
+    {
+        // The engine has no console, so a console program would open a window of its own.
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command
         .args(["-hide_banner", "-loglevel", "error", "-f", input_format])
         .args(["-ar", &rate.to_string(), "-ac", &channels.to_string(), "-i", "pipe:0"])
         .args(["-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact"])

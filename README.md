@@ -53,7 +53,7 @@ Download `CiderLossless-<version>-windows-x64-setup.exe` from a release marked *
 
 The installer puts the engine in `%LOCALAPPDATA%\Programs\CiderLossless`, starts it now and at every logon, and copies the plugin into Cider's plugins folder. Restart Cider, open **Cider Lossless…** from the main menu, download the FairPlay libraries and sign in.
 
-The engine log is at `%APPDATA%\cider-lossless\engine.log` (Start menu → *Cider Lossless engine log*). Uninstall from *Settings → Apps*; your sign-in and settings in `%APPDATA%\cider-lossless` are kept. The bit-perfect indicator is Linux-only, and downloads are untested on Windows.
+The engine log is at `%APPDATA%\cider-lossless\engine.log` (Start menu → *Cider Lossless engine log*). Uninstall from *Settings → Apps*; your sign-in and settings in `%APPDATA%\cider-lossless` are kept. The bit-perfect indicator is Linux-only. For FLAC downloads, *Settings → Download FFmpeg* in the plugin fetches a pinned FFmpeg build (about 120 MB); downloads are otherwise untested on Windows.
 
 `scripts/build-windows.sh` cross-builds the installer on Linux.
 

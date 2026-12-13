@@ -105,6 +105,7 @@ const submitCode = (answer?: string) =>
 
 const signOut = () => run(() => engine()!.logout(), "Signed out. Playback falls back to Cider.");
 const downloadLibs = () => run(() => engine()!.fetchLibs());
+const downloadFfmpeg = () => run(() => engine()!.fetchFfmpeg(), "FFmpeg is installed.");
 
 function setEngine(patch: Record<string, unknown>) {
   run(async () => {
@@ -482,12 +483,23 @@ onMounted(() => {
             <div class="st-desc">
               {{
                 state.engineSettings?.ffmpeg_available === false
-                  ? "FFmpeg was not found, so the built-in encoder is used. Install ffmpeg for smaller files and to download Hi-Res tracks above 96 kHz as FLAC."
+                  ? state.engineSettings?.ffmpeg_downloadable
+                    ? "FFmpeg is not installed, so the built-in encoder is used. Download FFmpeg (about 120 MB) for smaller files and to download Hi-Res tracks above 96 kHz as FLAC."
+                    : "FFmpeg was not found, so the built-in encoder is used. Install ffmpeg for smaller files and to download Hi-Res tracks above 96 kHz as FLAC."
                   : "On by default: fixes oversized FLAC files from the built-in encoder and compresses better. Hi-Res tracks above 96 kHz always use FFmpeg."
               }}
             </div>
           </div>
+          <button
+            v-if="state.engineSettings?.ffmpeg_available === false && state.engineSettings?.ffmpeg_downloadable"
+            class="cl-btn cl-btn--primary"
+            :disabled="busy || state.engineSettings.ffmpeg_fetch?.state === 'running'"
+            @click="downloadFfmpeg"
+          >
+            {{ state.engineSettings.ffmpeg_fetch?.state === "running" ? "Downloading…" : "Download FFmpeg" }}
+          </button>
           <StSwitch
+            v-else
             label="Encode FLAC with FFmpeg"
             :model-value="(state.engineSettings?.use_ffmpeg_for_flac ?? true) && state.engineSettings?.ffmpeg_available !== false"
             :disabled="!state.engineSettings || busy || state.engineSettings.download_format === 'wav' || state.engineSettings.ffmpeg_available === false"
