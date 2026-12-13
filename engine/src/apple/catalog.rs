@@ -35,6 +35,18 @@ pub struct SongInfo {
     pub is_apple_digital_master: bool,
     /// AAC preview; carries the iTunNORM Sound Check tag Cider normalizes with.
     pub preview_url: Option<String>,
+    pub album_artist: Option<String>,
+    pub track_number: Option<u32>,
+    pub track_count: Option<u32>,
+    pub disc_number: Option<u32>,
+    pub release_date: Option<String>,
+    pub genre_names: Vec<String>,
+    pub composer_name: Option<String>,
+    pub isrc: Option<String>,
+    pub copyright: Option<String>,
+    pub record_label: Option<String>,
+    pub artwork_url_hires: Option<String>,
+    pub has_lyrics: bool,
 }
 
 impl SongInfo {
@@ -62,6 +74,43 @@ struct ApiSongResp {
 struct ApiSongData {
     id: String,
     attributes: ApiSongAttributes,
+    #[serde(default)]
+    relationships: Option<ApiSongRelationships>,
+}
+
+#[derive(Default, Deserialize)]
+struct ApiSongRelationships {
+    #[serde(default)]
+    albums: Option<ApiRelAlbums>,
+}
+
+#[derive(Default, Deserialize)]
+struct ApiRelAlbums {
+    #[serde(default)]
+    data: Vec<ApiRelAlbumData>,
+}
+
+#[derive(Default, Deserialize)]
+struct ApiRelAlbumData {
+    #[serde(default)]
+    attributes: ApiAlbumAttributes,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiAlbumAttributes {
+    #[serde(default)]
+    artist_name: String,
+    #[serde(default)]
+    track_count: Option<u32>,
+    #[serde(default)]
+    release_date: Option<String>,
+    #[serde(default)]
+    genre_names: Vec<String>,
+    #[serde(default)]
+    copyright: Option<String>,
+    #[serde(default)]
+    record_label: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +134,20 @@ struct ApiSongAttributes {
     artwork: Option<ApiArtwork>,
     #[serde(default)]
     previews: Vec<ApiPreview>,
+    #[serde(default)]
+    track_number: Option<u32>,
+    #[serde(default)]
+    disc_number: Option<u32>,
+    #[serde(default)]
+    release_date: Option<String>,
+    #[serde(default)]
+    genre_names: Vec<String>,
+    #[serde(default)]
+    composer_name: Option<String>,
+    #[serde(default)]
+    isrc: Option<String>,
+    #[serde(default)]
+    has_lyrics: bool,
 }
 
 #[derive(Deserialize)]
@@ -188,6 +251,60 @@ impl CatalogClient {
         Ok(token)
     }
 
+    /// Performs an Apple Music API GET with developer token + optional `Media-User-Token`,
+    /// refreshing the scraped developer token once on 401 and retrying 429/5xx responses.
+    pub async fn authorized_get(
+        &self,
+        url: &str,
+        override_dev_token: Option<&str>,
+        music_user_token: Option<&str>,
+    ) -> Result<reqwest::Response, CatalogError> {
+        let mut refreshed_token = false;
+        let mut backoff_attempts = 0u32;
+
+        loop {
+            let token = match override_dev_token {
+                Some(t) if !t.is_empty() => t.trim_start_matches("Bearer ").to_string(),
+                _ => self.developer_token().await?,
+            };
+
+            let mut req = self
+                .http
+                .get(url)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Origin", "https://music.apple.com");
+            if let Some(mut_tok) = music_user_token.filter(|t| !t.is_empty()) {
+                req = req.header("Media-User-Token", mut_tok);
+            }
+
+            let resp = req.send().await?;
+            let status = resp.status().as_u16();
+
+            if status == 401 && override_dev_token.is_none() {
+                *self.token_cache.write().await = None;
+                if !refreshed_token {
+                    refreshed_token = true;
+                    continue;
+                }
+            }
+
+            if matches!(status, 429 | 502 | 503 | 504) && backoff_attempts < 3 {
+                let retry_after = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|secs| secs.clamp(1, 15));
+                let delay_secs = retry_after.unwrap_or(1u64 << backoff_attempts);
+                backoff_attempts += 1;
+                tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                continue;
+            }
+
+            return Ok(resp);
+        }
+    }
+
     pub async fn fetch_song(
         &self,
         storefront: &str,
@@ -195,58 +312,140 @@ impl CatalogClient {
         language: &str,
         override_token: Option<&str>,
     ) -> Result<SongInfo, CatalogError> {
-        let token = match override_token {
-            Some(t) if !t.is_empty() => t.trim_start_matches("Bearer ").to_string(),
-            _ => self.developer_token().await?,
-        };
-
         let url = format!(
             "https://amp-api.music.apple.com/v1/catalog/{storefront}/songs/{song_id}?include=albums,artists&extend=extendedAssetUrls&l={language}"
         );
 
-        let resp = self
-            .http
-            .get(&url)
-            .header("Authorization", format!("Bearer {token}"))
-            .header("Origin", "https://music.apple.com")
-            .send()
-            .await?;
+        let resp = self.authorized_get(&url, override_token, None).await?;
 
         if !resp.status().is_success() {
-            // Invalidate cached token on 401 so next call re-scrapes.
-            if resp.status().as_u16() == 401 && override_token.is_none() {
-                *self.token_cache.write().await = None;
-            }
             return Err(CatalogError::ApiStatus(resp.status().as_u16()));
         }
 
         let parsed: ApiSongResp = resp.json().await?;
-        let item = parsed.data.into_iter().next().ok_or_else(|| CatalogError::NotFound {
-            storefront: storefront.to_string(),
-            id: song_id.to_string(),
-        })?;
+        parse_song_resp(parsed, storefront, song_id)
+    }
+}
 
-        let attr = item.attributes;
-        let enhanced_hls = attr
-            .extended_asset_urls
-            .map(|e| e.enhanced_hls)
-            .filter(|s| !s.is_empty());
-        let artwork_url = attr
-            .artwork
-            .map(|a| a.url.replace("{w}", "500").replace("{h}", "500"))
-            .filter(|s| !s.is_empty());
+fn non_empty(s: Option<String>) -> Option<String> {
+    s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
 
-        Ok(SongInfo {
-            id: item.id,
-            name: attr.name,
-            artist_name: attr.artist_name,
-            album_name: attr.album_name,
-            duration_ms: attr.duration_in_millis,
-            audio_traits: attr.audio_traits,
-            enhanced_hls,
-            artwork_url,
-            is_apple_digital_master: attr.is_apple_digital_master,
-            preview_url: attr.previews.into_iter().map(|p| p.url).find(|u| !u.is_empty()),
-        })
+fn parse_song_resp(parsed: ApiSongResp, storefront: &str, song_id: &str) -> Result<SongInfo, CatalogError> {
+    let item = parsed.data.into_iter().next().ok_or_else(|| CatalogError::NotFound {
+        storefront: storefront.to_string(),
+        id: song_id.to_string(),
+    })?;
+
+    let attr = item.attributes;
+    let album_attr = item
+        .relationships
+        .and_then(|r| r.albums)
+        .and_then(|a| a.data.into_iter().next())
+        .map(|d| d.attributes)
+        .unwrap_or_default();
+
+    let enhanced_hls = attr
+        .extended_asset_urls
+        .map(|e| e.enhanced_hls)
+        .filter(|s| !s.is_empty());
+    let artwork_tmpl = attr.artwork.map(|a| a.url).filter(|s| !s.is_empty());
+    let artwork_url = artwork_tmpl
+        .as_ref()
+        .map(|u| u.replace("{w}", "500").replace("{h}", "500"));
+    let artwork_url_hires = artwork_tmpl
+        .as_ref()
+        .map(|u| u.replace("{w}", "1200").replace("{h}", "1200"));
+
+    let album_artist = non_empty(Some(album_attr.artist_name));
+    let release_date = non_empty(attr.release_date).or_else(|| non_empty(album_attr.release_date));
+    let genre_names = if !attr.genre_names.is_empty() {
+        attr.genre_names
+    } else {
+        album_attr.genre_names
+    };
+
+    Ok(SongInfo {
+        id: item.id,
+        name: attr.name,
+        artist_name: attr.artist_name,
+        album_name: attr.album_name,
+        duration_ms: attr.duration_in_millis,
+        audio_traits: attr.audio_traits,
+        enhanced_hls,
+        artwork_url,
+        is_apple_digital_master: attr.is_apple_digital_master,
+        preview_url: attr.previews.into_iter().map(|p| p.url).find(|u| !u.is_empty()),
+        album_artist,
+        track_number: attr.track_number,
+        track_count: album_attr.track_count,
+        disc_number: attr.disc_number,
+        release_date,
+        genre_names,
+        composer_name: non_empty(attr.composer_name),
+        isrc: non_empty(attr.isrc),
+        copyright: non_empty(album_attr.copyright),
+        record_label: non_empty(album_attr.record_label),
+        artwork_url_hires,
+        has_lyrics: attr.has_lyrics,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_rich_song_metadata_and_album_relationship() {
+        let json = r#"{
+            "data": [{
+                "id": "123456",
+                "attributes": {
+                    "name": "Track One",
+                    "artistName": "Feat. Artist",
+                    "albumName": "Great Album",
+                    "durationInMillis": 215000,
+                    "trackNumber": 3,
+                    "discNumber": 1,
+                    "releaseDate": "2024-05-10",
+                    "genreNames": ["Electronic", "Music"],
+                    "composerName": "Composer Name",
+                    "isrc": "USRC12345678",
+                    "hasLyrics": true,
+                    "audioTraits": ["lossless", "hi-res-lossless"],
+                    "isAppleDigitalMaster": true,
+                    "artwork": { "url": "https://example.com/{w}x{h}bb.jpg" },
+                    "extendedAssetUrls": { "enhancedHls": "https://example.com/master.m3u8" }
+                },
+                "relationships": {
+                    "albums": {
+                        "data": [{
+                            "attributes": {
+                                "artistName": "Main Album Artist",
+                                "trackCount": 12,
+                                "copyright": "℗ 2024 Label",
+                                "recordLabel": "Label Records"
+                            }
+                        }]
+                    }
+                }
+            }]
+        }"#;
+        let parsed: ApiSongResp = serde_json::from_str(json).unwrap();
+        let song = parse_song_resp(parsed, "us", "123456").unwrap();
+        assert_eq!(song.album_artist.as_deref(), Some("Main Album Artist"));
+        assert_eq!(song.track_number, Some(3));
+        assert_eq!(song.track_count, Some(12));
+        assert_eq!(song.disc_number, Some(1));
+        assert_eq!(song.release_date.as_deref(), Some("2024-05-10"));
+        assert_eq!(song.genre_names, vec!["Electronic", "Music"]);
+        assert_eq!(song.composer_name.as_deref(), Some("Composer Name"));
+        assert_eq!(song.isrc.as_deref(), Some("USRC12345678"));
+        assert_eq!(song.copyright.as_deref(), Some("℗ 2024 Label"));
+        assert_eq!(song.record_label.as_deref(), Some("Label Records"));
+        assert_eq!(song.artwork_url.as_deref(), Some("https://example.com/500x500bb.jpg"));
+        assert_eq!(song.artwork_url_hires.as_deref(), Some("https://example.com/1200x1200bb.jpg"));
+        assert!(song.has_lyrics);
+        assert!(song.has_hi_res());
     }
 }

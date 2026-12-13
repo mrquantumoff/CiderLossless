@@ -1,0 +1,2106 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::process::Command;
+use tokio::sync::{broadcast, Notify};
+use tracing::{error, info, warn};
+
+use crate::alac::mp4::{decrypt_and_patch_fragment, read_and_transform_init, read_next_fragment};
+use crate::apple::catalog::{CatalogClient, SongInfo};
+use crate::apple::hls::{CbcsMediaPlaylist, HlsError, MasterPlaylist};
+use crate::apple::library::{
+    fetch_album_tracks, fetch_library_songs, fetch_playlist_tracks, resolve_library_song,
+    LibraryError, ResolvedTrack,
+};
+use crate::apple::lyrics::fetch_track_lyrics;
+use crate::config::EngineConfig;
+use crate::drm::{DrmError, DrmManager, FairPlayKeySession};
+use crate::settings::{DownloadFormat, EngineSettings, SettingsStore};
+use crate::transcode::{transcode_m4a_to_output, TrackMetadata};
+
+const MAX_ARTWORK_CACHE_ENTRIES: usize = 64;
+const MAX_DECRYPT_ATTEMPTS: usize = 3;
+const STREAM_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadItemStatus {
+    Queued,
+    Downloading,
+    Encoding,
+    Tagging,
+    Completed,
+    Skipped,
+    Failed,
+    Cancelled,
+}
+
+impl DownloadItemStatus {
+    fn is_pending_or_active(self) -> bool {
+        matches!(
+            self,
+            Self::Queued | Self::Downloading | Self::Encoding | Self::Tagging
+        )
+    }
+
+    fn is_finished(self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Skipped | Self::Failed | Self::Cancelled
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LyricsStatus {
+    Pending,
+    Downloaded,
+    None,
+    Disabled,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadJobSnapshot {
+    pub id: String,
+    pub track_id: String,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub status: DownloadItemStatus,
+    pub stage: Option<String>,
+    pub progress_pct: u8,
+    pub bytes_downloaded: u64,
+    pub total_bytes: Option<u64>,
+    pub format: Option<String>,
+    pub sample_rate: Option<u32>,
+    pub bit_depth: Option<u32>,
+    pub output_path: Option<String>,
+    pub lyrics_status: LyricsStatus,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DownloadSummary {
+    pub state: String,
+    pub paused: bool,
+    pub scan_message: Option<String>,
+    pub scan_error: Option<String>,
+    pub scan_found: usize,
+    pub total: usize,
+    pub queued: usize,
+    pub completed: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub cancelled: usize,
+    pub active: Option<DownloadJobSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DownloadsPage {
+    pub summary: DownloadSummary,
+    pub items: Vec<DownloadJobSnapshot>,
+    pub total_items: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EnqueueTrackInput {
+    pub track_id: String,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct EnqueueRequest {
+    pub tracks: Vec<EnqueueTrackInput>,
+    pub storefront: Option<String>,
+    pub language: Option<String>,
+    pub developer_token: Option<String>,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[serde(default)]
+    pub acknowledge_tos: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AlbumDownloadRequest {
+    pub album_id: String,
+    #[serde(default)]
+    pub is_library: bool,
+    pub storefront: Option<String>,
+    pub language: Option<String>,
+    pub developer_token: Option<String>,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[serde(default)]
+    pub acknowledge_tos: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PlaylistDownloadRequest {
+    pub playlist_id: String,
+    #[serde(default)]
+    pub is_library: bool,
+    pub storefront: Option<String>,
+    pub language: Option<String>,
+    pub developer_token: Option<String>,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[serde(default)]
+    pub acknowledge_tos: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct LibraryDownloadRequest {
+    pub storefront: Option<String>,
+    pub language: Option<String>,
+    pub developer_token: Option<String>,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[serde(default)]
+    pub acknowledge_tos: bool,
+}
+
+#[derive(Debug, Error)]
+pub enum DownloadError {
+    #[error("First-download Terms of Service warning has not been acknowledged")]
+    TosRequired,
+    #[error("FairPlay DRM is not ready — sign in with Apple ID first")]
+    DrmNotReady,
+    #[error("Apple Music user token is unavailable — sign in again or scan from Cider")]
+    NoMusicToken,
+    #[error("A library scan is already running")]
+    AlreadyScanning,
+    #[error("Apple Music library auth failed: {0}")]
+    AuthFailed(String),
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("{0}")]
+    Upstream(String),
+}
+
+#[derive(Debug, Error)]
+pub enum FolderPickerError {
+    #[error("No native folder picker (zenity, kdialog, or yad) is installed")]
+    Unavailable,
+    #[error("Folder picker failed: {0}")]
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+struct DownloadJob {
+    snap: DownloadJobSnapshot,
+    storefront: Option<String>,
+    language: Option<String>,
+    developer_token: Option<String>,
+    overwrite: bool,
+}
+
+struct DownloadState {
+    jobs: Vec<DownloadJob>,
+    paused: bool,
+    scanning: bool,
+    scan_message: Option<String>,
+    scan_error: Option<String>,
+    scan_found: usize,
+    scan_cancel: Option<Arc<AtomicBool>>,
+    active_job_id: Option<String>,
+    active_cancel: Option<Arc<AtomicBool>>,
+}
+
+struct ArtworkCache {
+    order: VecDeque<String>,
+    entries: HashMap<String, (Vec<u8>, String)>,
+}
+
+impl ArtworkCache {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&self, url: &str) -> Option<(Vec<u8>, String)> {
+        self.entries.get(url).cloned()
+    }
+
+    fn insert(&mut self, url: String, data: Vec<u8>, mime: String) {
+        if self.entries.contains_key(&url) {
+            return;
+        }
+        while self.order.len() >= MAX_ARTWORK_CACHE_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.order.push_back(url.clone());
+        self.entries.insert(url, (data, mime));
+    }
+}
+
+pub struct DownloadManager {
+    config: EngineConfig,
+    settings: Arc<SettingsStore>,
+    catalog: Arc<CatalogClient>,
+    stream_http: reqwest::Client,
+    drm: Arc<DrmManager>,
+    state: Mutex<DownloadState>,
+    notify: Notify,
+    events_tx: broadcast::Sender<DownloadSummary>,
+    artwork_cache: Mutex<ArtworkCache>,
+}
+
+impl DownloadManager {
+    pub fn new(
+        config: EngineConfig,
+        settings: Arc<SettingsStore>,
+        catalog: Arc<CatalogClient>,
+        drm: Arc<DrmManager>,
+        spawn_worker: bool,
+    ) -> Arc<Self> {
+        let dl_tmp = config.cache_dir.join("dl-tmp");
+        let _ = std::fs::remove_dir_all(&dl_tmp);
+
+        let stream_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(60))
+            .user_agent(STREAM_USER_AGENT)
+            .build()
+            .expect("reqwest streaming client");
+
+        let (events_tx, _) = broadcast::channel(64);
+        let mgr = Arc::new(Self {
+            config,
+            settings,
+            catalog,
+            stream_http,
+            drm,
+            state: Mutex::new(DownloadState {
+                jobs: Vec::new(),
+                paused: false,
+                scanning: false,
+                scan_message: None,
+                scan_error: None,
+                scan_found: 0,
+                scan_cancel: None,
+                active_job_id: None,
+                active_cancel: None,
+            }),
+            notify: Notify::new(),
+            events_tx,
+            artwork_cache: Mutex::new(ArtworkCache::new()),
+        });
+
+        if spawn_worker {
+            Self::spawn_worker_loop(Arc::clone(&mgr));
+        }
+        mgr
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<DownloadSummary> {
+        self.events_tx.subscribe()
+    }
+
+    fn emit(&self) {
+        let summary = self.summary();
+        let _ = self.events_tx.send(summary);
+    }
+
+    pub fn summary(&self) -> DownloadSummary {
+        let st = self.state.lock().unwrap();
+        summarize_locked(&st)
+    }
+
+    pub fn list(&self, status_filter: Option<DownloadItemStatus>, offset: usize, limit: usize) -> DownloadsPage {
+        let st = self.state.lock().unwrap();
+        let summary = summarize_locked(&st);
+        let filtered: Vec<&DownloadJob> = st
+            .jobs
+            .iter()
+            .filter(|j| status_filter.is_none_or(|f| j.snap.status == f))
+            .collect();
+        let total_items = filtered.len();
+        let bounded_limit = limit.clamp(1, 500);
+        let items = filtered
+            .into_iter()
+            .skip(offset)
+            .take(bounded_limit)
+            .map(|j| j.snap.clone())
+            .collect();
+        DownloadsPage {
+            summary,
+            items,
+            total_items,
+        }
+    }
+
+    fn ensure_ready_and_tos(&self, acknowledge_tos: bool) -> Result<EngineSettings, DownloadError> {
+        if !self.drm.is_ready() {
+            return Err(DownloadError::DrmNotReady);
+        }
+        let mut settings = self.settings.get();
+        if !settings.download_tos_acknowledged {
+            if acknowledge_tos {
+                settings = self
+                    .settings
+                    .acknowledge_download_tos()
+                    .map_err(|e| DownloadError::BadRequest(e.to_string()))?;
+            } else {
+                return Err(DownloadError::TosRequired);
+            }
+        }
+        Ok(settings)
+    }
+
+    pub fn enqueue(&self, req: EnqueueRequest) -> Result<DownloadSummary, DownloadError> {
+        self.ensure_ready_and_tos(req.acknowledge_tos)?;
+        let tracks: Vec<ResolvedTrack> = req
+            .tracks
+            .into_iter()
+            .filter_map(|t| {
+                let id = t.track_id.trim().to_string();
+                if id.is_empty() {
+                    None
+                } else {
+                    Some(ResolvedTrack {
+                        track_id: id,
+                        title: t.title,
+                        artist: t.artist,
+                        album: t.album,
+                    })
+                }
+            })
+            .collect();
+
+        if tracks.is_empty() {
+            return Err(DownloadError::BadRequest(
+                "No valid track IDs provided".into(),
+            ));
+        }
+
+        let summary = self.enqueue_resolved(
+            tracks,
+            req.storefront,
+            req.language,
+            req.developer_token,
+            req.overwrite,
+        );
+        Ok(summary)
+    }
+
+    fn enqueue_resolved(
+        &self,
+        tracks: Vec<ResolvedTrack>,
+        storefront: Option<String>,
+        language: Option<String>,
+        developer_token: Option<String>,
+        overwrite: bool,
+    ) -> DownloadSummary {
+        {
+            let mut st = self.state.lock().unwrap();
+            let mut active_ids: HashSet<String> = st
+                .jobs
+                .iter()
+                .filter(|j| j.snap.status.is_pending_or_active())
+                .map(|j| j.snap.track_id.clone())
+                .collect();
+
+            for t in tracks {
+                if !active_ids.insert(t.track_id.clone()) {
+                    continue;
+                }
+                st.jobs.push(DownloadJob {
+                    snap: DownloadJobSnapshot {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        track_id: t.track_id,
+                        title: t.title,
+                        artist: t.artist,
+                        album: t.album,
+                        status: DownloadItemStatus::Queued,
+                        stage: Some("Queued".into()),
+                        progress_pct: 0,
+                        bytes_downloaded: 0,
+                        total_bytes: None,
+                        format: None,
+                        sample_rate: None,
+                        bit_depth: None,
+                        output_path: None,
+                        lyrics_status: LyricsStatus::Pending,
+                        error: None,
+                    },
+                    storefront: storefront.clone(),
+                    language: language.clone(),
+                    developer_token: developer_token.clone(),
+                    overwrite,
+                });
+            }
+        }
+        self.notify.notify_one();
+        self.emit();
+        self.summary()
+    }
+
+    pub async fn start_album_download(
+        &self,
+        req: AlbumDownloadRequest,
+    ) -> Result<DownloadSummary, DownloadError> {
+        let settings = self.ensure_ready_and_tos(req.acknowledge_tos)?;
+        let storefront = req
+            .storefront
+            .as_deref()
+            .and_then(valid_storefront)
+            .or_else(|| self.drm.storefront_id())
+            .or_else(|| valid_storefront(&settings.storefront))
+            .unwrap_or_else(|| "us".into());
+        let language = req.language.clone().unwrap_or_else(|| settings.language.clone());
+        let music_token = self.drm.music_user_token();
+        if req.is_library && music_token.is_none() {
+            return Err(DownloadError::NoMusicToken);
+        }
+
+        let cancel = AtomicBool::new(false);
+        let scan = fetch_album_tracks(
+            &self.catalog,
+            &storefront,
+            &req.album_id,
+            req.is_library,
+            music_token.as_deref(),
+            req.developer_token.as_deref(),
+            &language,
+            &cancel,
+        )
+        .await
+        .map_err(map_library_error)?;
+
+        if scan.tracks.is_empty() {
+            return Err(DownloadError::BadRequest(
+                "No downloadable catalog tracks found in this album".into(),
+            ));
+        }
+
+        Ok(self.enqueue_resolved(
+            scan.tracks,
+            Some(storefront),
+            Some(language),
+            req.developer_token,
+            req.overwrite,
+        ))
+    }
+
+    pub async fn start_playlist_download(
+        &self,
+        req: PlaylistDownloadRequest,
+    ) -> Result<DownloadSummary, DownloadError> {
+        let settings = self.ensure_ready_and_tos(req.acknowledge_tos)?;
+        let storefront = req
+            .storefront
+            .as_deref()
+            .and_then(valid_storefront)
+            .or_else(|| self.drm.storefront_id())
+            .or_else(|| valid_storefront(&settings.storefront))
+            .unwrap_or_else(|| "us".into());
+        let language = req.language.clone().unwrap_or_else(|| settings.language.clone());
+        let music_token = self.drm.music_user_token();
+        if req.is_library && music_token.is_none() {
+            return Err(DownloadError::NoMusicToken);
+        }
+
+        let cancel = AtomicBool::new(false);
+        let scan = fetch_playlist_tracks(
+            &self.catalog,
+            &storefront,
+            &req.playlist_id,
+            req.is_library,
+            music_token.as_deref(),
+            req.developer_token.as_deref(),
+            &language,
+            &cancel,
+        )
+        .await
+        .map_err(map_library_error)?;
+
+        if scan.tracks.is_empty() {
+            return Err(DownloadError::BadRequest(
+                "No downloadable catalog tracks found in this playlist".into(),
+            ));
+        }
+
+        Ok(self.enqueue_resolved(
+            scan.tracks,
+            Some(storefront),
+            Some(language),
+            req.developer_token,
+            req.overwrite,
+        ))
+    }
+
+    pub fn start_library_download(
+        self: &Arc<Self>,
+        req: LibraryDownloadRequest,
+    ) -> Result<DownloadSummary, DownloadError> {
+        let settings = self.ensure_ready_and_tos(req.acknowledge_tos)?;
+        let music_token = self
+            .drm
+            .music_user_token()
+            .ok_or(DownloadError::NoMusicToken)?;
+        let storefront = req
+            .storefront
+            .as_deref()
+            .and_then(valid_storefront)
+            .or_else(|| self.drm.storefront_id())
+            .or_else(|| valid_storefront(&settings.storefront))
+            .unwrap_or_else(|| "us".into());
+        let language = req.language.clone().unwrap_or_else(|| settings.language.clone());
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.scanning {
+                return Err(DownloadError::AlreadyScanning);
+            }
+            st.scanning = true;
+            st.scan_message = Some("Scanning Apple Music library…".into());
+            st.scan_error = None;
+            st.scan_found = 0;
+            st.scan_cancel = Some(Arc::clone(&cancel));
+        }
+        self.emit();
+
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            let res = fetch_library_songs(
+                &mgr.catalog,
+                &music_token,
+                req.developer_token.as_deref(),
+                &language,
+                &cancel,
+                |found, total| {
+                    let mut st = mgr.state.lock().unwrap();
+                    st.scan_found = found;
+                    st.scan_message = Some(match total {
+                        Some(t) if t > 0 => format!("Scanning library ({found} / {t} songs)…"),
+                        _ => format!("Scanning library ({found} songs found)…"),
+                    });
+                    drop(st);
+                    mgr.emit();
+                },
+            )
+            .await;
+
+            match res {
+                Ok(scan) => {
+                    let count = scan.tracks.len();
+                    let skipped = scan.skipped_unmatched;
+                    {
+                        let mut st = mgr.state.lock().unwrap();
+                        st.scanning = false;
+                        st.scan_cancel = None;
+                        st.scan_found = count;
+                        st.scan_error = None;
+                        st.scan_message = Some(if skipped > 0 {
+                            format!("Found {count} songs ({skipped} unmatched uploads skipped)")
+                        } else {
+                            format!("Found {count} library songs")
+                        });
+                    }
+                    if !scan.tracks.is_empty() {
+                        mgr.enqueue_resolved(
+                            scan.tracks,
+                            Some(storefront),
+                            Some(language),
+                            req.developer_token,
+                            req.overwrite,
+                        );
+                    } else {
+                        mgr.emit();
+                    }
+                }
+                Err(LibraryError::Cancelled) => {
+                    let mut st = mgr.state.lock().unwrap();
+                    st.scanning = false;
+                    st.scan_cancel = None;
+                    st.scan_message = Some("Library scan cancelled".into());
+                    drop(st);
+                    mgr.emit();
+                }
+                Err(err) => {
+                    warn!(error = %err, "Library scan failed");
+                    let mut st = mgr.state.lock().unwrap();
+                    st.scanning = false;
+                    st.scan_cancel = None;
+                    st.scan_error = Some(err.to_string());
+                    st.scan_message = None;
+                    drop(st);
+                    mgr.emit();
+                }
+            }
+        });
+
+        Ok(self.summary())
+    }
+
+    pub fn pause(&self) -> DownloadSummary {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.paused = true;
+        }
+        self.emit();
+        self.summary()
+    }
+
+    pub fn resume(&self) -> DownloadSummary {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.paused = false;
+        }
+        self.notify.notify_one();
+        self.emit();
+        self.summary()
+    }
+
+    pub fn cancel_all(&self) -> DownloadSummary {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.paused = false;
+            if let Some(ref c) = st.scan_cancel {
+                c.store(true, Ordering::SeqCst);
+            }
+            if let Some(ref c) = st.active_cancel {
+                c.store(true, Ordering::SeqCst);
+            }
+            for job in &mut st.jobs {
+                if job.snap.status == DownloadItemStatus::Queued {
+                    job.snap.status = DownloadItemStatus::Cancelled;
+                    job.snap.stage = Some("Cancelled".into());
+                }
+            }
+        }
+        self.notify.notify_one();
+        self.emit();
+        self.summary()
+    }
+
+    pub fn cancel_item(&self, id: &str) -> bool {
+        let mut found = false;
+        {
+            let mut st = self.state.lock().unwrap();
+            let is_active = st.active_job_id.as_deref() == Some(id);
+            if let Some(job) = st.jobs.iter_mut().find(|j| j.snap.id == id) {
+                found = true;
+                if is_active {
+                    if let Some(ref c) = st.active_cancel {
+                        c.store(true, Ordering::SeqCst);
+                    }
+                } else if job.snap.status == DownloadItemStatus::Queued {
+                    job.snap.status = DownloadItemStatus::Cancelled;
+                    job.snap.stage = Some("Cancelled".into());
+                }
+            }
+        }
+        if found {
+            self.emit();
+        }
+        found
+    }
+
+    pub fn retry_failed(&self, id: Option<&str>) -> DownloadSummary {
+        let mut retried = 0usize;
+        {
+            let mut st = self.state.lock().unwrap();
+            for job in &mut st.jobs {
+                let matches = match id {
+                    Some(target) => {
+                        job.snap.id == target
+                            && matches!(
+                                job.snap.status,
+                                DownloadItemStatus::Failed | DownloadItemStatus::Cancelled
+                            )
+                    }
+                    None => job.snap.status == DownloadItemStatus::Failed,
+                };
+                if matches {
+                    job.snap.status = DownloadItemStatus::Queued;
+                    job.snap.stage = Some("Queued".into());
+                    job.snap.progress_pct = 0;
+                    job.snap.bytes_downloaded = 0;
+                    job.snap.total_bytes = None;
+                    job.snap.error = None;
+                    job.snap.lyrics_status = LyricsStatus::Pending;
+                    retried += 1;
+                }
+            }
+        }
+        if retried > 0 {
+            self.notify.notify_one();
+            self.emit();
+        }
+        self.summary()
+    }
+
+    pub fn clear_finished(&self) -> DownloadSummary {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.jobs.retain(|j| !j.snap.status.is_finished());
+            if let Some(ref active_id) = st.active_job_id {
+                if !st.jobs.iter().any(|j| j.snap.id == *active_id) {
+                    st.active_job_id = None;
+                }
+            }
+            if st.jobs.is_empty() && !st.scanning {
+                st.scan_message = None;
+                st.scan_error = None;
+            }
+        }
+        self.emit();
+        self.summary()
+    }
+
+    fn spawn_worker_loop(mgr: Arc<Self>) {
+        tokio::spawn(async move {
+            loop {
+                let next = {
+                    let mut st = mgr.state.lock().unwrap();
+                    if st.paused {
+                        None
+                    } else if let Some(job) = st
+                        .jobs
+                        .iter_mut()
+                        .find(|j| j.snap.status == DownloadItemStatus::Queued)
+                    {
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        let job_id = job.snap.id.clone();
+                        job.snap.status = DownloadItemStatus::Downloading;
+                        job.snap.stage = Some("Fetching track metadata…".into());
+                        job.snap.progress_pct = 0;
+                        let cloned = job.clone();
+                        st.active_job_id = Some(job_id.clone());
+                        st.active_cancel = Some(Arc::clone(&cancel));
+                        Some((job_id, cloned, cancel))
+                    } else {
+                        None
+                    }
+                };
+
+                let Some((job_id, job, cancel)) = next else {
+                    mgr.notify.notified().await;
+                    continue;
+                };
+
+                mgr.emit();
+                mgr.process_job(&job_id, job, &cancel).await;
+
+                {
+                    let mut st = mgr.state.lock().unwrap();
+                    st.active_job_id = None;
+                    st.active_cancel = None;
+                }
+                mgr.emit();
+            }
+        });
+    }
+
+    fn update_job(&self, job_id: &str, f: impl FnOnce(&mut DownloadJobSnapshot)) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Some(job) = st.jobs.iter_mut().find(|j| j.snap.id == job_id) {
+                f(&mut job.snap);
+            }
+        }
+        self.emit();
+    }
+
+    async fn process_job(&self, job_id: &str, job: DownloadJob, cancel: &Arc<AtomicBool>) {
+        let settings = self.settings.get();
+        let storefront = job
+            .storefront
+            .as_deref()
+            .and_then(valid_storefront)
+            .or_else(|| self.drm.storefront_id())
+            .or_else(|| valid_storefront(&settings.storefront))
+            .unwrap_or_else(|| "us".into());
+        let language = job.language.clone().unwrap_or_else(|| settings.language.clone());
+        let mut track_id = job.snap.track_id.clone();
+
+        if cancel.load(Ordering::SeqCst) {
+            self.mark_cancelled(job_id);
+            return;
+        }
+        if !self.drm.is_ready() {
+            self.mark_failed(job_id, "FairPlay DRM is not ready — sign in again");
+            return;
+        }
+
+        if track_id.starts_with("i.") {
+            let Some(mut_tok) = self.drm.music_user_token() else {
+                self.mark_failed(job_id, "Cannot resolve library track without Apple Music user token");
+                return;
+            };
+            match resolve_library_song(
+                &self.catalog,
+                &track_id,
+                &mut_tok,
+                job.developer_token.as_deref(),
+                &language,
+            )
+            .await
+            {
+                Ok(Some(resolved)) => {
+                    track_id = resolved.track_id;
+                    self.update_job(job_id, |snap| {
+                        snap.track_id = track_id.clone();
+                        if resolved.title.is_some() {
+                            snap.title = resolved.title;
+                        }
+                        if resolved.artist.is_some() {
+                            snap.artist = resolved.artist;
+                        }
+                        if resolved.album.is_some() {
+                            snap.album = resolved.album;
+                        }
+                    });
+                }
+                Ok(None) => {
+                    self.mark_skipped(job_id, "Uploaded track has no Apple Music catalog stream", LyricsStatus::None);
+                    return;
+                }
+                Err(e) => {
+                    self.mark_failed(job_id, &format!("Library track lookup failed: {e}"));
+                    return;
+                }
+            }
+        }
+
+        // 1. Fetch catalog metadata
+        let song = match self
+            .catalog
+            .fetch_song(&storefront, &track_id, &language, job.developer_token.as_deref())
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                self.mark_failed(job_id, &format!("Catalog lookup failed: {e}"));
+                return;
+            }
+        };
+
+        self.update_job(job_id, |snap| {
+            snap.title = Some(song.name.clone());
+            snap.artist = Some(song.artist_name.clone());
+            snap.album = Some(song.album_name.clone());
+            snap.stage = Some("Resolving lossless stream…".into());
+        });
+
+        let Some(ref enhanced_hls) = song.enhanced_hls else {
+            self.mark_skipped(job_id, "No lossless stream available", LyricsStatus::None);
+            return;
+        };
+
+        // 2. Select ALAC variant
+        let master = match MasterPlaylist::fetch(self.catalog.http(), enhanced_hls).await {
+            Ok(m) => m,
+            Err(e) => {
+                self.mark_failed(job_id, &format!("HLS master playlist error: {e}"));
+                return;
+            }
+        };
+        let variant = match master.select_alac(settings.hi_res) {
+            Ok(v) => v,
+            Err(HlsError::NoAlacVariant) => {
+                self.mark_skipped(job_id, "No ALAC lossless variant available", LyricsStatus::None);
+                return;
+            }
+            Err(e) => {
+                self.mark_failed(job_id, &format!("Variant selection error: {e}"));
+                return;
+            }
+        };
+
+        let format = settings.download_format;
+        let out_paths = build_output_paths(
+            &settings.resolved_download_dir(),
+            &song,
+            format,
+            job_id,
+        );
+
+        let music_token = self.drm.music_user_token();
+
+        // 3. Skip existing file if already downloaded (and backfill missing lyrics sidecar)
+        if !job.overwrite
+            && std::fs::metadata(&out_paths.audio_path)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false)
+        {
+            let lyrics_status = if !settings.download_lyrics {
+                LyricsStatus::Disabled
+            } else if out_paths.lyrics_lrc_path.exists() || out_paths.lyrics_txt_path.exists() {
+                LyricsStatus::Downloaded
+            } else {
+                self.fetch_and_save_sidecar_lyrics(
+                    &storefront,
+                    &track_id,
+                    &language,
+                    &song,
+                    &out_paths,
+                    music_token.as_deref(),
+                    job.developer_token.as_deref(),
+                )
+                .await
+            };
+            self.update_job(job_id, |snap| {
+                snap.status = DownloadItemStatus::Skipped;
+                snap.stage = Some("Already downloaded".into());
+                snap.progress_pct = 100;
+                snap.format = Some(format.extension().to_uppercase());
+                snap.sample_rate = (variant.sample_rate > 0).then_some(variant.sample_rate);
+                snap.bit_depth = (variant.bit_depth > 0).then_some(variant.bit_depth);
+                snap.output_path = Some(out_paths.audio_path.to_string_lossy().into_owned());
+                snap.lyrics_status = lyrics_status;
+            });
+            return;
+        }
+
+        if let Err(e) = std::fs::create_dir_all(&out_paths.album_dir) {
+            self.mark_failed(
+                job_id,
+                &format!("Cannot create folder {}: {e}", out_paths.album_dir.display()),
+            );
+            return;
+        }
+
+        // 4. Obtain decrypted .m4a (playback cache or fresh CBCS download + decrypt)
+        let cache_key = format!(
+            "{}-alac-{}-{}",
+            track_id, variant.sample_rate, variant.bit_depth
+        );
+        let cached_m4a = self.config.cache_dir.join(format!("{cache_key}.m4a"));
+        let has_cached_m4a = std::fs::metadata(&cached_m4a)
+            .map(|m| m.len() >= 1024)
+            .unwrap_or(false);
+
+        let dl_tmp_dir = self.config.cache_dir.join("dl-tmp");
+        let tmp_m4a_path = dl_tmp_dir.join(format!("{job_id}.m4a"));
+        let mut tmp_m4a_guard: Option<TempFileGuard> = None;
+
+        let mut active_m4a_path = if has_cached_m4a {
+            self.update_job(job_id, |snap| {
+                snap.stage = Some("Using cached ALAC stream…".into());
+                snap.progress_pct = 70;
+            });
+            cached_m4a.clone()
+        } else {
+            if let Err(e) = std::fs::create_dir_all(&dl_tmp_dir) {
+                self.mark_failed(job_id, &format!("Cannot create temp folder: {e}"));
+                return;
+            }
+            match self
+                .download_and_decrypt_to_file(
+                    job_id,
+                    &track_id,
+                    &variant.url,
+                    song.duration_ms,
+                    &tmp_m4a_path,
+                    cancel,
+                )
+                .await
+            {
+                Ok(guard) => {
+                    tmp_m4a_guard = Some(guard);
+                    tmp_m4a_path.clone()
+                }
+                Err(err_msg) => {
+                    if cancel.load(Ordering::SeqCst) {
+                        self.mark_cancelled(job_id);
+                    } else {
+                        self.mark_failed(job_id, &err_msg);
+                    }
+                    return;
+                }
+            }
+        };
+
+        if cancel.load(Ordering::SeqCst) {
+            self.mark_cancelled(job_id);
+            return;
+        }
+
+        // 5. Fetch artwork & lyrics (best-effort)
+        let artwork = if let Some(ref art_url) = song.artwork_url_hires {
+            self.fetch_artwork_cached(art_url).await
+        } else {
+            None
+        };
+
+        let (lyrics_obj, lyrics_status) = if !settings.download_lyrics {
+            (None, LyricsStatus::Disabled)
+        } else if let Some(ref mut_tok) = music_token {
+            match fetch_track_lyrics(
+                &self.catalog,
+                &storefront,
+                &track_id,
+                &language,
+                Some(mut_tok),
+                job.developer_token.as_deref(),
+            )
+            .await
+            {
+                Ok(Some(l)) => (Some(l), LyricsStatus::Downloaded),
+                Ok(None) => (None, LyricsStatus::None),
+                Err(e) => {
+                    warn!(track = %track_id, error = %e, "Failed to fetch track lyrics");
+                    (None, LyricsStatus::Failed)
+                }
+            }
+        } else {
+            (None, LyricsStatus::None)
+        };
+
+        let embedded_lyrics = lyrics_obj
+            .as_ref()
+            .map(|l| l.for_embedded_tag(&song.name, &song.artist_name, &song.album_name, song.duration_ms));
+
+        let meta = TrackMetadata {
+            title: song.name.clone(),
+            artist: song.artist_name.clone(),
+            album: song.album_name.clone(),
+            album_artist: song.album_artist.clone(),
+            track_number: song.track_number,
+            track_count: song.track_count,
+            disc_number: song.disc_number,
+            release_date: song.release_date.clone(),
+            genre: song.genre_names.first().cloned(),
+            composer: song.composer_name.clone(),
+            isrc: song.isrc.clone(),
+            copyright: song.copyright.clone(),
+            record_label: song.record_label.clone(),
+            lyrics: embedded_lyrics,
+            artwork,
+        };
+
+        // 6. Transcode + tag (if cached M4A failed to decode, re-download fresh once)
+        self.update_job(job_id, |snap| {
+            snap.status = DownloadItemStatus::Encoding;
+            snap.stage = Some(match format {
+                DownloadFormat::Flac => {
+                    format!("Encoding FLAC (level {})…", settings.flac_compression_level)
+                }
+                DownloadFormat::Wav => "Encoding WAV…".into(),
+            });
+            snap.progress_pct = 75;
+        });
+
+        let mut transcode_res = self
+            .run_transcode(
+                &active_m4a_path,
+                &out_paths.audio_part_path,
+                format,
+                settings.flac_compression_level,
+                &meta,
+                cancel,
+            )
+            .await;
+
+        if transcode_res.is_err() && has_cached_m4a && !cancel.load(Ordering::SeqCst) {
+            warn!(track = %track_id, "Cached M4A transcode failed; re-downloading stream");
+            let _ = std::fs::remove_file(&out_paths.audio_part_path);
+            if std::fs::create_dir_all(&dl_tmp_dir).is_ok() {
+                match self
+                    .download_and_decrypt_to_file(
+                        job_id,
+                        &track_id,
+                        &variant.url,
+                        song.duration_ms,
+                        &tmp_m4a_path,
+                        cancel,
+                    )
+                    .await
+                {
+                    Ok(guard) => {
+                        tmp_m4a_guard = Some(guard);
+                        active_m4a_path = tmp_m4a_path.clone();
+                        transcode_res = self
+                            .run_transcode(
+                                &active_m4a_path,
+                                &out_paths.audio_part_path,
+                                format,
+                                settings.flac_compression_level,
+                                &meta,
+                                cancel,
+                            )
+                            .await;
+                    }
+                    Err(err_msg) => {
+                        if cancel.load(Ordering::SeqCst) {
+                            self.mark_cancelled(job_id);
+                        } else {
+                            self.mark_failed(job_id, &err_msg);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
+        let part_guard = TempFileGuard::new(out_paths.audio_part_path.clone());
+        drop(tmp_m4a_guard);
+
+        let transcode_info = match transcode_res {
+            Ok(info) => info,
+            Err(e) => {
+                if cancel.load(Ordering::SeqCst) {
+                    self.mark_cancelled(job_id);
+                } else {
+                    self.mark_failed(job_id, &format!("Encoding failed: {e}"));
+                }
+                return;
+            }
+        };
+
+        self.update_job(job_id, |snap| {
+            snap.status = DownloadItemStatus::Tagging;
+            snap.stage = Some("Finalizing tags & lyrics…".into());
+            snap.progress_pct = 95;
+        });
+
+        if cancel.load(Ordering::SeqCst) {
+            self.mark_cancelled(job_id);
+            return;
+        }
+
+        if let Err(e) = std::fs::rename(&out_paths.audio_part_path, &out_paths.audio_path) {
+            self.mark_failed(job_id, &format!("Failed to write final audio file: {e}"));
+            return;
+        }
+        part_guard.disarm();
+
+        // Save lyrics sidecar atomically
+        let final_lyrics_status = if let Some(ref l) = lyrics_obj {
+            let sidecar_path = out_paths.lyrics_path(l.sidecar_extension());
+            let sidecar_part = out_paths.lyrics_part_path(l.sidecar_extension());
+            let content = if l.synced {
+                l.to_lrc(&song.name, &song.artist_name, &song.album_name, song.duration_ms)
+            } else {
+                l.to_plain_text()
+            };
+            match write_atomic(&sidecar_part, &sidecar_path, content.as_bytes()) {
+                Ok(()) => LyricsStatus::Downloaded,
+                Err(e) => {
+                    warn!(track = %track_id, error = %e, "Failed to write lyrics sidecar");
+                    LyricsStatus::Failed
+                }
+            }
+        } else {
+            lyrics_status
+        };
+
+        info!(
+            track = %track_id,
+            format = format.extension(),
+            sr = transcode_info.sample_rate,
+            bd = transcode_info.bit_depth,
+            ch = transcode_info.channels,
+            frames = transcode_info.total_frames,
+            bytes = transcode_info.output_bytes,
+            path = %out_paths.audio_path.display(),
+            "Downloaded lossless track"
+        );
+
+        self.update_job(job_id, |snap| {
+            snap.status = DownloadItemStatus::Completed;
+            snap.stage = Some("Done".into());
+            snap.progress_pct = 100;
+            snap.format = Some(format.extension().to_uppercase());
+            snap.sample_rate = Some(transcode_info.sample_rate);
+            snap.bit_depth = Some(transcode_info.bit_depth);
+            snap.output_path = Some(out_paths.audio_path.to_string_lossy().into_owned());
+            snap.lyrics_status = final_lyrics_status;
+            snap.error = None;
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_and_save_sidecar_lyrics(
+        &self,
+        storefront: &str,
+        track_id: &str,
+        language: &str,
+        song: &SongInfo,
+        out_paths: &OutputPaths,
+        music_token: Option<&str>,
+        dev_token: Option<&str>,
+    ) -> LyricsStatus {
+        let Some(mut_tok) = music_token else {
+            return LyricsStatus::None;
+        };
+        match fetch_track_lyrics(
+            &self.catalog,
+            storefront,
+            track_id,
+            language,
+            Some(mut_tok),
+            dev_token,
+        )
+        .await
+        {
+            Ok(Some(l)) => {
+                let sidecar_path = out_paths.lyrics_path(l.sidecar_extension());
+                let sidecar_part = out_paths.lyrics_part_path(l.sidecar_extension());
+                let content = if l.synced {
+                    l.to_lrc(&song.name, &song.artist_name, &song.album_name, song.duration_ms)
+                } else {
+                    l.to_plain_text()
+                };
+                match write_atomic(&sidecar_part, &sidecar_path, content.as_bytes()) {
+                    Ok(()) => LyricsStatus::Downloaded,
+                    Err(_) => LyricsStatus::Failed,
+                }
+            }
+            Ok(None) => LyricsStatus::None,
+            Err(_) => LyricsStatus::Failed,
+        }
+    }
+
+    async fn run_transcode(
+        &self,
+        m4a_path: &Path,
+        out_part_path: &Path,
+        format: DownloadFormat,
+        flac_level: u8,
+        meta: &TrackMetadata,
+        cancel: &Arc<AtomicBool>,
+    ) -> anyhow::Result<crate::transcode::TranscodeResult> {
+        let m4a_path = m4a_path.to_path_buf();
+        let out_part_path = out_part_path.to_path_buf();
+        let meta = meta.clone();
+        let cancel = Arc::clone(cancel);
+        tokio::task::spawn_blocking(move || {
+            transcode_m4a_to_output(&m4a_path, &out_part_path, format, flac_level, &meta, &cancel)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("transcode worker panicked: {e}"))?
+    }
+
+    async fn download_and_decrypt_to_file(
+        &self,
+        job_id: &str,
+        track_id: &str,
+        variant_url: &str,
+        duration_ms: u64,
+        tmp_m4a_path: &Path,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<TempFileGuard, String> {
+        let mut last_err = String::from("Download failed");
+
+        for attempt in 0..MAX_DECRYPT_ATTEMPTS {
+            if cancel.load(Ordering::SeqCst) {
+                return Err("Cancelled".into());
+            }
+
+            let media = match CbcsMediaPlaylist::fetch(&self.stream_http, variant_url).await {
+                Ok(m) => m,
+                Err(e) => {
+                    last_err = format!("Media playlist error: {e}");
+                    if attempt + 1 < MAX_DECRYPT_ATTEMPTS {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+            };
+
+            let guard = TempFileGuard::new(tmp_m4a_path.to_path_buf());
+            let downloaded_counter = Arc::new(AtomicU64::new(0));
+            let total_bytes_cell = Arc::new(AtomicU64::new(0));
+
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, String>>(16);
+            let http = self.stream_http.clone();
+            let file_url = media.file_url.clone();
+            let dl_counter = Arc::clone(&downloaded_counter);
+            let total_cell = Arc::clone(&total_bytes_cell);
+            let cancel_dl = Arc::clone(cancel);
+
+            let dl_handle = tokio::spawn(async move {
+                let resp = match http.get(&file_url).send().await {
+                    Ok(r) => match r.error_for_status() {
+                        Ok(ok) => ok,
+                        Err(e) => {
+                            let _ = tx.send(Err(e.to_string())).await;
+                            return;
+                        }
+                    },
+                    Err(e) => {
+                        let _ = tx.send(Err(e.to_string())).await;
+                        return;
+                    }
+                };
+                if let Some(len) = resp.content_length() {
+                    total_cell.store(len, Ordering::Relaxed);
+                }
+                let mut stream = resp.bytes_stream();
+                use futures_util::StreamExt;
+                while let Some(chunk) = stream.next().await {
+                    if cancel_dl.load(Ordering::SeqCst) {
+                        let _ = tx.send(Err("Cancelled".into())).await;
+                        return;
+                    }
+                    match chunk {
+                        Ok(b) => {
+                            dl_counter.fetch_add(b.len() as u64, Ordering::Relaxed);
+                            if tx.send(Ok(b)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e.to_string())).await;
+                            break;
+                        }
+                    }
+                }
+            });
+
+            // Periodically forward live byte counts while spawn_blocking decrypts.
+            let stop_progress = Arc::new(AtomicBool::new(false));
+            let stop_prog_clone = Arc::clone(&stop_progress);
+            let dl_counter_prog = Arc::clone(&downloaded_counter);
+            let total_cell_prog = Arc::clone(&total_bytes_cell);
+            let cancel_prog = Arc::clone(cancel);
+
+            let drm = Arc::clone(&self.drm);
+            let track_id_owned = track_id.to_string();
+            let out_path = tmp_m4a_path.to_path_buf();
+            let cancel_dec = Arc::clone(cancel);
+
+            let decrypt_fut = tokio::task::spawn_blocking(move || {
+                decrypt_cbcs_to_file(
+                    &drm,
+                    &track_id_owned,
+                    &media,
+                    duration_ms,
+                    rx,
+                    &out_path,
+                    &cancel_dec,
+                )
+            });
+
+            let mut decrypt_fut = Box::pin(decrypt_fut);
+            let mut interval = tokio::time::interval(Duration::from_millis(200));
+
+            let res = loop {
+                tokio::select! {
+                    join_res = &mut decrypt_fut => {
+                        stop_prog_clone.store(true, Ordering::Relaxed);
+                        break join_res;
+                    }
+                    _ = interval.tick(), if !stop_progress.load(Ordering::Relaxed) => {
+                        if cancel_prog.load(Ordering::SeqCst) {
+                            dl_handle.abort();
+                        }
+                        let dl = dl_counter_prog.load(Ordering::Relaxed);
+                        let tot = total_cell_prog.load(Ordering::Relaxed);
+                        let pct = dl
+                            .saturating_mul(70)
+                            .checked_div(tot)
+                            .map(|p| p.min(70) as u8)
+                            .unwrap_or(10);
+                        self.update_job(job_id, |snap| {
+                            snap.stage = Some("Downloading & decrypting ALAC…".into());
+                            snap.bytes_downloaded = dl;
+                            snap.total_bytes = (tot > 0).then_some(tot);
+                            snap.progress_pct = pct;
+                        });
+                    }
+                }
+            };
+
+            dl_handle.abort();
+
+            match res {
+                Ok(Ok(())) => {
+                    let dl = downloaded_counter.load(Ordering::Relaxed);
+                    let tot = total_bytes_cell.load(Ordering::Relaxed);
+                    self.update_job(job_id, |snap| {
+                        snap.bytes_downloaded = dl;
+                        snap.total_bytes = (tot > 0).then_some(tot);
+                        snap.progress_pct = 70;
+                    });
+                    return Ok(guard);
+                }
+                Ok(Err(e)) => {
+                    drop(guard);
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err("Cancelled".into());
+                    }
+                    let msg_lower = e.to_string().to_ascii_lowercase();
+                    let retryable = e.downcast_ref::<DrmError>().is_some_and(|d| {
+                        matches!(d, DrmError::StaleContext)
+                    }) || [
+                        "http",
+                        "eof",
+                        "end of file",
+                        "timed out",
+                        "timeout",
+                        "connection",
+                        "reset",
+                        "broken pipe",
+                    ]
+                    .iter()
+                    .any(|needle| msg_lower.contains(needle));
+                    last_err = e.to_string();
+                    if retryable && attempt + 1 < MAX_DECRYPT_ATTEMPTS {
+                        warn!(track = %track_id, attempt = attempt + 1, error = %last_err, "Retrying ALAC download/decrypt");
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+                Err(e) => {
+                    drop(guard);
+                    return Err(format!("Decrypt task panicked: {e}"));
+                }
+            }
+        }
+
+        Err(last_err)
+    }
+
+    async fn fetch_artwork_cached(&self, url: &str) -> Option<(Vec<u8>, String)> {
+        if let Some(cached) = self.artwork_cache.lock().unwrap().get(url) {
+            return Some(cached);
+        }
+        let resp = self
+            .catalog
+            .http()
+            .get(url)
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?;
+        let mime = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("image/jpeg")
+            .split(';')
+            .next()
+            .unwrap_or("image/jpeg")
+            .trim()
+            .to_string();
+        let bytes = resp.bytes().await.ok()?.to_vec();
+        if bytes.is_empty() {
+            return None;
+        }
+        self.artwork_cache
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), bytes.clone(), mime.clone());
+        Some((bytes, mime))
+    }
+
+    fn mark_skipped(&self, job_id: &str, reason: &str, lyrics_status: LyricsStatus) {
+        self.update_job(job_id, |snap| {
+            snap.status = DownloadItemStatus::Skipped;
+            snap.stage = Some(reason.to_string());
+            snap.lyrics_status = lyrics_status;
+        });
+    }
+
+    fn mark_failed(&self, job_id: &str, err: &str) {
+        error!(job_id = %job_id, error = %err, "Download failed");
+        self.update_job(job_id, |snap| {
+            snap.status = DownloadItemStatus::Failed;
+            snap.stage = Some("Failed".into());
+            snap.error = Some(err.to_string());
+        });
+    }
+
+    fn mark_cancelled(&self, job_id: &str) {
+        self.update_job(job_id, |snap| {
+            snap.status = DownloadItemStatus::Cancelled;
+            snap.stage = Some("Cancelled".into());
+            snap.error = None;
+        });
+    }
+}
+
+fn valid_storefront(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 2 && trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn summarize_locked(st: &DownloadState) -> DownloadSummary {
+    let mut queued = 0usize;
+    let mut completed = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    let mut cancelled = 0usize;
+    for j in &st.jobs {
+        match j.snap.status {
+            DownloadItemStatus::Queued => queued += 1,
+            DownloadItemStatus::Completed => completed += 1,
+            DownloadItemStatus::Skipped => skipped += 1,
+            DownloadItemStatus::Failed => failed += 1,
+            DownloadItemStatus::Cancelled => cancelled += 1,
+            DownloadItemStatus::Downloading
+            | DownloadItemStatus::Encoding
+            | DownloadItemStatus::Tagging => {}
+        }
+    }
+    let active = st
+        .active_job_id
+        .as_deref()
+        .and_then(|id| st.jobs.iter().find(|j| j.snap.id == id))
+        .map(|j| j.snap.clone());
+    let state = if st.scanning {
+        "scanning"
+    } else if active.is_some() {
+        "downloading"
+    } else if st.paused && queued > 0 {
+        "paused"
+    } else {
+        "idle"
+    };
+    DownloadSummary {
+        state: state.into(),
+        paused: st.paused,
+        scan_message: st.scan_message.clone(),
+        scan_error: st.scan_error.clone(),
+        scan_found: st.scan_found,
+        total: st.jobs.len(),
+        queued,
+        completed,
+        skipped,
+        failed,
+        cancelled,
+        active,
+    }
+}
+
+fn map_library_error(err: LibraryError) -> DownloadError {
+    match err {
+        LibraryError::AuthRequired => DownloadError::NoMusicToken,
+        LibraryError::ApiStatus(401 | 403) => {
+            DownloadError::AuthFailed("Apple Music rejected the user token (401/403)".into())
+        }
+        LibraryError::InvalidInput(msg) => DownloadError::BadRequest(msg),
+        other => DownloadError::Upstream(other.to_string()),
+    }
+}
+
+struct ChannelReader {
+    rx: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, String>>,
+    buf: bytes::Bytes,
+    pos: usize,
+}
+
+impl ChannelReader {
+    fn new(rx: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, String>>) -> Self {
+        Self {
+            rx,
+            buf: bytes::Bytes::new(),
+            pos: 0,
+        }
+    }
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.pos >= self.buf.len() {
+            match self.rx.blocking_recv() {
+                Some(Ok(chunk)) => {
+                    self.buf = chunk;
+                    self.pos = 0;
+                }
+                Some(Err(e)) => return Err(std::io::Error::other(e)),
+                None => return Ok(0),
+            }
+        }
+        let avail = self.buf.len() - self.pos;
+        let n = out.len().min(avail);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+fn decrypt_cbcs_to_file(
+    drm: &Arc<DrmManager>,
+    track_id: &str,
+    media: &CbcsMediaPlaylist,
+    duration_ms: u64,
+    rx: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, String>>,
+    out_path: &Path,
+    cancel: &AtomicBool,
+) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut fp_session = drm.open_session()?;
+    let mut reader = ChannelReader::new(rx);
+    let init = read_and_transform_init(&mut reader, duration_ms)?;
+
+    let mut writer = std::io::BufWriter::new(std::fs::File::create(out_path)?);
+    writer.write_all(&init.init_bytes)?;
+
+    let mut seq_num = 0u32;
+    let mut accumulated_tfdt = 0u64;
+
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            anyhow::bail!("Cancelled");
+        }
+        let Some(frag) = read_next_fragment(&mut reader)? else {
+            if cancel.load(Ordering::SeqCst) {
+                anyhow::bail!("Cancelled");
+            }
+            break;
+        };
+        if let Some(key_uri) = media.key_uris.get(seq_num as usize) {
+            if !key_uri.is_empty() {
+                fp_session.open_key(track_id, key_uri)?;
+            }
+        }
+        let (decrypted_frag, next_tfdt) = decrypt_and_patch_fragment(
+            frag,
+            init.tenc.as_ref(),
+            init.default_sample_duration,
+            seq_num,
+            accumulated_tfdt,
+            &mut fp_session,
+        )?;
+        writer.write_all(&decrypted_frag)?;
+        accumulated_tfdt = next_tfdt;
+        seq_num += 1;
+    }
+
+    writer.flush()?;
+    Ok(())
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn write_atomic(part_path: &Path, final_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let guard = TempFileGuard::new(part_path.to_path_buf());
+    std::fs::write(part_path, bytes)?;
+    std::fs::rename(part_path, final_path)?;
+    guard.disarm();
+    Ok(())
+}
+
+pub struct OutputPaths {
+    pub album_dir: PathBuf,
+    pub stem: String,
+    pub job_id: String,
+    pub audio_path: PathBuf,
+    pub audio_part_path: PathBuf,
+    pub lyrics_lrc_path: PathBuf,
+    pub lyrics_txt_path: PathBuf,
+}
+
+impl OutputPaths {
+    pub fn lyrics_path(&self, ext: &str) -> PathBuf {
+        self.album_dir.join(format!("{}.{ext}", self.stem))
+    }
+
+    pub fn lyrics_part_path(&self, ext: &str) -> PathBuf {
+        self.album_dir
+            .join(format!(".{}.{}.part.{ext}", self.stem, self.job_id))
+    }
+}
+
+pub fn build_output_paths(
+    download_dir: &Path,
+    song: &SongInfo,
+    format: DownloadFormat,
+    job_id: &str,
+) -> OutputPaths {
+    let raw_artist = song
+        .album_artist
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&song.artist_name);
+    let artist_dir = sanitize_component(raw_artist, "Unknown Artist");
+    let album_dir_name = sanitize_component(&song.album_name, "Unknown Album");
+    let title_part = sanitize_component(&song.name, "Untitled");
+
+    let raw_stem = match (song.disc_number, song.track_number) {
+        (Some(d), Some(t)) if d > 1 && t > 0 => format!("{d:02}-{t:02} {title_part}"),
+        (_, Some(t)) if t > 0 => format!("{t:02} {title_part}"),
+        _ => title_part,
+    };
+    let stem = clamp_utf8_bytes(&raw_stem, 180)
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_string();
+    let stem = if stem.is_empty() { "Untitled".into() } else { stem };
+
+    let album_dir = download_dir.join(artist_dir).join(album_dir_name);
+    let ext = format.extension();
+    OutputPaths {
+        audio_path: album_dir.join(format!("{stem}.{ext}")),
+        audio_part_path: album_dir.join(format!(".{stem}.{job_id}.part.{ext}")),
+        lyrics_lrc_path: album_dir.join(format!("{stem}.lrc")),
+        lyrics_txt_path: album_dir.join(format!("{stem}.txt")),
+        album_dir,
+        stem,
+        job_id: job_id.to_string(),
+    }
+}
+
+pub fn sanitize_component(raw: &str, fallback: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            || c.is_control()
+        {
+            cleaned.push('_');
+        } else {
+            cleaned.push(c);
+        }
+    }
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    let clamped = clamp_utf8_bytes(trimmed, 180)
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_string();
+    if clamped.is_empty() {
+        fallback.to_string()
+    } else {
+        clamped
+    }
+}
+
+fn clamp_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Opens a native Linux directory chooser (`zenity`, `kdialog`, or `yad`) without invoking a shell.
+pub async fn pick_folder(initial_dir: &Path) -> Result<Option<PathBuf>, FolderPickerError> {
+    let _ = std::fs::create_dir_all(initial_dir);
+    let mut with_slash = initial_dir.to_string_lossy().into_owned();
+    if !with_slash.ends_with('/') {
+        with_slash.push('/');
+    }
+    let title = "Choose Cider Lossless Download Folder";
+
+    let attempts: [(&str, Vec<String>); 3] = [
+        (
+            "zenity",
+            vec![
+                "--file-selection".into(),
+                "--directory".into(),
+                format!("--title={title}"),
+                format!("--filename={with_slash}"),
+            ],
+        ),
+        (
+            "kdialog",
+            vec![
+                "--getexistingdirectory".into(),
+                initial_dir.to_string_lossy().into_owned(),
+                "--title".into(),
+                title.into(),
+            ],
+        ),
+        (
+            "yad",
+            vec![
+                "--file".into(),
+                "--directory".into(),
+                format!("--title={title}"),
+                format!("--filename={with_slash}"),
+            ],
+        ),
+    ];
+
+    for (bin, args) in attempts {
+        match Command::new(bin).args(&args).output().await {
+            Ok(out) => {
+                if out.status.success() {
+                    let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if chosen.is_empty() {
+                        return Ok(None);
+                    }
+                    return Ok(Some(PathBuf::from(chosen)));
+                }
+                return Ok(None);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(FolderPickerError::Failed(e.to_string())),
+        }
+    }
+
+    Err(FolderPickerError::Unavailable)
+}
+
+pub fn open_folder(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut child = Command::new("xdg-open").arg(dir).spawn()?;
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_song(name: &str, artist: &str, album: &str, album_artist: Option<&str>) -> SongInfo {
+        SongInfo {
+            id: "1".into(),
+            name: name.into(),
+            artist_name: artist.into(),
+            album_name: album.into(),
+            duration_ms: 120_000,
+            audio_traits: vec!["lossless".into()],
+            enhanced_hls: None,
+            artwork_url: None,
+            is_apple_digital_master: false,
+            preview_url: None,
+            album_artist: album_artist.map(str::to_string),
+            track_number: Some(4),
+            track_count: Some(10),
+            disc_number: Some(2),
+            release_date: None,
+            genre_names: vec![],
+            composer_name: None,
+            isrc: None,
+            copyright: None,
+            record_label: None,
+            artwork_url_hires: None,
+            has_lyrics: false,
+        }
+    }
+
+    #[test]
+    fn sanitizes_paths_and_blocks_traversal() {
+        assert_eq!(sanitize_component("..", "Fallback"), "Fallback");
+        assert_eq!(sanitize_component(".../../etc/passwd", "Fallback"), "_.._etc_passwd");
+        assert_eq!(sanitize_component("A/B:C*D?E\"F<G>H|I", "Fallback"), "A_B_C_D_E_F_G_H_I");
+
+        let long_utf8 = "é".repeat(120);
+        let sanitized = sanitize_component(&long_utf8, "Fallback");
+        assert!(sanitized.len() <= 180);
+
+        let base = Path::new("/tmp/dl");
+        let song = test_song("Track / Name?", "Feat", "Album: Deluxe", Some("Main/Artist"));
+        let paths = build_output_paths(base, &song, DownloadFormat::Flac, "job1");
+        assert_eq!(
+            paths.audio_path,
+            PathBuf::from("/tmp/dl/Main_Artist/Album_ Deluxe/02-04 Track _ Name_.flac")
+        );
+        assert!(paths
+            .audio_part_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".part.flac"));
+        assert_eq!(
+            paths.lyrics_path("lrc"),
+            PathBuf::from("/tmp/dl/Main_Artist/Album_ Deluxe/02-04 Track _ Name_.lrc")
+        );
+    }
+
+    fn make_test_mgr(tmp: &Path, tos_acked: bool) -> (Arc<DownloadManager>, Arc<SettingsStore>) {
+        let cfg = EngineConfig {
+            bind_addr: "127.0.0.1".into(),
+            port: 0,
+            config_dir: tmp.to_path_buf(),
+            cache_dir: tmp.join("cache"),
+            drm_base_dir: tmp.join("drm"),
+            lib64_dir: tmp.join("drm/rootfs/system/lib64"),
+            linker_dir: tmp.join("linker"),
+        };
+        let settings = Arc::new(SettingsStore::load(
+            tmp.join("settings.json"),
+            EngineSettings {
+                download_tos_acknowledged: tos_acked,
+                ..EngineSettings::default()
+            },
+        ));
+        let drm = DrmManager::new(cfg.drm_base_dir.clone(), cfg.lib64_dir.clone(), cfg.linker_dir.clone());
+        let catalog = Arc::new(CatalogClient::new());
+        let mgr = DownloadManager::new(cfg, Arc::clone(&settings), catalog, drm, false);
+        (mgr, settings)
+    }
+
+    #[test]
+    fn queue_dedup_pause_resume_cancel_retry_and_filter() {
+        let tmp = std::env::temp_dir().join(format!("cl-dl-test-{}", uuid::Uuid::new_v4()));
+        let (mgr, _settings) = make_test_mgr(&tmp, true);
+
+        let summary = mgr.enqueue_resolved(
+            vec![
+                ResolvedTrack {
+                    track_id: "100".into(),
+                    title: Some("One".into()),
+                    artist: Some("A".into()),
+                    album: Some("B".into()),
+                },
+                ResolvedTrack {
+                    track_id: "100".into(),
+                    title: Some("Duplicate".into()),
+                    artist: None,
+                    album: None,
+                },
+                ResolvedTrack {
+                    track_id: "200".into(),
+                    title: Some("Two".into()),
+                    artist: Some("A".into()),
+                    album: Some("B".into()),
+                },
+            ],
+            None,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.queued, 2);
+
+        let paused = mgr.pause();
+        assert!(paused.paused);
+        assert_eq!(paused.state, "paused");
+
+        let resumed = mgr.resume();
+        assert!(!resumed.paused);
+        assert_eq!(resumed.state, "idle");
+
+        // Mark item 0 failed to test retry_failed + filtering + clear_finished
+        let job0_id = mgr.list(None, 0, 10).items[0].id.clone();
+        mgr.mark_failed(&job0_id, "network glitch");
+        let failed_page = mgr.list(Some(DownloadItemStatus::Failed), 0, 50);
+        assert_eq!(failed_page.total_items, 1);
+        assert_eq!(failed_page.items[0].track_id, "100");
+
+        let retried = mgr.retry_failed(None);
+        assert_eq!(retried.queued, 2);
+        assert_eq!(retried.failed, 0);
+
+        let cancelled = mgr.cancel_all();
+        assert_eq!(cancelled.queued, 0);
+        assert_eq!(cancelled.cancelled, 2);
+
+        let cleared = mgr.clear_finished();
+        assert_eq!(cleared.total, 0);
+        assert_eq!(cleared.cancelled, 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn clear_finished_preserves_active_job_identity_across_index_shifts() {
+        let tmp = std::env::temp_dir().join(format!("cl-dl-shift-{}", uuid::Uuid::new_v4()));
+        let (mgr, _) = make_test_mgr(&tmp, true);
+
+        mgr.enqueue_resolved(
+            vec![
+                ResolvedTrack {
+                    track_id: "10".into(),
+                    title: Some("Done".into()),
+                    artist: None,
+                    album: None,
+                },
+                ResolvedTrack {
+                    track_id: "20".into(),
+                    title: Some("Active".into()),
+                    artist: None,
+                    album: None,
+                },
+                ResolvedTrack {
+                    track_id: "30".into(),
+                    title: Some("Queued".into()),
+                    artist: None,
+                    album: None,
+                },
+            ],
+            None,
+            None,
+            None,
+            false,
+        );
+
+        let (job0_id, job1_id, job2_id) = {
+            let mut st = mgr.state.lock().unwrap();
+            let id0 = st.jobs[0].snap.id.clone();
+            let id1 = st.jobs[1].snap.id.clone();
+            let id2 = st.jobs[2].snap.id.clone();
+            st.jobs[0].snap.status = DownloadItemStatus::Completed;
+            st.jobs[1].snap.status = DownloadItemStatus::Downloading;
+            st.active_job_id = Some(id1.clone());
+            (id0, id1, id2)
+        };
+        let _ = job0_id;
+
+        // Clearing finished jobs removes index 0 and shifts job1 from index 1 -> index 0.
+        let cleared = mgr.clear_finished();
+        assert_eq!(cleared.total, 2);
+        assert_eq!(cleared.active.as_ref().map(|a| a.id.as_str()), Some(job1_id.as_str()));
+
+        // Updating job1 by ID must mutate job1 (not job2, and not out of bounds).
+        mgr.update_job(&job1_id, |snap| {
+            snap.progress_pct = 55;
+            snap.stage = Some("Streaming...".into());
+        });
+        let page = mgr.list(None, 0, 10);
+        assert_eq!(page.items[0].id, job1_id);
+        assert_eq!(page.items[0].progress_pct, 55);
+        assert_eq!(page.items[1].id, job2_id);
+        assert_eq!(page.items[1].status, DownloadItemStatus::Queued);
+        assert_eq!(page.items[1].progress_pct, 0);
+
+        mgr.mark_failed(&job1_id, "simulated error");
+        let after_fail = mgr.list(None, 0, 10);
+        assert_eq!(after_fail.items[0].status, DownloadItemStatus::Failed);
+        assert_eq!(after_fail.items[1].status, DownloadItemStatus::Queued);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn checks_drm_ready_and_tos_requirement() {
+        let tmp = std::env::temp_dir().join(format!("cl-dl-tos-{}", uuid::Uuid::new_v4()));
+        let (mgr, _) = make_test_mgr(&tmp, false);
+        let err = mgr.ensure_ready_and_tos(false).unwrap_err();
+        assert!(matches!(err, DownloadError::DrmNotReady));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

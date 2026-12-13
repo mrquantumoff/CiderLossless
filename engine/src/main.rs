@@ -3,6 +3,7 @@ mod apple;
 mod cache;
 mod clock;
 mod config;
+mod download;
 mod drm;
 mod libs;
 mod loudness;
@@ -10,6 +11,7 @@ mod output;
 mod playback;
 mod server;
 mod settings;
+mod transcode;
 mod vlc;
 
 use std::net::SocketAddr;
@@ -23,6 +25,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::apple::catalog::CatalogClient;
 use crate::config::EngineConfig;
+use crate::download::DownloadManager;
 use crate::drm::DrmManager;
 use crate::libs::LibFetcher;
 use crate::settings::{EngineSettings, SettingsStore};
@@ -112,6 +115,7 @@ async fn main() -> anyhow::Result<()> {
     let catalog = Arc::new(CatalogClient::new());
     let vlc = Arc::new(VlcPlayer::new()?);
     let playback = PlaybackManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm), vlc);
+    let downloads = DownloadManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm), true);
 
     let state = AppState {
         config: cfg.clone(),
@@ -120,6 +124,7 @@ async fn main() -> anyhow::Result<()> {
         drm,
         catalog,
         playback: Arc::clone(&playback),
+        downloads: Arc::clone(&downloads),
         clients: Arc::new(AtomicUsize::new(0)),
     };
 
@@ -132,6 +137,7 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
             info!("Shutting down Cider Lossless Engine...");
+            downloads.cancel_all();
             playback.stop();
         })
         .await?;

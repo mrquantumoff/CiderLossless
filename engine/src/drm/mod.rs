@@ -154,6 +154,21 @@ impl DrmManager {
             || self.base_dir.join("account-hint").exists()
     }
 
+    pub fn music_user_token(&self) -> Option<String> {
+        std::fs::read_to_string(self.base_dir.join("MUSIC_TOKEN"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn storefront_id(&self) -> Option<String> {
+        std::fs::read_to_string(self.base_dir.join("STOREFRONT_ID"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic()))
+            .map(|s| s.to_ascii_lowercase())
+    }
+
     pub fn status(&self) -> DrmStatusSnapshot {
         let libs_present = self.libs_present();
         let inner = self.inner.lock().unwrap();
@@ -173,6 +188,13 @@ impl DrmManager {
 
     pub fn is_ready(&self) -> bool {
         self.inner.lock().unwrap().fairplay_ready
+    }
+
+    #[cfg(test)]
+    pub fn set_ready_for_test(&self, ready: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.fairplay_ready = ready;
+        inner.state = if ready { DrmState::Ready } else { DrmState::SignedOut };
     }
 
     /// Submit a 2FA verification code or dialog choice index for an active sign-in challenge.
@@ -213,6 +235,8 @@ impl DrmManager {
     pub fn sign_out(&self) -> std::io::Result<()> {
         let _guard = self.native_lock.lock().unwrap();
         let _ = std::fs::remove_file(self.base_dir.join("account-hint"));
+        let _ = std::fs::remove_file(self.base_dir.join("MUSIC_TOKEN"));
+        let _ = std::fs::remove_file(self.base_dir.join("STOREFRONT_ID"));
         let _ = std::fs::remove_dir_all(self.base_dir.join("mpl_db"));
         let mut inner = self.inner.lock().unwrap();
         inner.fairplay_ready = false;
@@ -450,5 +474,25 @@ unsafe extern "C" fn auth_callback_trampoline(
         let copy_len = bytes.len().min((out_size as usize).saturating_sub(1));
         ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, copy_len);
         *(out_buf.add(copy_len)) = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storefront_id_accepts_two_letter_codes_and_rejects_numeric_storefronts() {
+        let dir = std::env::temp_dir().join(format!("cl-drm-sf-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = DrmManager::new(dir.clone(), dir.join("lib64"), dir.join("linker"));
+
+        std::fs::write(dir.join("STOREFRONT_ID"), "US\n").unwrap();
+        assert_eq!(mgr.storefront_id().as_deref(), Some("us"));
+
+        std::fs::write(dir.join("STOREFRONT_ID"), "143441-1,29\n").unwrap();
+        assert_eq!(mgr.storefront_id(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

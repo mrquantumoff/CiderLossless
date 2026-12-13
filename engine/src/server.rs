@@ -19,6 +19,11 @@ use tracing::info;
 use crate::apple::catalog::CatalogClient;
 use crate::cache;
 use crate::config::EngineConfig;
+use crate::download::{
+    self, AlbumDownloadRequest, DownloadError, DownloadItemStatus, DownloadManager,
+    DownloadSummary, DownloadsPage, EnqueueRequest, FolderPickerError, LibraryDownloadRequest,
+    PlaylistDownloadRequest,
+};
 use crate::drm::{DrmManager, DrmStatusSnapshot};
 use crate::libs::{FetchStatus, LibFetcher};
 use crate::playback::{PlayTrackRequest, PlaybackManager, PlaybackSnapshot};
@@ -36,6 +41,7 @@ pub struct AppState {
     pub libs: Arc<LibFetcher>,
     pub catalog: Arc<CatalogClient>,
     pub playback: Arc<PlaybackManager>,
+    pub downloads: Arc<DownloadManager>,
     pub clients: Arc<AtomicUsize>,
 }
 
@@ -46,16 +52,23 @@ struct HealthResp {
     drm: DrmStatusSnapshot,
     playback: PlaybackSnapshot,
     libs_fetch: FetchStatus,
+    downloads: DownloadSummary,
     settings: EngineSettings,
 }
 
 #[derive(Serialize)]
 struct ErrorResp {
     error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'static str>,
 }
 
 fn err_json(status: StatusCode, msg: impl Into<String>) -> Response {
-    (status, Json(ErrorResp { error: msg.into() })).into_response()
+    (status, Json(ErrorResp { error: msg.into(), code: None })).into_response()
+}
+
+fn err_json_code(status: StatusCode, code: &'static str, msg: impl Into<String>) -> Response {
+    (status, Json(ErrorResp { error: msg.into(), code: Some(code) })).into_response()
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -86,6 +99,20 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/playback/mute", post(handle_mute))
         .route("/api/v1/playback/normalization", put(handle_normalization))
         .route("/api/v1/playback/status", get(handle_playback_status))
+        .route("/api/v1/downloads", get(handle_downloads_list))
+        .route("/api/v1/downloads/acknowledge-tos", post(handle_downloads_ack_tos))
+        .route("/api/v1/downloads/enqueue", post(handle_downloads_enqueue))
+        .route("/api/v1/downloads/album", post(handle_downloads_album))
+        .route("/api/v1/downloads/playlist", post(handle_downloads_playlist))
+        .route("/api/v1/downloads/library", post(handle_downloads_library))
+        .route("/api/v1/downloads/pause", post(handle_downloads_pause))
+        .route("/api/v1/downloads/resume", post(handle_downloads_resume))
+        .route("/api/v1/downloads/cancel", post(handle_downloads_cancel))
+        .route("/api/v1/downloads/clear", post(handle_downloads_clear))
+        .route("/api/v1/downloads/retry", post(handle_downloads_retry))
+        .route("/api/v1/downloads/item/{id}/cancel", post(handle_downloads_item_cancel))
+        .route("/api/v1/downloads/pick-folder", post(handle_downloads_pick_folder))
+        .route("/api/v1/downloads/open-folder", post(handle_downloads_open_folder))
         .route("/api/v1/events", get(handle_events))
         .layer(cors)
         .with_state(state)
@@ -104,6 +131,7 @@ async fn handle_health(State(state): State<AppState>) -> Json<HealthResp> {
         drm: state.drm.status(),
         playback: state.playback.snapshot(),
         libs_fetch: state.libs.status(),
+        downloads: state.downloads.summary(),
         settings: state.settings.get(),
     })
 }
@@ -192,6 +220,7 @@ async fn handle_drm_challenge(State(state): State<AppState>, Json(req): Json<Cha
 
 async fn handle_drm_logout(State(state): State<AppState>) -> Response {
     state.playback.stop();
+    state.downloads.cancel_all();
     match state.drm.sign_out() {
         Ok(()) => Json(state.drm.status()).into_response(),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -307,20 +336,225 @@ async fn handle_playback_status(State(state): State<AppState>) -> Json<PlaybackS
     Json(state.playback.snapshot())
 }
 
+#[derive(Deserialize)]
+struct DownloadsQuery {
+    status: Option<DownloadItemStatus>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+async fn handle_downloads_list(
+    State(state): State<AppState>,
+    Query(q): Query<DownloadsQuery>,
+) -> Json<DownloadsPage> {
+    Json(state.downloads.list(q.status, q.offset.unwrap_or(0), q.limit.unwrap_or(100)))
+}
+
+async fn handle_downloads_ack_tos(State(state): State<AppState>) -> Response {
+    match state.settings.acknowledge_download_tos() {
+        Ok(s) => Json(s).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+fn download_err_response(err: DownloadError) -> Response {
+    match err {
+        DownloadError::TosRequired => err_json_code(
+            StatusCode::PRECONDITION_FAILED,
+            "tos_required",
+            err.to_string(),
+        ),
+        DownloadError::DrmNotReady => err_json_code(
+            StatusCode::PRECONDITION_FAILED,
+            "drm_not_ready",
+            err.to_string(),
+        ),
+        DownloadError::NoMusicToken => err_json_code(
+            StatusCode::UNAUTHORIZED,
+            "no_music_token",
+            err.to_string(),
+        ),
+        DownloadError::AuthFailed(msg) => {
+            err_json_code(StatusCode::UNAUTHORIZED, "auth_failed", msg)
+        }
+        DownloadError::AlreadyScanning => err_json_code(
+            StatusCode::CONFLICT,
+            "already_scanning",
+            err.to_string(),
+        ),
+        DownloadError::BadRequest(msg) => err_json_code(StatusCode::BAD_REQUEST, "bad_request", msg),
+        DownloadError::Upstream(msg) => err_json_code(StatusCode::BAD_GATEWAY, "upstream_error", msg),
+    }
+}
+
+async fn handle_downloads_enqueue(
+    State(state): State<AppState>,
+    Json(req): Json<EnqueueRequest>,
+) -> Response {
+    match state.downloads.enqueue(req) {
+        Ok(summary) => (StatusCode::ACCEPTED, Json(summary)).into_response(),
+        Err(err) => download_err_response(err),
+    }
+}
+
+async fn handle_downloads_album(
+    State(state): State<AppState>,
+    Json(req): Json<AlbumDownloadRequest>,
+) -> Response {
+    match state.downloads.start_album_download(req).await {
+        Ok(summary) => (StatusCode::ACCEPTED, Json(summary)).into_response(),
+        Err(err) => download_err_response(err),
+    }
+}
+
+async fn handle_downloads_playlist(
+    State(state): State<AppState>,
+    Json(req): Json<PlaylistDownloadRequest>,
+) -> Response {
+    match state.downloads.start_playlist_download(req).await {
+        Ok(summary) => (StatusCode::ACCEPTED, Json(summary)).into_response(),
+        Err(err) => download_err_response(err),
+    }
+}
+
+async fn handle_downloads_library(
+    State(state): State<AppState>,
+    req: Option<Json<LibraryDownloadRequest>>,
+) -> Response {
+    let payload = req.map(|Json(r)| r).unwrap_or_default();
+    match state.downloads.start_library_download(payload) {
+        Ok(summary) => (StatusCode::ACCEPTED, Json(summary)).into_response(),
+        Err(err) => download_err_response(err),
+    }
+}
+
+async fn handle_downloads_pause(State(state): State<AppState>) -> Json<DownloadSummary> {
+    Json(state.downloads.pause())
+}
+
+async fn handle_downloads_resume(State(state): State<AppState>) -> Json<DownloadSummary> {
+    Json(state.downloads.resume())
+}
+
+async fn handle_downloads_cancel(State(state): State<AppState>) -> Json<DownloadSummary> {
+    Json(state.downloads.cancel_all())
+}
+
+async fn handle_downloads_clear(State(state): State<AppState>) -> Json<DownloadSummary> {
+    Json(state.downloads.clear_finished())
+}
+
+#[derive(Default, Deserialize)]
+struct RetryReq {
+    id: Option<String>,
+}
+
+async fn handle_downloads_retry(
+    State(state): State<AppState>,
+    req: Option<Json<RetryReq>>,
+) -> Json<DownloadSummary> {
+    let id = req.and_then(|Json(r)| r.id);
+    Json(state.downloads.retry_failed(id.as_deref()))
+}
+
+async fn handle_downloads_item_cancel(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    if state.downloads.cancel_item(&id) {
+        Json(state.downloads.summary()).into_response()
+    } else {
+        err_json(StatusCode::NOT_FOUND, "Download item not found")
+    }
+}
+
+#[derive(Serialize)]
+struct PickFolderResp {
+    cancelled: bool,
+    path: Option<String>,
+    settings: Option<EngineSettings>,
+}
+
+async fn handle_downloads_pick_folder(State(state): State<AppState>) -> Response {
+    let cur_dir = state.settings.get().resolved_download_dir();
+    match download::pick_folder(&cur_dir).await {
+        Ok(Some(chosen)) => {
+            let chosen_str = chosen.to_string_lossy().into_owned();
+            match state.settings.update(SettingsPatch {
+                download_dir: Some(chosen_str.clone()),
+                ..Default::default()
+            }) {
+                Ok(updated) => Json(PickFolderResp {
+                    cancelled: false,
+                    path: Some(updated.download_dir.clone()),
+                    settings: Some(updated),
+                })
+                .into_response(),
+                Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+            }
+        }
+        Ok(None) => Json(PickFolderResp {
+            cancelled: true,
+            path: None,
+            settings: None,
+        })
+        .into_response(),
+        Err(FolderPickerError::Unavailable) => err_json_code(
+            StatusCode::NOT_IMPLEMENTED,
+            "picker_unavailable",
+            "No native folder picker (zenity, kdialog, or yad) found — enter the folder path directly",
+        ),
+        Err(FolderPickerError::Failed(msg)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, msg),
+    }
+}
+
+#[derive(Serialize)]
+struct OkResp {
+    ok: bool,
+}
+
+async fn handle_downloads_open_folder(State(state): State<AppState>) -> Response {
+    let dir = state.settings.get().resolved_download_dir();
+    match download::open_folder(&dir) {
+        Ok(()) => Json(OkResp { ok: true }).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 #[derive(Serialize)]
 struct CombinedEvent {
     drm: DrmStatusSnapshot,
     playback: PlaybackSnapshot,
     libs_fetch: FetchStatus,
+    downloads: DownloadSummary,
 }
 
 impl CombinedEvent {
     fn now(state: &AppState) -> Self {
-        Self { drm: state.drm.status(), playback: state.playback.snapshot(), libs_fetch: state.libs.status() }
+        Self {
+            drm: state.drm.status(),
+            playback: state.playback.snapshot(),
+            libs_fetch: state.libs.status(),
+            downloads: state.downloads.summary(),
+        }
     }
 
     fn with_playback(state: &AppState, playback: PlaybackSnapshot) -> Self {
-        Self { drm: state.drm.status(), playback, libs_fetch: state.libs.status() }
+        Self {
+            drm: state.drm.status(),
+            playback,
+            libs_fetch: state.libs.status(),
+            downloads: state.downloads.summary(),
+        }
+    }
+
+    fn with_downloads(state: &AppState, downloads: DownloadSummary) -> Self {
+        Self {
+            drm: state.drm.status(),
+            playback: state.playback.snapshot(),
+            libs_fetch: state.libs.status(),
+            downloads,
+        }
     }
 }
 
@@ -370,13 +604,23 @@ async fn handle_events(
         Some(Ok::<Event, Infallible>(event(&CombinedEvent::with_playback(&bcast_state, playback))))
     });
 
+    let dl_rx = state.downloads.subscribe();
+    let dl_bcast_state = state.clone();
+    let dl_broadcast_stream = BroadcastStream::new(dl_rx).filter_map(move |item| {
+        let downloads = item.ok()?;
+        Some(Ok::<Event, Infallible>(event(&CombinedEvent::with_downloads(&dl_bcast_state, downloads))))
+    });
+
     // Periodic tick so Cider sees live position and DRM / download state changes.
     let tick_state = state.clone();
     let tick_stream = tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(Duration::from_millis(500)))
         .map(move |_| Ok::<Event, Infallible>(event(&CombinedEvent::now(&tick_state))));
 
     let merged = initial_stream
-        .chain(futures_util::stream::select(broadcast_stream, tick_stream))
+        .chain(futures_util::stream::select(
+            futures_util::stream::select(broadcast_stream, dl_broadcast_stream),
+            tick_stream,
+        ))
         .map(move |ev| {
             let _alive = &guard;
             ev
@@ -410,15 +654,17 @@ mod tests {
         let catalog = Arc::new(CatalogClient::new());
         let vlc = Arc::new(VlcPlayer::new().expect("libvlc available"));
         let playback = PlaybackManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm), vlc);
+        let downloads = DownloadManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm), false);
         let libs = LibFetcher::new(cfg.lib64_dir.clone());
 
         let app = build_router(AppState {
             config: cfg,
             settings,
-            drm,
+            drm: Arc::clone(&drm),
             libs,
             catalog,
             playback,
+            downloads,
             clients: Arc::new(AtomicUsize::new(0)),
         });
 
@@ -445,6 +691,7 @@ mod tests {
         assert!(cors("https://evil.example").await.is_none());
 
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("PUT")
@@ -457,6 +704,125 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(!SettingsStore::load(tmp.join("settings.json"), EngineSettings::default()).get().hi_res);
+
+        // Invalid FLAC compression level is rejected with 400.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"flac_compression_level":9}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Valid download settings persist cleanly.
+        let dl_dir = tmp.join("my-music");
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"download_dir":{:?},"download_format":"flac","flac_compression_level":8,"download_lyrics":true}}"#,
+                        dl_dir.to_string_lossy()
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(dl_dir.is_dir());
+
+        // First-download ToS gate returns 412 with code = tos_required when DRM is ready.
+        drm.set_ready_for_test(true);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/downloads/enqueue")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"tracks":[{"track_id":"111"}]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["code"], "tos_required");
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/downloads/library")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
+
+        // Acknowledge ToS -> subsequent enqueue succeeds (202 Accepted).
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/downloads/acknowledge-tos")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/downloads/enqueue")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"tracks":[{"track_id":"111","title":"One"},{"track_id":"222","title":"Two"}]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/v1/downloads").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+        let page: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(page["total_items"], 2);
+        assert_eq!(page["summary"]["queued"], 2);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/downloads/cancel")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

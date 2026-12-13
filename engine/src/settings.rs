@@ -6,6 +6,46 @@ use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadFormat {
+    #[default]
+    Flac,
+    Wav,
+}
+
+impl DownloadFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Flac => "flac",
+            Self::Wav => "wav",
+        }
+    }
+}
+
+pub fn default_download_dir() -> String {
+    dirs::audio_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Music")))
+        .unwrap_or_else(|| PathBuf::from("downloads"))
+        .join("CiderLossless")
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(home) = dirs::home_dir() {
+            return home;
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EngineSettings {
@@ -15,6 +55,15 @@ pub struct EngineSettings {
     /// Prefer Hi-Res Lossless (up to 24-bit / 192 kHz) when a track offers it.
     pub hi_res: bool,
     pub max_cache_mb: u64,
+    /// Directory where downloaded FLAC/WAV tracks and lyrics are saved.
+    pub download_dir: String,
+    pub download_format: DownloadFormat,
+    /// FLAC compression level (0 = fastest, 8 = smallest).
+    pub flac_compression_level: u8,
+    /// Download and embed/save lyrics alongside each track.
+    pub download_lyrics: bool,
+    /// Whether the user has acknowledged the first-download ToS warning.
+    pub download_tos_acknowledged: bool,
 }
 
 impl Default for EngineSettings {
@@ -24,6 +73,11 @@ impl Default for EngineSettings {
             language: "en-US".into(),
             hi_res: true,
             max_cache_mb: 2048,
+            download_dir: default_download_dir(),
+            download_format: DownloadFormat::Flac,
+            flac_compression_level: 5,
+            download_lyrics: true,
+            download_tos_acknowledged: false,
         }
     }
 }
@@ -31,6 +85,10 @@ impl Default for EngineSettings {
 impl EngineSettings {
     pub fn max_cache_bytes(&self) -> u64 {
         self.max_cache_mb.saturating_mul(1024 * 1024)
+    }
+
+    pub fn resolved_download_dir(&self) -> PathBuf {
+        expand_tilde(&self.download_dir)
     }
 }
 
@@ -41,6 +99,11 @@ pub struct SettingsPatch {
     pub language: Option<String>,
     pub hi_res: Option<bool>,
     pub max_cache_mb: Option<u64>,
+    pub download_dir: Option<String>,
+    pub download_format: Option<DownloadFormat>,
+    pub flac_compression_level: Option<u8>,
+    pub download_lyrics: Option<bool>,
+    pub download_tos_acknowledged: Option<bool>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -98,6 +161,44 @@ impl SettingsStore {
             }
             next.max_cache_mb = mb;
         }
+        if let Some(dir_raw) = patch.download_dir {
+            let trimmed = dir_raw.trim();
+            if trimmed.is_empty() || trimmed.contains('\0') {
+                return Err(SettingsError::Invalid("download folder cannot be empty".into()));
+            }
+            let expanded = expand_tilde(trimmed);
+            if !expanded.is_absolute() {
+                return Err(SettingsError::Invalid("download folder must be an absolute path (or start with ~/ )".into()));
+            }
+            if let Err(e) = std::fs::create_dir_all(&expanded) {
+                return Err(SettingsError::Invalid(format!(
+                    "cannot create download folder {}: {e}",
+                    expanded.display()
+                )));
+            }
+            if !expanded.is_dir() {
+                return Err(SettingsError::Invalid(format!(
+                    "download path is not a directory: {}",
+                    expanded.display()
+                )));
+            }
+            next.download_dir = expanded.to_string_lossy().into_owned();
+        }
+        if let Some(fmt) = patch.download_format {
+            next.download_format = fmt;
+        }
+        if let Some(level) = patch.flac_compression_level {
+            if level > 8 {
+                return Err(SettingsError::Invalid("FLAC compression level must be between 0 and 8".into()));
+            }
+            next.flac_compression_level = level;
+        }
+        if let Some(lyrics) = patch.download_lyrics {
+            next.download_lyrics = lyrics;
+        }
+        if let Some(ack) = patch.download_tos_acknowledged {
+            next.download_tos_acknowledged = ack;
+        }
 
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -107,6 +208,13 @@ impl SettingsStore {
         std::fs::rename(&tmp, &self.path)?;
         *self.current.write().unwrap() = next.clone();
         Ok(next)
+    }
+
+    pub fn acknowledge_download_tos(&self) -> Result<EngineSettings, SettingsError> {
+        self.update(SettingsPatch {
+            download_tos_acknowledged: Some(true),
+            ..Default::default()
+        })
     }
 }
 
@@ -126,19 +234,72 @@ mod tests {
         assert!(store
             .update(SettingsPatch { max_cache_mb: Some(1), ..Default::default() })
             .is_err());
+        assert!(store
+            .update(SettingsPatch { flac_compression_level: Some(9), ..Default::default() })
+            .is_err());
+        assert!(store
+            .update(SettingsPatch { download_dir: Some("".into()), ..Default::default() })
+            .is_err());
+        assert!(store
+            .update(SettingsPatch { download_dir: Some("relative/folder".into()), ..Default::default() })
+            .is_err());
 
+        let dl_target = dir.join("downloads");
         let saved = store
             .update(SettingsPatch {
                 storefront: Some(" GB ".into()),
                 hi_res: Some(false),
+                download_dir: Some(dl_target.to_string_lossy().into_owned()),
+                download_format: Some(DownloadFormat::Wav),
+                flac_compression_level: Some(8),
+                download_lyrics: Some(false),
                 ..Default::default()
             })
             .unwrap();
         assert_eq!(saved.storefront, "gb");
         assert!(!saved.hi_res);
+        assert_eq!(saved.download_dir, dl_target.to_string_lossy());
+        assert!(dl_target.is_dir());
+        assert_eq!(saved.download_format, DownloadFormat::Wav);
+        assert_eq!(saved.flac_compression_level, 8);
+        assert!(!saved.download_lyrics);
+        assert!(!saved.download_tos_acknowledged);
+
+        let acked = store.acknowledge_download_tos().unwrap();
+        assert!(acked.download_tos_acknowledged);
 
         let reloaded = SettingsStore::load(path, EngineSettings::default()).get();
-        assert_eq!(reloaded, saved);
+        assert_eq!(reloaded, acked);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_legacy_settings_with_download_defaults() {
+        let dir = std::env::temp_dir().join(format!("cl-settings-legacy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"storefront":"jp","language":"ja-JP","hi_res":false,"max_cache_mb":1024}"#).unwrap();
+
+        let loaded = SettingsStore::load(path, EngineSettings::default()).get();
+        assert_eq!(loaded.storefront, "jp");
+        assert_eq!(loaded.language, "ja-JP");
+        assert!(!loaded.hi_res);
+        assert_eq!(loaded.max_cache_mb, 1024);
+        assert_eq!(loaded.download_format, DownloadFormat::Flac);
+        assert_eq!(loaded.flac_compression_level, 5);
+        assert!(loaded.download_lyrics);
+        assert!(!loaded.download_tos_acknowledged);
+        assert!(!loaded.download_dir.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expand_tilde_resolves_home() {
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(expand_tilde("~"), home);
+            assert_eq!(expand_tilde("~/Music/Test"), home.join("Music/Test"));
+        }
+        assert_eq!(expand_tilde("/tmp/music"), PathBuf::from("/tmp/music"));
     }
 }

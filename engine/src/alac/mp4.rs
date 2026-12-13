@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::Read;
 
 use thiserror::Error;
@@ -833,6 +834,237 @@ fn find_and_parse_senc(
     Ok(Some(out))
 }
 
+#[derive(Debug, Clone)]
+pub struct AlacStreamConfig {
+    pub magic_cookie: Vec<u8>,
+    pub sample_rate: u32,
+    pub bit_depth: u32,
+    pub channels: u32,
+    pub default_sample_duration: u32,
+    pub default_sample_size: u32,
+}
+
+/// Streams raw ALAC packets sequentially from a decrypted fragmented MP4 (`ftyp`/`moov` + `moof`/`mdat`).
+pub struct Mp4AlacReader<R: Read> {
+    reader: R,
+    config: AlacStreamConfig,
+    pending_packets: VecDeque<Vec<u8>>,
+    eof: bool,
+}
+
+impl<R: Read> Mp4AlacReader<R> {
+    pub fn open(mut reader: R) -> Result<Self, Mp4Error> {
+        let mut moov: Option<RawBox> = None;
+        for _ in 0..64 {
+            let Some(b) = read_box(&mut reader)? else {
+                break;
+            };
+            if &b.box_type == b"moov" {
+                moov = Some(b);
+                break;
+            }
+        }
+        let moov = moov.ok_or_else(|| Mp4Error::Malformed("no moov box in MP4 stream".into()))?;
+        let moov_children = parse_children(&moov.payload)?;
+
+        let mut magic_cookie: Option<Vec<u8>> = None;
+        let mut meta: Option<(u32, u32, u32)> = None;
+        let mut default_sample_duration = 4096u32;
+        let mut default_sample_size = 0u32;
+
+        for child in &moov_children {
+            if &child.box_type == b"trak" {
+                for tc in parse_children(&child.payload)? {
+                    if &tc.box_type == b"mdia" {
+                        for mc in parse_children(&tc.payload)? {
+                            if &mc.box_type == b"minf" {
+                                for minfc in parse_children(&mc.payload)? {
+                                    if &minfc.box_type == b"stbl" {
+                                        for sc in parse_children(&minfc.payload)? {
+                                            if &sc.box_type == b"stsd" {
+                                                if let Some((cookie, parsed_meta)) =
+                                                    extract_alac_from_stsd(&sc.payload)?
+                                                {
+                                                    magic_cookie = Some(cookie);
+                                                    meta = parsed_meta;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if &child.box_type == b"mvex" {
+                for mc in parse_children(&child.payload)? {
+                    if &mc.box_type == b"trex" && mc.payload.len() >= 20 {
+                        let dur = u32::from_be_bytes(mc.payload[12..16].try_into().unwrap());
+                        let sz = u32::from_be_bytes(mc.payload[16..20].try_into().unwrap());
+                        if dur > 0 {
+                            default_sample_duration = dur;
+                        }
+                        if sz > 0 {
+                            default_sample_size = sz;
+                        }
+                    }
+                }
+            }
+        }
+
+        let magic_cookie =
+            magic_cookie.ok_or_else(|| Mp4Error::Malformed("no ALAC magic cookie found in stsd".into()))?;
+        let (sample_rate, bit_depth, channels) = meta
+            .ok_or_else(|| Mp4Error::Malformed("invalid ALAC magic cookie metadata".into()))?;
+
+        Ok(Self {
+            reader,
+            config: AlacStreamConfig {
+                magic_cookie,
+                sample_rate,
+                bit_depth,
+                channels,
+                default_sample_duration,
+                default_sample_size,
+            },
+            pending_packets: VecDeque::new(),
+            eof: false,
+        })
+    }
+
+    pub fn config(&self) -> &AlacStreamConfig {
+        &self.config
+    }
+
+    pub fn next_packet(&mut self) -> Result<Option<Vec<u8>>, Mp4Error> {
+        loop {
+            if let Some(pkt) = self.pending_packets.pop_front() {
+                return Ok(Some(pkt));
+            }
+            if self.eof {
+                return Ok(None);
+            }
+            let Some(frag) = read_next_fragment(&mut self.reader)? else {
+                self.eof = true;
+                return Ok(None);
+            };
+            self.extract_fragment_packets(frag)?;
+        }
+    }
+
+    fn extract_fragment_packets(&mut self, frag: Fragment) -> Result<(), Mp4Error> {
+        let moof_size = frag.moof.encoded_len() as i32;
+        let moof_children = parse_children(&frag.moof.payload)?;
+
+        for mc in &moof_children {
+            if &mc.box_type != b"traf" {
+                continue;
+            }
+            let traf_children = parse_children(&mc.payload)?;
+            let mut tfhd_dur = self.config.default_sample_duration;
+            let mut tfhd_size = self.config.default_sample_size;
+
+            for tc in &traf_children {
+                if &tc.box_type == b"tfhd" {
+                    let (dur, sz) = parse_tfhd_readonly(&tc.payload, tfhd_dur, tfhd_size)?;
+                    tfhd_dur = dur;
+                    tfhd_size = sz;
+                }
+            }
+
+            let mut mdat_pos = 0usize;
+            for tc in &traf_children {
+                if &tc.box_type != b"trun" {
+                    continue;
+                }
+                let trun = parse_trun(&tc.payload, tfhd_dur, tfhd_size)?;
+                if let Some(off) = trun.data_offset {
+                    let rel = off - moof_size - 8;
+                    if rel < 0 {
+                        return Err(Mp4Error::Malformed(format!("negative mdat offset {rel}")));
+                    }
+                    mdat_pos = rel as usize;
+                }
+                for &sz in &trun.sample_sizes {
+                    let end = mdat_pos + sz as usize;
+                    if end > frag.mdat.payload.len() {
+                        return Err(Mp4Error::Malformed(format!(
+                            "ALAC sample exceeds mdat ({end} > {})",
+                            frag.mdat.payload.len()
+                        )));
+                    }
+                    self.pending_packets
+                        .push_back(frag.mdat.payload[mdat_pos..end].to_vec());
+                    mdat_pos = end;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+type ExtractedAlac = Option<(Vec<u8>, Option<(u32, u32, u32)>)>;
+
+fn extract_alac_from_stsd(payload: &[u8]) -> Result<ExtractedAlac, Mp4Error> {
+    if payload.len() < 8 {
+        return Err(Mp4Error::Malformed("stsd too short".into()));
+    }
+    let entries = parse_children(&payload[8..])?;
+    for entry in &entries {
+        if &entry.box_type != b"alac" || entry.payload.len() < 28 {
+            continue;
+        }
+        for sb in parse_children(&entry.payload[28..])? {
+            if &sb.box_type == b"alac" && sb.payload.len() >= 28 {
+                let cookie = if sb.payload.len() >= 52
+                    && (sb.payload.len() == 52 || &sb.payload[32..36] == b"chan")
+                {
+                    sb.payload[4..52].to_vec()
+                } else {
+                    sb.payload[4..28].to_vec()
+                };
+                let meta = parse_alac_cookie(&sb.payload);
+                return Ok(Some((cookie, meta)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn parse_tfhd_readonly(
+    payload: &[u8],
+    fallback_dur: u32,
+    fallback_size: u32,
+) -> Result<(u32, u32), Mp4Error> {
+    if payload.len() < 8 {
+        return Err(Mp4Error::Malformed("tfhd too short".into()));
+    }
+    let flags = u32::from_be_bytes([0, payload[1], payload[2], payload[3]]);
+    let mut pos = 8usize;
+    if flags & 0x000001 != 0 {
+        pos += 8;
+    }
+    if flags & 0x000002 != 0 {
+        pos += 4;
+    }
+    let mut default_dur = fallback_dur;
+    if flags & 0x000008 != 0 && pos + 4 <= payload.len() {
+        let d = u32::from_be_bytes(payload[pos..pos + 4].try_into().unwrap());
+        if d > 0 {
+            default_dur = d;
+        }
+        pos += 4;
+    }
+    let mut default_size = fallback_size;
+    if flags & 0x000010 != 0 && pos + 4 <= payload.len() {
+        let s = u32::from_be_bytes(payload[pos..pos + 4].try_into().unwrap());
+        if s > 0 {
+            default_size = s;
+        }
+    }
+    Ok((default_dur, default_size))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -958,11 +1190,24 @@ mod tests {
         assert!(out_frag.windows(4).any(|w| w == b"tfdt"));
 
         // Verify mdat payload is now all zeros (0x5A ^ 0x5A)
-        let mut out_cur = Cursor::new(out_frag);
+        let mut out_cur = Cursor::new(out_frag.clone());
         let out_moof = read_box(&mut out_cur).unwrap().unwrap();
         let out_mdat = read_box(&mut out_cur).unwrap().unwrap();
         assert_eq!(&out_moof.box_type, b"moof");
         assert_eq!(&out_mdat.box_type, b"mdat");
         assert!(out_mdat.payload.iter().all(|&b| b == 0));
+
+        // Verify Mp4AlacReader extracts magic cookie and decrypted packets from combined stream
+        let mut combined = init.init_bytes;
+        combined.extend_from_slice(&out_frag);
+        let mut alac_reader = Mp4AlacReader::open(Cursor::new(combined)).unwrap();
+        assert_eq!(alac_reader.config().sample_rate, 44100);
+        assert_eq!(alac_reader.config().bit_depth, 24);
+        assert_eq!(alac_reader.config().channels, 2);
+        assert_eq!(alac_reader.config().magic_cookie.len(), 24);
+        let pkt = alac_reader.next_packet().unwrap().unwrap();
+        assert_eq!(pkt.len(), 32);
+        assert!(pkt.iter().all(|&b| b == 0));
+        assert!(alac_reader.next_packet().unwrap().is_none());
     }
 }

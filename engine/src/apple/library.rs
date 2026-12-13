@@ -1,0 +1,472 @@
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde::Deserialize;
+use thiserror::Error;
+use url::Url;
+
+use crate::apple::catalog::{CatalogClient, CatalogError};
+
+#[derive(Debug, Error)]
+pub enum LibraryError {
+    #[error("Apple Music user token is missing — sign in again or retry from Cider")]
+    AuthRequired,
+    #[error("Apple Music catalog error: {0}")]
+    Catalog(#[from] CatalogError),
+    #[error("Apple Music library API returned status {0}")]
+    ApiStatus(u16),
+    #[error("Library scan cancelled")]
+    Cancelled,
+    #[error("Invalid Apple Music library response: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("{0}")]
+    InvalidInput(String),
+}
+
+impl From<reqwest::Error> for LibraryError {
+    fn from(err: reqwest::Error) -> Self {
+        Self::Catalog(CatalogError::Http(err))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTrack {
+    pub track_id: String,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanResult {
+    pub tracks: Vec<ResolvedTrack>,
+    pub skipped_unmatched: usize,
+}
+
+#[derive(Deserialize)]
+struct ApiPageResp {
+    #[serde(default)]
+    data: Vec<ApiMediaItem>,
+    #[serde(default)]
+    next: Option<String>,
+    #[serde(default)]
+    meta: Option<ApiPageMeta>,
+}
+
+#[derive(Deserialize)]
+struct ApiPageMeta {
+    #[serde(default)]
+    total: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct ApiMediaItem {
+    #[serde(default)]
+    id: String,
+    #[serde(rename = "type", default)]
+    item_type: String,
+    #[serde(default)]
+    attributes: ApiMediaAttributes,
+    #[serde(default)]
+    relationships: Option<ApiMediaRelationships>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiMediaAttributes {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    artist_name: Option<String>,
+    #[serde(default)]
+    album_name: Option<String>,
+    #[serde(default)]
+    play_params: Option<ApiPlayParams>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiPlayParams {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    catalog_id: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct ApiMediaRelationships {
+    #[serde(default)]
+    catalog: Option<ApiCatalogRel>,
+}
+
+#[derive(Default, Deserialize)]
+struct ApiCatalogRel {
+    #[serde(default)]
+    data: Vec<ApiCatalogRef>,
+}
+
+#[derive(Deserialize)]
+struct ApiCatalogRef {
+    #[serde(default)]
+    id: String,
+}
+
+pub async fn fetch_library_songs(
+    catalog: &CatalogClient,
+    music_user_token: &str,
+    override_dev_token: Option<&str>,
+    language: &str,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(usize, Option<usize>) + Send,
+) -> Result<ScanResult, LibraryError> {
+    if music_user_token.trim().is_empty() {
+        return Err(LibraryError::AuthRequired);
+    }
+    let start_url = format!(
+        "https://amp-api.music.apple.com/v1/me/library/songs?limit=100&include=catalog&l={language}"
+    );
+    fetch_paginated_tracks(
+        catalog,
+        &start_url,
+        Some(music_user_token),
+        override_dev_token,
+        true,
+        language,
+        cancel,
+        &mut on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_album_tracks(
+    catalog: &CatalogClient,
+    storefront: &str,
+    album_id: &str,
+    is_library: bool,
+    music_user_token: Option<&str>,
+    override_dev_token: Option<&str>,
+    language: &str,
+    cancel: &AtomicBool,
+) -> Result<ScanResult, LibraryError> {
+    let album_id = album_id.trim();
+    if album_id.is_empty() {
+        return Err(LibraryError::InvalidInput("album_id is required".into()));
+    }
+    if is_library && music_user_token.map(str::trim).unwrap_or("").is_empty() {
+        return Err(LibraryError::AuthRequired);
+    }
+    let start_url = if is_library {
+        format!(
+            "https://amp-api.music.apple.com/v1/me/library/albums/{album_id}/tracks?limit=100&include=catalog&l={language}"
+        )
+    } else {
+        format!(
+            "https://amp-api.music.apple.com/v1/catalog/{storefront}/albums/{album_id}/tracks?limit=100&l={language}"
+        )
+    };
+    fetch_paginated_tracks(
+        catalog,
+        &start_url,
+        music_user_token,
+        override_dev_token,
+        is_library,
+        language,
+        cancel,
+        &mut |_, _| {},
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_playlist_tracks(
+    catalog: &CatalogClient,
+    storefront: &str,
+    playlist_id: &str,
+    is_library: bool,
+    music_user_token: Option<&str>,
+    override_dev_token: Option<&str>,
+    language: &str,
+    cancel: &AtomicBool,
+) -> Result<ScanResult, LibraryError> {
+    let playlist_id = playlist_id.trim();
+    if playlist_id.is_empty() {
+        return Err(LibraryError::InvalidInput("playlist_id is required".into()));
+    }
+    if is_library && music_user_token.map(str::trim).unwrap_or("").is_empty() {
+        return Err(LibraryError::AuthRequired);
+    }
+    let start_url = if is_library {
+        format!(
+            "https://amp-api.music.apple.com/v1/me/library/playlists/{playlist_id}/tracks?limit=100&include=catalog&l={language}"
+        )
+    } else {
+        format!(
+            "https://amp-api.music.apple.com/v1/catalog/{storefront}/playlists/{playlist_id}/tracks?limit=100&l={language}"
+        )
+    };
+    fetch_paginated_tracks(
+        catalog,
+        &start_url,
+        music_user_token,
+        override_dev_token,
+        is_library,
+        language,
+        cancel,
+        &mut |_, _| {},
+    )
+    .await
+}
+
+pub async fn resolve_library_song(
+    catalog: &CatalogClient,
+    library_song_id: &str,
+    music_user_token: &str,
+    override_dev_token: Option<&str>,
+    language: &str,
+) -> Result<Option<ResolvedTrack>, LibraryError> {
+    if music_user_token.trim().is_empty() {
+        return Err(LibraryError::AuthRequired);
+    }
+    let url = format!(
+        "https://amp-api.music.apple.com/v1/me/library/songs/{library_song_id}?include=catalog&l={language}"
+    );
+    let resp = catalog
+        .authorized_get(&url, override_dev_token, Some(music_user_token))
+        .await?;
+    let status = resp.status().as_u16();
+    if !resp.status().is_success() {
+        return Err(LibraryError::ApiStatus(status));
+    }
+    let page: ApiPageResp = resp.json().await?;
+    Ok(page.data.into_iter().next().and_then(|item| resolve_item(&item)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_paginated_tracks(
+    catalog: &CatalogClient,
+    start_url: &str,
+    music_user_token: Option<&str>,
+    override_dev_token: Option<&str>,
+    include_catalog: bool,
+    language: &str,
+    cancel: &AtomicBool,
+    on_progress: &mut (dyn FnMut(usize, Option<usize>) + Send),
+) -> Result<ScanResult, LibraryError> {
+    let mut url = Some(start_url.to_string());
+    let mut seen_urls = HashSet::new();
+    let mut seen_ids = HashSet::new();
+    let mut tracks = Vec::new();
+    let mut skipped_unmatched = 0usize;
+    let mut total_hint: Option<usize> = None;
+
+    while let Some(cur_url) = url {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(LibraryError::Cancelled);
+        }
+        if !seen_urls.insert(cur_url.clone()) {
+            break;
+        }
+
+        let resp = catalog
+            .authorized_get(&cur_url, override_dev_token, music_user_token)
+            .await?;
+        let status = resp.status().as_u16();
+        if !resp.status().is_success() {
+            return Err(LibraryError::ApiStatus(status));
+        }
+
+        let page: ApiPageResp = resp.json().await?;
+        if total_hint.is_none() {
+            total_hint = page.meta.as_ref().and_then(|m| m.total);
+        }
+
+        for item in &page.data {
+            match resolve_item(item) {
+                Some(t) => {
+                    if seen_ids.insert(t.track_id.clone()) {
+                        tracks.push(t);
+                    }
+                }
+                None => skipped_unmatched += 1,
+            }
+        }
+        on_progress(tracks.len(), total_hint);
+
+        url = page
+            .next
+            .as_deref()
+            .and_then(|next| normalize_next_url(next, include_catalog, language));
+    }
+
+    Ok(ScanResult {
+        tracks,
+        skipped_unmatched,
+    })
+}
+
+fn resolve_item(item: &ApiMediaItem) -> Option<ResolvedTrack> {
+    if item.item_type.contains("music-video") {
+        return None;
+    }
+
+    let play_catalog_id = item
+        .attributes
+        .play_params
+        .as_ref()
+        .and_then(|p| p.catalog_id.as_deref())
+        .filter(|id| is_catalog_id(id));
+
+    let rel_catalog_id = item
+        .relationships
+        .as_ref()
+        .and_then(|r| r.catalog.as_ref())
+        .and_then(|c| c.data.first())
+        .map(|d| d.id.as_str())
+        .filter(|id| is_catalog_id(id));
+
+    let direct_id = if item.item_type == "library-songs" {
+        None
+    } else {
+        item.attributes
+            .play_params
+            .as_ref()
+            .and_then(|p| p.id.as_deref())
+            .filter(|id| is_catalog_id(id))
+            .or_else(|| Some(item.id.as_str()).filter(|id| is_catalog_id(id)))
+    };
+
+    let catalog_id = play_catalog_id.or(rel_catalog_id).or(direct_id)?;
+
+    Some(ResolvedTrack {
+        track_id: catalog_id.to_string(),
+        title: item.attributes.name.clone().filter(|s| !s.trim().is_empty()),
+        artist: item.attributes.artist_name.clone().filter(|s| !s.trim().is_empty()),
+        album: item.attributes.album_name.clone().filter(|s| !s.trim().is_empty()),
+    })
+}
+
+fn is_catalog_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    !trimmed.is_empty() && !trimmed.starts_with("i.")
+}
+
+fn normalize_next_url(next: &str, include_catalog: bool, language: &str) -> Option<String> {
+    let next = next.trim();
+    if next.is_empty() {
+        return None;
+    }
+    let base = Url::parse("https://amp-api.music.apple.com").ok()?;
+    let mut url = base.join(next).ok()?;
+    let pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let has_include = pairs.iter().any(|(k, _)| k == "include");
+    let has_l = pairs.iter().any(|(k, _)| k == "l");
+    let has_limit = pairs.iter().any(|(k, _)| k == "limit");
+
+    {
+        let mut qp = url.query_pairs_mut();
+        if include_catalog && !has_include {
+            qp.append_pair("include", "catalog");
+        }
+        if !has_l && !language.is_empty() {
+            qp.append_pair("l", language);
+        }
+        if !has_limit {
+            qp.append_pair("limit", "100");
+        }
+    }
+    Some(url.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_library_items_dedups_and_skips_unmatched() {
+        let json = r#"{
+            "meta": { "total": 4 },
+            "next": "/v1/me/library/songs?offset=100",
+            "data": [
+                {
+                    "id": "i.abc1",
+                    "type": "library-songs",
+                    "attributes": {
+                        "name": "Song A",
+                        "artistName": "Artist A",
+                        "albumName": "Album A",
+                        "playParams": { "id": "i.abc1", "catalogId": "111222" }
+                    }
+                },
+                {
+                    "id": "i.abc2",
+                    "type": "library-songs",
+                    "attributes": {
+                        "name": "Song B",
+                        "artistName": "Artist B",
+                        "albumName": "Album B",
+                        "playParams": { "id": "i.abc2" }
+                    },
+                    "relationships": {
+                        "catalog": { "data": [{ "id": "333444", "type": "songs" }] }
+                    }
+                },
+                {
+                    "id": "i.abc3",
+                    "type": "library-songs",
+                    "attributes": {
+                        "name": "Song A Duplicate",
+                        "playParams": { "id": "i.abc3", "catalogId": "111222" }
+                    }
+                },
+                {
+                    "id": "i.upload",
+                    "type": "library-songs",
+                    "attributes": {
+                        "name": "Personal Upload",
+                        "playParams": { "id": "i.upload" }
+                    }
+                },
+                {
+                    "id": "999888",
+                    "type": "songs",
+                    "attributes": {
+                        "name": "Catalog Song"
+                    }
+                }
+            ]
+        }"#;
+
+        let page: ApiPageResp = serde_json::from_str(json).unwrap();
+        let mut seen = HashSet::new();
+        let mut resolved = Vec::new();
+        let mut skipped = 0usize;
+        for item in &page.data {
+            match resolve_item(item) {
+                Some(t) => {
+                    if seen.insert(t.track_id.clone()) {
+                        resolved.push(t);
+                    }
+                }
+                None => skipped += 1,
+            }
+        }
+
+        assert_eq!(resolved.len(), 3);
+        assert_eq!(resolved[0].track_id, "111222");
+        assert_eq!(resolved[0].title.as_deref(), Some("Song A"));
+        assert_eq!(resolved[1].track_id, "333444");
+        assert_eq!(resolved[2].track_id, "999888");
+        assert_eq!(skipped, 1);
+
+        let next = normalize_next_url(page.next.as_deref().unwrap(), true, "en-US").unwrap();
+        assert!(next.starts_with("https://amp-api.music.apple.com/v1/me/library/songs?"));
+        assert!(next.contains("offset=100"));
+        assert!(next.contains("include=catalog"));
+        assert!(next.contains("l=en-US"));
+        assert!(next.contains("limit=100"));
+    }
+}
