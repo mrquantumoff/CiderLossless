@@ -78,6 +78,7 @@ export class PlaybackBridge {
   private routeLossless = false;
   private mutedByUs = false;
   private savedGain: number | null = null;
+  private mutedGainNode: GainNode | null = null;
   private sentVolume = -1;
   private sentNormalization = "";
   private lastRawGain: number | null = null;
@@ -94,6 +95,10 @@ export class PlaybackBridge {
   private readonly onPlay = () => this.ciderTransport("play");
   private readonly onPause = () => this.ciderTransport("pause");
   private readonly onSeeked = () => this.ciderSeeked();
+  // Cider's player unmutes its element itself (cold-start fade-in, crossfades).
+  private readonly onVolumeChange = () => {
+    if (this.mutedByUs) this.muteCider();
+  };
 
   constructor(
     private readonly engine: EngineClient,
@@ -134,6 +139,7 @@ export class PlaybackBridge {
       this.trackKey = key;
       this.routeTrack(item, id).catch((e) => console.error("[CiderLossless] routing failed", e));
     } else if (this.routeLossless) {
+      this.muteCider();
       this.syncAudioLevel();
       this.syncClock();
     }
@@ -347,46 +353,44 @@ export class PlaybackBridge {
       this.boundEl.removeEventListener("play", this.onPlay);
       this.boundEl.removeEventListener("pause", this.onPause);
       this.boundEl.removeEventListener("seeked", this.onSeeked);
+      this.boundEl.removeEventListener("volumechange", this.onVolumeChange);
     }
     this.boundEl = el;
     if (el) {
       el.addEventListener("play", this.onPlay);
       el.addEventListener("pause", this.onPause);
       el.addEventListener("seeked", this.onSeeked);
+      el.addEventListener("volumechange", this.onVolumeChange);
       if (this.mutedByUs) el.muted = true;
     }
   }
 
+  /** Idempotent: runs every tick while routed to the engine, since Cider undoes it. */
   private muteCider() {
-    const el = ciderAudioElement();
-    if (el) el.muted = true;
-    if (!this.mutedByUs) {
-      try {
-        const gain = useCiderAudio()?.audioNodes?.gainNode;
-        if (gain) {
-          this.savedGain = gain.gain.value;
-          gain.gain.value = 0;
-        }
-      } catch {
-        // CiderAudio not initialised yet
-      }
-    }
     this.mutedByUs = true;
+    const el = ciderAudioElement();
+    if (el && !el.muted) el.muted = true;
+    try {
+      const gain = useCiderAudio()?.audioNodes?.gainNode;
+      if (gain && gain.gain.value !== 0) {
+        this.savedGain = gain.gain.value;
+        this.mutedGainNode = gain;
+        gain.gain.value = 0;
+      }
+    } catch {
+      // CiderAudio not initialised yet
+    }
   }
 
   private unmuteCider() {
     this.unshadowRate();
     if (!this.mutedByUs) return;
+    this.mutedByUs = false;
     const el = ciderAudioElement();
     if (el) el.muted = false;
-    try {
-      const gain = useCiderAudio()?.audioNodes?.gainNode;
-      if (gain && this.savedGain !== null) gain.gain.value = this.savedGain;
-    } catch {
-      // ignore
-    }
+    if (this.mutedGainNode && this.savedGain !== null) this.mutedGainNode.gain.value = this.savedGain;
+    this.mutedGainNode = null;
     this.savedGain = null;
-    this.mutedByUs = false;
   }
 
   private updateQuality() {
