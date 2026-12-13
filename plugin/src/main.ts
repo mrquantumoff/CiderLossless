@@ -1,7 +1,8 @@
 import { defineCustomElement } from "vue";
 import type { App } from "vue";
 import { createPinia } from "pinia";
-import { addMainMenuEntry, createModal, definePluginContext } from "@ciderapp/pluginkit";
+import { addMainMenuEntry, definePluginContext } from "@ciderapp/pluginkit";
+import { openModal } from "./modal";
 
 import PluginConfig from "./plugin.config";
 import QualityPopover from "./components/QualityPopover.vue";
@@ -35,16 +36,8 @@ const { plugin, setupConfig, customElementName } = definePluginContext({
     // Also reachable from Settings → Plugins → Cider Lossless.
     this.SettingsElement = customElementName("settings");
 
-    let closeOpenModal: (() => void) | null = null;
-    const openModal = (key: keyof typeof CustomElements) => {
-      closeOpenModal?.();
-      const { openDialog, closeDialog, dialogElement } = createModal({ escClose: true });
-      dialogElement.appendChild(document.createElement(customElementName(key)));
-      openDialog();
-      closeOpenModal = closeDialog;
-    };
-    const openSettings = () => openModal("settings");
-    const openDetails = () => openModal("quality-popover");
+    const openSettings = () => openModal(customElementName("settings"));
+    const openDetails = () => openModal(customElementName("quality-popover"));
 
     const badge = new QualityBadge(openDetails);
     const engine = new EngineClient(cfg.value.engineUrl, () => badge.update());
@@ -57,7 +50,7 @@ const { plugin, setupConfig, customElementName } = definePluginContext({
     (globalThis as any).__ciderLossless = losslessState;
 
     engine.connectEvents();
-    badge.setEnabled(cfg.value.showQualityBadge);
+    badge.setEnabled(cfg.value.showQualityBadge, cfg.value.showFormatInfo !== false);
     badge.start();
     bridge.start();
     startUpdateChecks(() => cfg.value.checkForUpdates);

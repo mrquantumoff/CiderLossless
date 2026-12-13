@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
+import StSwitch from "./StSwitch.vue";
+import { closeModalOf } from "../modal";
 import PluginConfig from "../plugin.config";
 import { AtmosRoutingMode, CacheUsage, formatBytes, losslessState } from "../state";
 import { applyPluginSettings, getPluginRuntime, usePluginConfig } from "../runtime";
@@ -20,17 +22,23 @@ const cache = ref<CacheUsage | null>(null);
 const copied = ref(false);
 
 const cacheSizes = [512, 1024, 2048, 5120, 10240, 20480, 51200];
-const atmosModes: { value: AtmosRoutingMode; label: string }[] = [
-  { value: "auto", label: "Atmos tracks play in Cider when Dolby Atmos is on (recommended)" },
-  { value: "always-cider-when-atmos-on", label: "Everything plays in Cider while Dolby Atmos is on" },
-  { value: "force-lossless", label: "Always use the lossless engine" },
-  { value: "force-cider", label: "Never use the lossless engine" },
+const atmosModes: { value: AtmosRoutingMode; label: string; desc: string }[] = [
+  { value: "auto", label: "Auto", desc: "Atmos tracks play in Cider while its Dolby Atmos is on; everything else is lossless." },
+  { value: "always-cider-when-atmos-on", label: "Cider while Atmos is on", desc: "Everything plays in Cider while its Dolby Atmos is on." },
+  { value: "force-lossless", label: "Always lossless", desc: "Always use the lossless engine, even for Atmos tracks." },
+  { value: "force-cider", label: "Off", desc: "Never use the lossless engine." },
 ];
+const atmosDesc = computed(() => atmosModes.find((m) => m.value === cfg.atmosMode)?.desc ?? "");
 
 const normalization = computed(() => {
   const n = ciderNormalization();
-  return n.enabled ? `On, ${n.targetLufs} LUFS (from Cider)` : "Off (from Cider)";
+  return n.enabled ? `${n.targetLufs} LUFS` : "Off";
 });
+
+const root = ref<HTMLElement | null>(null);
+const inModal = ref(false);
+const close = () => closeModalOf(root.value);
+const statusClass = computed(() => (state.connected && state.drm.fairplay_ready ? "st-badge--accent" : "cl-badge--warn"));
 
 const drmLabel = computed(() => {
   if (!state.connected) return "Engine not running";
@@ -109,7 +117,7 @@ async function copyInstallCommand() {
 }
 
 watch(
-  () => [cfg.atmosMode, cfg.showQualityBadge, cfg.checkForUpdates, cfg.engineUrl],
+  () => [cfg.atmosMode, cfg.showQualityBadge, cfg.showFormatInfo, cfg.checkForUpdates, cfg.engineUrl],
   () => applyPluginSettings()
 );
 
@@ -124,6 +132,7 @@ watch(
 );
 
 onMounted(() => {
+  inModal.value = !!root.value?.closest("dialog");
   engine()?.refreshInfo().catch(() => {});
   refreshCache();
   if (cfg.checkForUpdates) checkForUpdate();
@@ -131,50 +140,80 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="cl">
+  <div ref="root" class="cl-ui st-scope" :class="{ 'cl-ui--modal': inModal }" :style="inModal ? 'width: 600px' : ''">
     <header class="cl-head">
-      <div>
-        <h3>Cider Lossless</h3>
-        <p class="cl-muted">
-          Plugin {{ PluginConfig.version }}
-          <template v-if="state.engineVersion"> · Engine {{ state.engineVersion }}</template>
-        </p>
+      <div class="cl-head-text">
+        <div class="cl-title">
+          Cider Lossless
+          <span class="st-badge" :class="statusClass">{{ drmLabel }}</span>
+        </div>
+        <div class="cl-sub">
+          Plugin {{ PluginConfig.version }}<template v-if="state.engineVersion"> · Engine {{ state.engineVersion }}</template>
+        </div>
       </div>
-      <span class="cl-status" :class="state.connected && state.drm.fairplay_ready ? 'ok' : 'warn'">
-        {{ drmLabel }}
-      </span>
+      <button v-if="inModal" class="cl-close" aria-label="Close" title="Close" @click="close">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M5 5l14 14M19 5L5 19" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" />
+        </svg>
+      </button>
     </header>
 
-    <div v-if="state.update" class="cl-card cl-update">
-      <strong>Version {{ state.update.version }} is available.</strong>
-      <span class="cl-muted">Run the installer again to update the engine and this plugin, then restart Cider.</span>
-      <div class="cl-row">
-        <code class="cl-code">{{ INSTALL_COMMAND }}</code>
-        <button class="cl-btn" @click="copyInstallCommand">{{ copied ? "Copied" : "Copy" }}</button>
+    <div class="cl-body">
+      <div v-if="state.update" class="st-group">
+        <div class="st-tile cl-tile--accent cl-tile--stack">
+          <div class="st-text">
+            <div class="st-title">Cider Lossless {{ state.update.version }} is available</div>
+            <div class="st-desc">Run the installer again to update the engine and this plugin, then restart Cider.</div>
+          </div>
+          <div class="cl-inline">
+            <code class="cl-code">{{ INSTALL_COMMAND }}</code>
+            <button class="cl-btn" @click="copyInstallCommand">{{ copied ? "Copied" : "Copy" }}</button>
+          </div>
+        </div>
       </div>
-    </div>
 
-    <section class="cl-card">
-      <h4>Apple ID</h4>
+      <div class="st-head">Apple ID</div>
 
-      <p v-if="!state.connected" class="cl-warn">
-        Can't reach the engine at <code>{{ cfg.engineUrl }}</code>. Start it with
-        <code>systemctl --user start cider-lossless-engine</code>, or install it with the installer.
-      </p>
+      <div v-if="!state.connected" class="st-group">
+        <div class="st-tile">
+          <div class="st-text">
+            <div class="st-title">Can't reach the engine</div>
+            <div class="st-desc">
+              Nothing is answering at <code>{{ cfg.engineUrl }}</code>. Start it with
+              <code>systemctl --user start cider-lossless-engine</code>, or run the installer.
+            </div>
+          </div>
+        </div>
+      </div>
 
-      <template v-else-if="!state.drm.libs_present">
-        <p class="cl-muted">
-          Lossless playback needs Apple's FairPlay libraries (about 68 MB, checksum-verified), downloaded once.
-        </p>
-        <button class="cl-btn primary" :disabled="busy || state.libsFetch.state === 'running'" @click="downloadLibs">
-          {{ state.libsFetch.state === "running" ? "Downloading…" : "Download FairPlay libraries" }}
-        </button>
-        <p v-if="state.libsFetch.state === 'failed'" class="cl-err">{{ state.libsFetch.message }}</p>
-      </template>
+      <div v-else-if="!state.drm.libs_present" class="st-group">
+        <div class="st-tile">
+          <div class="st-text">
+            <div class="st-title">FairPlay libraries</div>
+            <div class="st-desc" :class="{ 'cl-error': state.libsFetch.state === 'failed' }">
+              {{
+                state.libsFetch.state === "failed"
+                  ? state.libsFetch.message
+                  : "Lossless playback needs Apple's FairPlay libraries (about 68 MB, checksum-verified), downloaded once."
+              }}
+            </div>
+          </div>
+          <button class="cl-btn cl-btn--primary" :disabled="busy || state.libsFetch.state === 'running'" @click="downloadLibs">
+            {{ state.libsFetch.state === "running" ? "Downloading…" : "Download" }}
+          </button>
+        </div>
+      </div>
 
-      <template v-else-if="state.drm.pending_challenge">
-        <p>{{ state.drm.pending_challenge.title }}</p>
-        <div v-if="state.drm.pending_challenge.buttons.length" class="cl-row">
+      <div v-else-if="state.drm.pending_challenge" class="st-group">
+        <div class="st-tile">
+          <div class="st-text">
+            <div class="st-title">{{ state.drm.pending_challenge.title }}</div>
+            <div v-if="!state.drm.pending_challenge.buttons.length" class="st-desc">
+              Enter the code shown on your trusted device.
+            </div>
+          </div>
+        </div>
+        <div v-if="state.drm.pending_challenge.buttons.length" class="st-tile cl-inline">
           <button
             v-for="(label, idx) in state.drm.pending_challenge.buttons"
             :key="idx"
@@ -185,257 +224,155 @@ onMounted(() => {
             {{ label }}
           </button>
         </div>
-        <form v-else class="cl-row" @submit.prevent="submitCode()">
-          <input v-model="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6-digit code" />
-          <button class="cl-btn primary" :disabled="busy || !code.trim()">Verify</button>
+        <form v-else class="st-tile" @submit.prevent="submitCode()">
+          <input
+            v-model="code"
+            class="cl-input"
+            style="flex: 1 1 auto; max-width: none"
+            inputmode="numeric"
+            autocomplete="one-time-code"
+            maxlength="6"
+            placeholder="6-digit code"
+          />
+          <button class="cl-btn cl-btn--primary" :disabled="busy || !code.trim()">Verify</button>
         </form>
-      </template>
+      </div>
 
-      <template v-else-if="state.drm.fairplay_ready">
-        <p>
-          Signed in as <strong>{{ state.drm.account_hint || "your Apple ID" }}</strong>.
-        </p>
-        <button class="cl-btn danger" :disabled="busy" @click="signOut">Sign out</button>
-      </template>
+      <div v-else-if="state.drm.fairplay_ready" class="st-group">
+        <div class="st-tile">
+          <div class="st-text">
+            <div class="st-title">{{ state.drm.account_hint || "Your Apple ID" }}</div>
+            <div class="st-desc">Signed in. Lossless tracks play through the engine.</div>
+          </div>
+          <button class="cl-btn cl-btn--danger" :disabled="busy" @click="signOut">Sign out</button>
+        </div>
+      </div>
 
-      <form v-else class="cl-form" @submit.prevent="signIn">
-        <p class="cl-muted">Sign in once with the Apple ID that has your Apple Music subscription.</p>
-        <label class="cl-field">
-          <span>Email or phone</span>
-          <input v-model="username" type="email" autocomplete="username" />
+      <form v-else class="st-group" @submit.prevent="signIn">
+        <label class="st-tile">
+          <div class="st-text"><div class="st-title">Email or phone</div></div>
+          <input v-model="username" class="cl-input" type="email" autocomplete="username" />
         </label>
-        <label class="cl-field">
-          <span>Password</span>
-          <input v-model="password" type="password" autocomplete="current-password" />
+        <label class="st-tile">
+          <div class="st-text"><div class="st-title">Password</div></div>
+          <input v-model="password" class="cl-input" type="password" autocomplete="current-password" />
         </label>
-        <button class="cl-btn primary" :disabled="busy || state.drm.state === 'signing_in' || !username.trim() || !password">
-          {{ state.drm.state === "signing_in" ? "Signing in…" : "Sign in" }}
-        </button>
+        <div class="st-tile">
+          <div class="st-text">
+            <div class="st-desc">Sign in once with the Apple ID that has your Apple Music subscription.</div>
+          </div>
+          <button
+            class="cl-btn cl-btn--primary"
+            :disabled="busy || state.drm.state === 'signing_in' || !username.trim() || !password"
+          >
+            {{ state.drm.state === "signing_in" ? "Signing in…" : "Sign in" }}
+          </button>
+        </div>
       </form>
 
-      <p v-if="state.drm.last_error && !state.drm.fairplay_ready" class="cl-err">{{ state.drm.last_error }}</p>
-    </section>
+      <p v-if="state.drm.last_error && !state.drm.fairplay_ready" class="st-foot cl-error">{{ state.drm.last_error }}</p>
 
-    <section class="cl-card">
-      <h4>Playback</h4>
-      <label class="cl-check" :class="{ disabled: !state.engineSettings }">
-        <input
-          type="checkbox"
-          :checked="state.engineSettings?.hi_res ?? true"
-          :disabled="!state.engineSettings || busy"
-          @change="setEngine({ hi_res: ($event.target as HTMLInputElement).checked })"
-        />
-        <span>
-          Hi-Res Lossless
-          <small class="cl-muted">Up to 24-bit / 192 kHz when a track offers it. Off caps at 48 kHz.</small>
-        </span>
-      </label>
-      <label class="cl-field">
-        <span>Dolby Atmos</span>
-        <select v-model="cfg.atmosMode">
-          <option v-for="m in atmosModes" :key="m.value" :value="m.value">{{ m.label }}</option>
-        </select>
-      </label>
-      <div class="cl-kv">
-        <span>Volume and Sound Check</span>
-        <span class="cl-muted">Follows Cider · {{ normalization }}</span>
+      <div class="st-head">Playback</div>
+      <div class="st-group">
+        <div class="st-tile">
+          <div class="st-text">
+            <div class="st-title">Hi-Res Lossless</div>
+            <div class="st-desc">Up to 24-bit / 192 kHz when a track offers it. Off caps at 48 kHz.</div>
+          </div>
+          <StSwitch
+            label="Hi-Res Lossless"
+            :model-value="state.engineSettings?.hi_res ?? true"
+            :disabled="!state.engineSettings || busy"
+            @update:model-value="setEngine({ hi_res: $event })"
+          />
+        </div>
+        <div class="st-tile">
+          <div class="st-text">
+            <div class="st-title">Dolby Atmos</div>
+            <div class="st-desc">{{ atmosDesc }}</div>
+          </div>
+          <select v-model="cfg.atmosMode" class="cl-select" aria-label="Dolby Atmos routing">
+            <option v-for="m in atmosModes" :key="m.value" :value="m.value">{{ m.label }}</option>
+          </select>
+        </div>
+        <div class="st-tile">
+          <div class="st-text">
+            <div class="st-title">Volume and Sound Check</div>
+            <div class="st-desc">Follows Cider's volume and Sound Check settings.</div>
+          </div>
+          <span class="st-value">{{ normalization }}</span>
+        </div>
+        <div class="st-tile">
+          <div class="st-text">
+            <div class="st-title">Storefront</div>
+            <div class="st-desc">Taken from your Cider account.</div>
+          </div>
+          <span class="st-value">{{ ciderStorefront()?.toUpperCase() ?? state.engineSettings?.storefront.toUpperCase() }}</span>
+        </div>
+        <div class="st-tile">
+          <div class="st-text">
+            <div class="st-title">Quality badge</div>
+            <div class="st-desc">Show Lossless, Hi-Res or AAC next to Cider's other badges.</div>
+          </div>
+          <StSwitch v-model="cfg.showQualityBadge" label="Quality badge" />
+        </div>
+        <div class="st-tile">
+          <div class="st-text">
+            <div class="st-title">Show bit depth and sample rate</div>
+            <div class="st-desc">Adds e.g. 24/44.1 to the badge for lossless tracks.</div>
+          </div>
+          <StSwitch
+            label="Show bit depth and sample rate"
+            :model-value="cfg.showFormatInfo !== false"
+            :disabled="!cfg.showQualityBadge"
+            @update:model-value="cfg.showFormatInfo = $event"
+          />
+        </div>
       </div>
-      <div class="cl-kv">
-        <span>Storefront</span>
-        <span class="cl-muted">{{ ciderStorefront()?.toUpperCase() ?? state.engineSettings?.storefront.toUpperCase() }} (from Cider)</span>
+
+      <div class="st-head">Cache</div>
+      <div class="st-group">
+        <div class="st-tile">
+          <div class="st-text">
+            <div class="st-title">Maximum size</div>
+            <div class="st-desc">Decrypted songs are kept so replays start instantly.</div>
+          </div>
+          <select
+            class="cl-select"
+            aria-label="Maximum cache size"
+            :value="state.engineSettings?.max_cache_mb ?? 2048"
+            :disabled="!state.engineSettings || busy"
+            @change="setEngine({ max_cache_mb: Number(($event.target as HTMLSelectElement).value) })"
+          >
+            <option v-for="mb in cacheSizes" :key="mb" :value="mb">{{ formatBytes(mb * 1024 * 1024) }}</option>
+          </select>
+        </div>
+        <div class="st-tile">
+          <div class="st-text">
+            <div class="st-title">{{ cache ? `${cache.tracks} songs` : "Cached songs" }}</div>
+            <div class="st-desc">{{ cache ? `${formatBytes(cache.bytes)} used` : "Unavailable while the engine is offline" }}</div>
+          </div>
+          <button class="cl-btn" :disabled="busy || !cache?.tracks" @click="clearCache">Clear</button>
+        </div>
       </div>
-      <label class="cl-check">
-        <input v-model="cfg.showQualityBadge" type="checkbox" />
-        <span>Show the audio quality badge next to the song title</span>
-      </label>
-    </section>
 
-    <section class="cl-card">
-      <h4>Cache</h4>
-      <p class="cl-muted">
-        Decrypted songs are kept so replays start instantly.
-        <template v-if="cache">{{ cache.tracks }} songs, {{ formatBytes(cache.bytes) }} used.</template>
-      </p>
-      <div class="cl-row">
-        <select
-          :value="state.engineSettings?.max_cache_mb ?? 2048"
-          :disabled="!state.engineSettings || busy"
-          @change="setEngine({ max_cache_mb: Number(($event.target as HTMLSelectElement).value) })"
-        >
-          <option v-for="mb in cacheSizes" :key="mb" :value="mb">Up to {{ formatBytes(mb * 1024 * 1024) }}</option>
-        </select>
-        <button class="cl-btn" :disabled="busy || !cache?.tracks" @click="clearCache">Clear cache</button>
+      <div class="st-head">Advanced</div>
+      <div class="st-group">
+        <label class="st-tile">
+          <div class="st-text"><div class="st-title">Engine address</div></div>
+          <input v-model.lazy="cfg.engineUrl" class="cl-input" type="url" spellcheck="false" />
+        </label>
+        <div class="st-tile">
+          <div class="st-text">
+            <div class="st-title">Update notifications</div>
+            <div class="st-desc">Tell me when a new version of Cider Lossless is out.</div>
+          </div>
+          <StSwitch v-model="cfg.checkForUpdates" label="Update notifications" />
+        </div>
       </div>
-    </section>
 
-    <section class="cl-card">
-      <h4>Advanced</h4>
-      <label class="cl-field">
-        <span>Engine address</span>
-        <input v-model.lazy="cfg.engineUrl" type="url" spellcheck="false" />
-      </label>
-      <label class="cl-check">
-        <input v-model="cfg.checkForUpdates" type="checkbox" />
-        <span>Notify me about new versions</span>
-      </label>
-    </section>
-
-    <p v-if="error" class="cl-err">{{ error }}</p>
-    <p v-else-if="message" class="cl-ok">{{ message }}</p>
+      <p v-if="error" class="st-foot cl-error">{{ error }}</p>
+      <p v-else-if="message" class="st-foot">{{ message }}</p>
+    </div>
   </div>
 </template>
-
-<style scoped>
-.cl {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding: 16px;
-  max-width: 560px;
-  max-height: min(80vh, 760px);
-  overflow-y: auto;
-  color: var(--textDefault, #f5f5f7);
-  font-size: 13px;
-}
-.cl-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-}
-h3 {
-  margin: 0;
-  font-size: 18px;
-}
-h4 {
-  margin: 0;
-  font-size: 13px;
-  font-weight: 600;
-}
-p {
-  margin: 0;
-}
-.cl-muted {
-  opacity: 0.65;
-}
-small.cl-muted {
-  display: block;
-  font-size: 12px;
-}
-.cl-status {
-  padding: 3px 10px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-.cl-status.ok {
-  background: rgba(52, 199, 89, 0.18);
-  color: #6ee7a0;
-}
-.cl-status.warn {
-  background: rgba(255, 204, 0, 0.16);
-  color: #ffd75e;
-}
-.cl-card {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 14px;
-  border-radius: 12px;
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-}
-.cl-update {
-  border-color: rgba(250, 45, 72, 0.45);
-}
-.cl-form {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.cl-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-size: 12px;
-}
-input[type="email"],
-input[type="password"],
-input[type="url"],
-input[inputmode],
-select {
-  padding: 7px 10px;
-  border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(0, 0, 0, 0.3);
-  color: inherit;
-  font-size: 13px;
-}
-.cl-check {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  cursor: pointer;
-}
-.cl-check input {
-  margin-top: 2px;
-}
-.cl-check.disabled {
-  opacity: 0.5;
-}
-.cl-kv {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-}
-.cl-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-.cl-code {
-  flex: 1;
-  min-width: 0;
-  overflow-x: auto;
-  white-space: nowrap;
-  padding: 6px 8px;
-  border-radius: 6px;
-  background: rgba(0, 0, 0, 0.35);
-  font-size: 11px;
-}
-.cl-btn {
-  align-self: flex-start;
-  padding: 7px 14px;
-  border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.08);
-  color: inherit;
-  font-weight: 600;
-  font-size: 12px;
-  cursor: pointer;
-}
-.cl-btn:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-.cl-btn.primary {
-  background: #fa2d48;
-  border-color: #fa2d48;
-  color: #fff;
-}
-.cl-btn.danger {
-  border-color: rgba(255, 69, 58, 0.5);
-  color: #ff8a80;
-}
-.cl-warn {
-  color: #ffd75e;
-}
-.cl-err {
-  color: #ff8a80;
-}
-.cl-ok {
-  color: #6ee7a0;
-}
-</style>

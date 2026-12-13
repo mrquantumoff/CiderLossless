@@ -11,6 +11,8 @@ export interface PluginSettings {
   engineUrl: string;
   atmosMode: AtmosRoutingMode;
   showQualityBadge: boolean;
+  /** Bit depth / sample rate (e.g. "24/44.1") inside the quality badge. */
+  showFormatInfo: boolean;
   checkForUpdates: boolean;
 }
 
@@ -18,6 +20,7 @@ export const defaultSettings: PluginSettings = {
   engineUrl: "http://127.0.0.1:10769",
   atmosMode: "auto",
   showQualityBadge: true,
+  showFormatInfo: true,
   checkForUpdates: true,
 };
 

@@ -21,10 +21,28 @@ const CSS = `
   font-size: 9.5px; font-weight: 700; line-height: 16px; letter-spacing: 0.02em;
   color: var(--nowPlaying-textColor1, #fff); opacity: 0.9;
 }
+/* Lossless icon plus "24/44.1". */
+.${BADGE_CLASS}.has-format {
+  display: inline-flex !important; align-items: center; gap: 3px;
+  width: auto !important; padding: 0 6px 0 5px; border-radius: 999px !important;
+}
+.${BADGE_CLASS} .clossless-format {
+  font-size: 9.5px; font-weight: 700; line-height: 1; letter-spacing: 0.01em;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+  color: var(--nowPlaying-textColor1, currentColor); opacity: 0.85;
+}
+.${BADGE_CLASS}.is-hires .clossless-format { color: #ffcf4d; opacity: 1; }
 /* Cider's own quality badge would describe its muted stream; ours replaces it. */
 .badge-container.clossless-owns-quality > .quality-badge,
 .badge-container.clossless-owns-quality > .al-badge.clossless-native-quality { display: none !important; }
 `;
+
+/** "24/44.1" for lossless streams with known bit depth and sample rate, else null. */
+export function formatShort(bitDepth: number | null, sampleRateHz: number | null): string | null {
+  if (!bitDepth || !sampleRateHz) return null;
+  const khz = sampleRateHz / 1000;
+  return `${bitDepth}/${Number.isInteger(khz) ? khz : khz.toFixed(1)}`;
+}
 
 function scopeAttrs(el: Element | null): string[] {
   return el ? [...el.attributes].map((a) => a.name).filter((n) => n.startsWith("data-v-")) : [];
@@ -34,6 +52,7 @@ export class QualityBadge {
   private observer: MutationObserver | null = null;
   private tooltip: HTMLElement | null = null;
   private enabled = true;
+  private showFormat = true;
   private scheduled = false;
 
   constructor(private readonly onClick: () => void) {}
@@ -51,9 +70,16 @@ export class QualityBadge {
     this.render();
   }
 
-  setEnabled(enabled: boolean) {
+  setEnabled(enabled: boolean, showFormat = this.showFormat) {
     this.enabled = enabled;
+    this.showFormat = showFormat;
     this.render();
+  }
+
+  private formatText(): string | null {
+    const q = losslessState.quality;
+    if (!this.showFormat || (q.kind !== "lossless" && q.kind !== "hi-res")) return null;
+    return formatShort(q.bitDepth, q.sampleRateHz);
   }
 
   update() {
@@ -80,7 +106,7 @@ export class QualityBadge {
         badge?.remove();
         continue;
       }
-      const key = `${q.kind}|${q.label}`;
+      const key = `${q.kind}|${q.label}|${this.formatText() ?? ""}`;
       if (!badge || badge.dataset.key !== key) {
         badge?.remove();
         badge = this.createBadge(container);
@@ -128,6 +154,14 @@ export class QualityBadge {
       if (!siblingIcon) this.applyFallbackIconStyle(icon);
       badge.appendChild(icon);
       if (q.kind === "hi-res") badge.classList.add("is-hires");
+      const format = this.formatText();
+      if (format) {
+        const text = document.createElement("span");
+        text.className = "clossless-format";
+        text.textContent = format;
+        badge.classList.add("has-format");
+        badge.appendChild(text);
+      }
     }
 
     badge.addEventListener("click", (e) => {

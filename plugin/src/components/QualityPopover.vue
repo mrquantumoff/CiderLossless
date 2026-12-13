@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, onMounted, ref } from "vue";
+import { closeModalOf } from "../modal";
 import { formatBitrate, formatSampleRate, losslessState } from "../state";
 import { getPluginRuntime } from "../runtime";
 
@@ -34,94 +35,67 @@ const rows = computed(() =>
   ].filter((r): r is [string, string] => Boolean(r[1]))
 );
 
+const root = ref<HTMLElement | null>(null);
+const inModal = ref(false);
+onMounted(() => (inModal.value = !!root.value?.closest("dialog")));
+
 function openSettings() {
   getPluginRuntime()?.openSettings();
 }
 </script>
 
 <template>
-  <div class="clq">
-    <div class="clq-head">
-      <span class="clq-label" :class="q.kind">{{ q.label || "Not playing" }}</span>
-      <span v-if="q.isAppleDigitalMaster" class="clq-tag">Apple Digital Master</span>
+  <div ref="root" class="cl-ui st-scope" :class="{ 'cl-ui--modal': inModal }" style="width: 420px">
+    <header class="cl-head">
+      <div class="cl-head-text">
+        <div class="cl-title" :class="{ 'clq-hires': q.kind === 'hi-res' }">
+          {{ q.label || "Not playing" }}
+          <span v-if="q.isAppleDigitalMaster" class="st-badge">Apple Digital Master</span>
+        </div>
+        <div v-if="q.detail" class="cl-sub">{{ q.detail }}</div>
+      </div>
+      <button v-if="inModal" class="cl-close" aria-label="Close" title="Close" @click="closeModalOf(root)">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M5 5l14 14M19 5L5 19" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" />
+        </svg>
+      </button>
+    </header>
+
+    <div class="cl-body">
+      <div v-if="rows.length" class="st-group">
+        <div v-for="[k, v] in rows" :key="k" class="st-tile clq-row">
+          <div class="st-text"><div class="st-title">{{ k }}</div></div>
+          <span class="st-value clq-value">{{ v }}</span>
+        </div>
+      </div>
+
+      <p v-if="state.routing.reason" class="st-foot">{{ state.routing.reason }}</p>
+      <p v-if="state.update" class="st-foot clq-update">Cider Lossless {{ state.update.version }} is available.</p>
+
+      <div class="clq-actions">
+        <button class="cl-btn" @click="openSettings">Settings…</button>
+      </div>
     </div>
-    <p v-if="q.detail" class="clq-detail">{{ q.detail }}</p>
-
-    <dl class="clq-grid">
-      <template v-for="[k, v] in rows" :key="k">
-        <dt>{{ k }}</dt>
-        <dd>{{ v }}</dd>
-      </template>
-    </dl>
-
-    <p class="clq-note">{{ state.routing.reason }}</p>
-    <p v-if="state.update" class="clq-note clq-update">Cider Lossless {{ state.update.version }} is available.</p>
-
-    <button class="clq-btn" @click="openSettings">Cider Lossless settings…</button>
   </div>
 </template>
 
 <style scoped>
-.clq {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-width: 300px;
-  padding: 16px;
-  color: var(--textDefault, #f5f5f7);
-  font-size: 13px;
+.clq-hires {
+  color: #e8b64c;
 }
-.clq-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+.clq-row {
+  min-height: 40px;
 }
-.clq-label {
-  font-size: 17px;
-  font-weight: 700;
-}
-.clq-label.hi-res {
-  color: #ffcf4d;
-}
-.clq-tag {
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.1);
-  font-size: 11px;
-  font-weight: 600;
-}
-.clq-detail,
-.clq-note {
-  margin: 0;
-  opacity: 0.7;
-}
-.clq-update {
-  color: #ff8a9b;
-  opacity: 1;
-}
-.clq-grid {
-  display: grid;
-  grid-template-columns: auto 1fr;
-  gap: 6px 16px;
-  margin: 0;
-}
-dt {
-  opacity: 0.6;
-}
-dd {
-  margin: 0;
-  text-align: right;
+.clq-value {
+  color: var(--st-text);
   font-variant-numeric: tabular-nums;
 }
-.clq-btn {
-  align-self: flex-start;
-  padding: 7px 14px;
-  border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.08);
-  color: inherit;
-  font-weight: 600;
-  font-size: 12px;
-  cursor: pointer;
+.clq-update {
+  color: var(--st-accent);
+}
+.clq-actions {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 6px;
 }
 </style>

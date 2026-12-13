@@ -34,6 +34,6 @@ export function applyPluginSettings() {
   const cfg = usePluginConfig();
   if (!runtime) return;
   runtime.engine.setBaseUrl(cfg.engineUrl);
-  runtime.badge.setEnabled(cfg.showQualityBadge);
+  runtime.badge.setEnabled(cfg.showQualityBadge, cfg.showFormatInfo !== false);
   runtime.bridge.reevaluate();
 }
