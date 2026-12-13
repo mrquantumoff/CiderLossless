@@ -68,7 +68,6 @@ extern "C" {
     fn libvlc_media_player_set_time(mp: *mut LibVlcMediaPlayer, time_ms: i64);
     fn libvlc_media_player_get_length(mp: *mut LibVlcMediaPlayer) -> i64;
 
-    fn libvlc_audio_get_volume(mp: *mut LibVlcMediaPlayer) -> c_int;
     fn libvlc_audio_set_volume(mp: *mut LibVlcMediaPlayer, volume: c_int) -> c_int;
     fn libvlc_audio_get_mute(mp: *mut LibVlcMediaPlayer) -> c_int;
     fn libvlc_audio_set_mute(mp: *mut LibVlcMediaPlayer, mute: c_int);
@@ -150,7 +149,6 @@ pub struct VlcStatus {
     #[allow(dead_code)]
     pub length_ms: i64,
     pub state: &'static str,
-    pub volume: i32,
     pub muted: bool,
 }
 
@@ -260,7 +258,8 @@ impl VlcPlayer {
     }
 
     pub fn set_volume(&self, volume: i32) {
-        let clamped = volume.clamp(0, 150);
+        // libVLC allows up to 200% (+6 dB) for Sound Check boosts on quiet tracks.
+        let clamped = volume.clamp(0, 200);
         let mut inner = self.inner.lock().unwrap();
         inner.volume = clamped;
         unsafe { libvlc_audio_set_volume(inner.mp, clamped) };
@@ -286,12 +285,6 @@ impl VlcPlayer {
         };
         let pos = unsafe { libvlc_media_player_get_time(inner.mp) }.max(0);
         let len = unsafe { libvlc_media_player_get_length(inner.mp) }.max(0);
-        let vol = if raw_state == LIBVLC_PLAYING || raw_state == LIBVLC_PAUSED {
-            let live = unsafe { libvlc_audio_get_volume(inner.mp) };
-            if live >= 0 { live } else { inner.volume }
-        } else {
-            inner.volume
-        };
         let muted = if raw_state == LIBVLC_PLAYING || raw_state == LIBVLC_PAUSED {
             (unsafe { libvlc_audio_get_mute(inner.mp) }) == 1
         } else {
@@ -302,7 +295,6 @@ impl VlcPlayer {
             position_ms: pos,
             length_ms: len,
             state,
-            volume: vol,
             muted,
         }
     }

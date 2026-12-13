@@ -1,31 +1,42 @@
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tracing::info;
 
 use crate::apple::catalog::CatalogClient;
+use crate::cache;
 use crate::config::EngineConfig;
 use crate::drm::{DrmManager, DrmStatusSnapshot};
+use crate::libs::{FetchStatus, LibFetcher};
 use crate::playback::{PlayTrackRequest, PlaybackManager, PlaybackSnapshot};
+use crate::settings::{EngineSettings, SettingsError, SettingsPatch, SettingsStore};
+
+/// How long playback continues after the last Cider event stream closes. Covers a plugin
+/// reload; a Cider quit stops the music.
+const CLIENT_GONE_GRACE: Duration = Duration::from_secs(4);
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: EngineConfig,
+    pub settings: Arc<SettingsStore>,
     pub drm: Arc<DrmManager>,
+    pub libs: Arc<LibFetcher>,
     pub catalog: Arc<CatalogClient>,
     pub playback: Arc<PlaybackManager>,
+    pub clients: Arc<AtomicUsize>,
 }
 
 #[derive(Serialize)]
@@ -34,6 +45,8 @@ struct HealthResp {
     version: &'static str,
     drm: DrmStatusSnapshot,
     playback: PlaybackSnapshot,
+    libs_fetch: FetchStatus,
+    settings: EngineSettings,
 }
 
 #[derive(Serialize)]
@@ -46,8 +59,10 @@ fn err_json(status: StatusCode, msg: impl Into<String>) -> Response {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    // Cider's UI is served from a loopback port; refusing other origins keeps web pages from
+    // driving the engine (signing out, changing settings) from the user's browser.
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _| is_loopback_origin(origin)))
         .allow_methods(Any)
         .allow_headers(Any);
 
@@ -57,6 +72,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/drm/login", post(handle_drm_login))
         .route("/api/v1/drm/challenge", post(handle_drm_challenge))
         .route("/api/v1/drm/logout", post(handle_drm_logout))
+        .route("/api/v1/drm/fetch-libs", post(handle_fetch_libs))
+        .route("/api/v1/settings", get(handle_get_settings).put(handle_put_settings))
+        .route("/api/v1/cache", get(handle_cache_usage))
+        .route("/api/v1/cache/clear", post(handle_cache_clear))
         .route("/api/v1/track/{id}/info", get(handle_track_info))
         .route("/api/v1/playback/play", post(handle_play))
         .route("/api/v1/playback/pause", post(handle_pause))
@@ -65,10 +84,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/playback/seek", post(handle_seek))
         .route("/api/v1/playback/volume", post(handle_volume))
         .route("/api/v1/playback/mute", post(handle_mute))
+        .route("/api/v1/playback/normalization", put(handle_normalization))
         .route("/api/v1/playback/status", get(handle_playback_status))
         .route("/api/v1/events", get(handle_events))
         .layer(cors)
         .with_state(state)
+}
+
+fn is_loopback_origin(origin: &HeaderValue) -> bool {
+    let Ok(origin) = origin.to_str() else { return false };
+    let Ok(url) = url::Url::parse(origin) else { return false };
+    matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
 }
 
 async fn handle_health(State(state): State<AppState>) -> Json<HealthResp> {
@@ -77,7 +103,53 @@ async fn handle_health(State(state): State<AppState>) -> Json<HealthResp> {
         version: env!("CARGO_PKG_VERSION"),
         drm: state.drm.status(),
         playback: state.playback.snapshot(),
+        libs_fetch: state.libs.status(),
+        settings: state.settings.get(),
     })
+}
+
+async fn handle_fetch_libs(State(state): State<AppState>) -> Response {
+    if state.libs.start(Arc::clone(&state.drm)) {
+        (StatusCode::ACCEPTED, Json(state.libs.status())).into_response()
+    } else {
+        err_json(StatusCode::CONFLICT, "A FairPlay library download is already running")
+    }
+}
+
+async fn handle_get_settings(State(state): State<AppState>) -> Json<EngineSettings> {
+    Json(state.settings.get())
+}
+
+async fn handle_put_settings(State(state): State<AppState>, Json(patch): Json<SettingsPatch>) -> Response {
+    match state.settings.update(patch) {
+        Ok(s) => {
+            cache::enforce_cache_limit(&state.config.cache_dir, s.max_cache_bytes());
+            Json(s).into_response()
+        }
+        Err(e @ SettingsError::Invalid(_)) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Serialize)]
+struct CacheUsage {
+    tracks: usize,
+    bytes: u64,
+    max_bytes: u64,
+}
+
+fn cache_usage(state: &AppState) -> CacheUsage {
+    let (tracks, bytes) = cache::cache_usage(&state.config.cache_dir);
+    CacheUsage { tracks, bytes, max_bytes: state.settings.get().max_cache_bytes() }
+}
+
+async fn handle_cache_usage(State(state): State<AppState>) -> Json<CacheUsage> {
+    Json(cache_usage(&state))
+}
+
+async fn handle_cache_clear(State(state): State<AppState>) -> Json<CacheUsage> {
+    cache::clear_cache(&state.config.cache_dir);
+    Json(cache_usage(&state))
 }
 
 async fn handle_drm_status(State(state): State<AppState>) -> Json<DrmStatusSnapshot> {
@@ -146,8 +218,9 @@ async fn handle_track_info(
     Path(id): Path<String>,
     Query(q): Query<TrackInfoQuery>,
 ) -> Response {
-    let sf = q.storefront.as_deref().unwrap_or(&state.config.storefront);
-    let lang = q.language.as_deref().unwrap_or(&state.config.language);
+    let settings = state.settings.get();
+    let sf = q.storefront.as_deref().unwrap_or(&settings.storefront);
+    let lang = q.language.as_deref().unwrap_or(&settings.language);
     match state.catalog.fetch_song(sf, &id, lang, None).await {
         Ok(song) => {
             let has_lossless = song.has_lossless();
@@ -200,7 +273,8 @@ async fn handle_seek(State(state): State<AppState>, Json(req): Json<SeekReq>) ->
 
 #[derive(Deserialize)]
 struct VolumeReq {
-    volume: i32,
+    /// Cider's effective (post-curve) volume, 0.0–1.0.
+    volume: f64,
 }
 
 async fn handle_volume(State(state): State<AppState>, Json(req): Json<VolumeReq>) -> Json<PlaybackSnapshot> {
@@ -218,6 +292,17 @@ async fn handle_mute(State(state): State<AppState>, Json(req): Json<MuteReq>) ->
     Json(state.playback.snapshot())
 }
 
+#[derive(Deserialize)]
+struct NormalizationReq {
+    enabled: bool,
+    target_lufs: Option<f64>,
+}
+
+async fn handle_normalization(State(state): State<AppState>, Json(req): Json<NormalizationReq>) -> Json<PlaybackSnapshot> {
+    state.playback.set_normalization(req.enabled, req.target_lufs);
+    Json(state.playback.snapshot())
+}
+
 async fn handle_playback_status(State(state): State<AppState>) -> Json<PlaybackSnapshot> {
     Json(state.playback.snapshot())
 }
@@ -226,45 +311,76 @@ async fn handle_playback_status(State(state): State<AppState>) -> Json<PlaybackS
 struct CombinedEvent {
     drm: DrmStatusSnapshot,
     playback: PlaybackSnapshot,
+    libs_fetch: FetchStatus,
+}
+
+impl CombinedEvent {
+    fn now(state: &AppState) -> Self {
+        Self { drm: state.drm.status(), playback: state.playback.snapshot(), libs_fetch: state.libs.status() }
+    }
+
+    fn with_playback(state: &AppState, playback: PlaybackSnapshot) -> Self {
+        Self { drm: state.drm.status(), playback, libs_fetch: state.libs.status() }
+    }
+}
+
+/// Counts open event streams. When the last one closes (Cider quit), playback stops after a grace period.
+struct ClientGuard {
+    state: AppState,
+}
+
+impl ClientGuard {
+    fn new(state: AppState) -> Self {
+        state.clients.fetch_add(1, Ordering::SeqCst);
+        Self { state }
+    }
+}
+
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        if self.state.clients.fetch_sub(1, Ordering::SeqCst) != 1 {
+            return;
+        }
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(CLIENT_GONE_GRACE).await;
+            if state.clients.load(Ordering::SeqCst) == 0 && state.playback.snapshot().track_id.is_some() {
+                info!("Cider disconnected; stopping playback");
+                state.playback.stop();
+            }
+        });
+    }
 }
 
 async fn handle_events(
     State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let initial = CombinedEvent {
-        drm: state.drm.status(),
-        playback: state.playback.snapshot(),
-    };
-    let initial_stream = stream::once(async move {
-        let json = serde_json::to_string(&initial).unwrap_or_default();
-        Ok::<Event, Infallible>(Event::default().event("state").data(json))
-    });
+    fn event(payload: &CombinedEvent) -> Event {
+        Event::default().event("state").data(serde_json::to_string(payload).unwrap_or_default())
+    }
+
+    let guard = ClientGuard::new(state.clone());
+    let initial = event(&CombinedEvent::now(&state));
+    let initial_stream = stream::once(async move { Ok::<Event, Infallible>(initial) });
 
     let rx = state.playback.subscribe();
-    let drm_clone = Arc::clone(&state.drm);
+    let bcast_state = state.clone();
     let broadcast_stream = BroadcastStream::new(rx).filter_map(move |item| {
         let playback = item.ok()?;
-        let payload = CombinedEvent {
-            drm: drm_clone.status(),
-            playback,
-        };
-        let json = serde_json::to_string(&payload).ok()?;
-        Some(Ok::<Event, Infallible>(Event::default().event("state").data(json)))
+        Some(Ok::<Event, Infallible>(event(&CombinedEvent::with_playback(&bcast_state, playback))))
     });
 
-    // Periodic 1s tick so Cider UI sees live position + DRM auth challenge changes
+    // Periodic tick so Cider sees live position and DRM / download state changes.
     let tick_state = state.clone();
-    let tick_stream = tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(Duration::from_secs(1)))
-        .map(move |_| {
-            let payload = CombinedEvent {
-                drm: tick_state.drm.status(),
-                playback: tick_state.playback.snapshot(),
-            };
-            let json = serde_json::to_string(&payload).unwrap_or_default();
-            Ok::<Event, Infallible>(Event::default().event("state").data(json))
-        });
+    let tick_stream = tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(Duration::from_millis(500)))
+        .map(move |_| Ok::<Event, Infallible>(event(&CombinedEvent::now(&tick_state))));
 
-    let merged = initial_stream.chain(futures_util::stream::select(broadcast_stream, tick_stream));
+    let merged = initial_stream
+        .chain(futures_util::stream::select(broadcast_stream, tick_stream))
+        .map(move |ev| {
+            let _alive = &guard;
+            ev
+        });
 
     Sse::new(merged).keep_alive(KeepAlive::default())
 }
@@ -288,28 +404,59 @@ mod tests {
             drm_base_dir: tmp.join("drm"),
             lib64_dir: tmp.join("drm/rootfs/system/lib64"),
             linker_dir: tmp.join("linker"),
-            storefront: "us".into(),
-            language: "en-US".into(),
-            hi_res: true,
-            max_cache_bytes: 64 * 1024 * 1024,
         };
+        let settings = Arc::new(SettingsStore::load(tmp.join("settings.json"), EngineSettings::default()));
         let drm = DrmManager::new(cfg.drm_base_dir.clone(), cfg.lib64_dir.clone(), cfg.linker_dir.clone());
         let catalog = Arc::new(CatalogClient::new());
         let vlc = Arc::new(VlcPlayer::new().expect("libvlc available"));
-        let playback = PlaybackManager::new(cfg.clone(), Arc::clone(&catalog), Arc::clone(&drm), vlc);
+        let playback = PlaybackManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm), vlc);
+        let libs = LibFetcher::new(cfg.lib64_dir.clone());
 
         let app = build_router(AppState {
             config: cfg,
+            settings,
             drm,
+            libs,
             catalog,
             playback,
+            clients: Arc::new(AtomicUsize::new(0)),
         });
 
         let resp = app
+            .clone()
             .oneshot(Request::builder().uri("/api/v1/health").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+
+        // Cider's loopback origin is allowed; an arbitrary website is not.
+        let cors = |origin: &'static str| {
+            let app = app.clone();
+            async move {
+                app.oneshot(Request::builder().uri("/api/v1/health").header("origin", origin).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .cloned()
+            }
+        };
+        assert!(cors("http://127.0.0.1:10767").await.is_some());
+        assert!(cors("https://evil.example").await.is_none());
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"hi_res":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!SettingsStore::load(tmp.join("settings.json"), EngineSettings::default()).get().hi_res);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

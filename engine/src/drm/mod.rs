@@ -137,6 +137,17 @@ impl DrmManager {
             && self.lib64_dir.join("libstoreservicescore.so").exists()
     }
 
+    /// Re-checks the FairPlay libraries after they were downloaded at runtime.
+    pub fn refresh_libs(&self) {
+        if !self.libs_present() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if inner.state == DrmState::MissingLibs {
+            inner.state = DrmState::SignedOut;
+        }
+    }
+
     pub fn has_saved_session(&self) -> bool {
         // Apple's Android FairPlay library persists session state under base_dir/mpl_db or base_dir/adi
         self.base_dir.join("mpl_db").exists()

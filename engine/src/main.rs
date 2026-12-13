@@ -1,14 +1,19 @@
 mod alac;
 mod apple;
 mod cache;
+mod clock;
 mod config;
 mod drm;
+mod libs;
+mod loudness;
 mod playback;
 mod server;
+mod settings;
 mod vlc;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
 use clap::Parser;
@@ -18,6 +23,8 @@ use tracing_subscriber::EnvFilter;
 use crate::apple::catalog::CatalogClient;
 use crate::config::EngineConfig;
 use crate::drm::DrmManager;
+use crate::libs::LibFetcher;
+use crate::settings::{EngineSettings, SettingsStore};
 use crate::playback::PlaybackManager;
 use crate::server::{build_router, AppState};
 use crate::vlc::VlcPlayer;
@@ -33,17 +40,13 @@ struct Cli {
     #[arg(long, default_value_t = 10769, env = "CIDER_LOSSLESS_PORT")]
     port: u16,
 
-    /// Default Apple Music storefront (e.g. us, gb, jp)
+    /// Initial storefront (e.g. us, gb, jp); later changed from Cider's settings
     #[arg(long, default_value = "us", env = "CIDER_LOSSLESS_STOREFRONT")]
     storefront: String,
 
-    /// Default Apple Music catalog language
+    /// Initial catalog language
     #[arg(long, default_value = "en-US", env = "CIDER_LOSSLESS_LANG")]
     language: String,
-
-    /// Enable Hi-Res Lossless (up to 24-bit / 192 kHz) by default
-    #[arg(long, default_value_t = true, env = "CIDER_LOSSLESS_HIRES")]
-    hi_res: bool,
 
     /// Override path to hybris-linker directory (containing q.so)
     #[arg(long, env = "CIDER_LOSSLESS_LINKER_DIR")]
@@ -66,13 +69,14 @@ async fn main() -> anyhow::Result<()> {
     let cfg = EngineConfig::resolve(
         cli.bind,
         cli.port,
-        cli.storefront,
-        cli.language,
-        cli.hi_res,
         cli.linker_dir,
         cli.lib64_dir,
     );
     cfg.ensure_dirs()?;
+    let settings = Arc::new(SettingsStore::load(
+        cfg.settings_path(),
+        EngineSettings { storefront: cli.storefront, language: cli.language, ..EngineSettings::default() },
+    ));
 
     info!(
         port = cfg.port,
@@ -100,19 +104,22 @@ async fn main() -> anyhow::Result<()> {
     } else if !drm.libs_present() {
         warn!(
             lib64_dir = %cfg.lib64_dir.display(),
-            "Android FairPlay libraries not found yet — run scripts/fetch-fairplay-libs.sh"
+            "Android FairPlay libraries not found yet — download them from Cider's plugin settings"
         );
     }
 
     let catalog = Arc::new(CatalogClient::new());
     let vlc = Arc::new(VlcPlayer::new()?);
-    let playback = PlaybackManager::new(cfg.clone(), Arc::clone(&catalog), Arc::clone(&drm), vlc);
+    let playback = PlaybackManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm), vlc);
 
     let state = AppState {
         config: cfg.clone(),
+        settings,
+        libs: LibFetcher::new(cfg.lib64_dir.clone()),
         drm,
         catalog,
         playback: Arc::clone(&playback),
+        clients: Arc::new(AtomicUsize::new(0)),
     };
 
     let app = build_router(state);

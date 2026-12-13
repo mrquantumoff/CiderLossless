@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -10,7 +12,10 @@ use crate::alac::mp4::{decrypt_and_patch_fragment, read_and_transform_init, read
 use crate::apple::catalog::CatalogClient;
 use crate::apple::hls::{CbcsMediaPlaylist, MasterPlaylist};
 use crate::cache::{enforce_cache_limit, ProgressiveStream};
+use crate::clock::SmoothClock;
 use crate::config::EngineConfig;
+use crate::loudness;
+use crate::settings::SettingsStore;
 use crate::drm::{DrmManager, FairPlayKeySession};
 use crate::vlc::VlcPlayer;
 
@@ -37,10 +42,59 @@ pub struct PlaybackSnapshot {
     pub artwork_url: Option<String>,
     pub duration_ms: u64,
     pub position_ms: i64,
-    pub volume: i32,
+    /// Cider's effective volume, 0.0–1.0.
+    pub volume: f64,
     pub muted: bool,
     pub format: Option<AudioFormatInfo>,
     pub error: Option<String>,
+    pub normalization: NormalizationInfo,
+    /// Unix time in ms when `position_ms` was sampled, so clients can extrapolate the clock.
+    pub sampled_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NormalizationInfo {
+    pub enabled: bool,
+    pub target_lufs: f64,
+    /// Gain applied to the current track; `None` until its Sound Check tag is read, or if it has none.
+    pub gain_db: Option<f64>,
+}
+
+/// Cider's effective volume and the Sound Check gain combine into the libVLC volume.
+struct AudioLevel {
+    /// Cider's MusicKit volume (after its volume curve), 0.0–1.0.
+    volume: f64,
+    normalization: bool,
+    target_lufs: f64,
+    /// The track's own Sound Check gain, before retargeting.
+    track_original_gain_db: Option<f64>,
+}
+
+impl AudioLevel {
+    fn applied_gain_db(&self) -> Option<f64> {
+        self.track_original_gain_db
+            .filter(|_| self.normalization)
+            .map(|g| loudness::normalization_gain_db(g, self.target_lufs))
+    }
+
+    /// Linear amplitude to apply: Cider's volume times the Sound Check gain.
+    fn amplitude(&self) -> f64 {
+        self.volume * self.applied_gain_db().map(loudness::db_to_linear).unwrap_or(1.0)
+    }
+
+    /// libVLC volume is not linear: VLC maps it to amplitude as `(v/100)^3` (its software
+    /// mixer and the PulseAudio/PipeWire output both use the cubic scale), so take the cube root.
+    fn vlc_volume(&self) -> i32 {
+        (self.amplitude().max(0.0).cbrt() * 100.0).round() as i32
+    }
+
+    fn info(&self) -> NormalizationInfo {
+        NormalizationInfo { enabled: self.normalization, target_lufs: self.target_lufs, gain_db: self.applied_gain_db() }
+    }
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 impl Default for PlaybackSnapshot {
@@ -54,10 +108,12 @@ impl Default for PlaybackSnapshot {
             artwork_url: None,
             duration_ms: 0,
             position_ms: 0,
-            volume: 100,
+            volume: 1.0,
             muted: false,
             format: None,
             error: None,
+            normalization: NormalizationInfo { enabled: false, target_lufs: loudness::DEFAULT_TARGET_LUFS, gain_db: None },
+            sampled_at_ms: 0,
         }
     }
 }
@@ -78,6 +134,10 @@ struct ActiveJob {
 
 pub struct PlaybackManager {
     config: EngineConfig,
+    settings: Arc<SettingsStore>,
+    level: Mutex<AudioLevel>,
+    loudness_cache: Mutex<HashMap<String, Option<f64>>>,
+    clock: Mutex<SmoothClock>,
     catalog: Arc<CatalogClient>,
     drm: Arc<DrmManager>,
     vlc: Arc<VlcPlayer>,
@@ -90,13 +150,23 @@ pub struct PlaybackManager {
 impl PlaybackManager {
     pub fn new(
         config: EngineConfig,
+        settings: Arc<SettingsStore>,
         catalog: Arc<CatalogClient>,
         drm: Arc<DrmManager>,
         vlc: Arc<VlcPlayer>,
     ) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(64);
-        Arc::new(Self {
+        let mgr = Arc::new(Self {
             config,
+            settings,
+            level: Mutex::new(AudioLevel {
+                volume: 1.0,
+                normalization: false,
+                target_lufs: loudness::DEFAULT_TARGET_LUFS,
+                track_original_gain_db: None,
+            }),
+            loudness_cache: Mutex::new(HashMap::new()),
+            clock: Mutex::new(SmoothClock::new()),
             catalog,
             drm,
             vlc,
@@ -104,7 +174,24 @@ impl PlaybackManager {
             active_job: Mutex::new(None),
             snapshot: Mutex::new(PlaybackSnapshot::default()),
             events_tx,
-        })
+        });
+        Self::spawn_clock(Arc::downgrade(&mgr));
+        mgr
+    }
+
+    /// Polls libVLC every 10 ms to feed the smooth clock; exits with the manager.
+    fn spawn_clock(weak: std::sync::Weak<Self>) {
+        std::thread::Builder::new()
+            .name("vlc-clock".into())
+            .spawn(move || {
+                while let Some(mgr) = weak.upgrade() {
+                    let st = mgr.vlc.status();
+                    mgr.clock.lock().unwrap().observe(st.position_ms, st.state == "playing", std::time::Instant::now());
+                    drop(mgr);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            })
+            .expect("spawn clock thread");
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<PlaybackSnapshot> {
@@ -114,9 +201,14 @@ impl PlaybackManager {
     pub fn snapshot(&self) -> PlaybackSnapshot {
         let vlc_st = self.vlc.status();
         let mut snap = self.snapshot.lock().unwrap().clone();
-        snap.position_ms = vlc_st.position_ms;
-        snap.volume = vlc_st.volume;
+        snap.position_ms = self.clock.lock().unwrap().now_ms(std::time::Instant::now()).round() as i64;
+        snap.sampled_at_ms = unix_ms();
         snap.muted = vlc_st.muted;
+        {
+            let level = self.level.lock().unwrap();
+            snap.volume = level.volume;
+            snap.normalization = level.info();
+        }
         if snap.track_id.is_some() && snap.error.is_none() {
             // Preserve "loading" while VLC is still starting up
             if !(snap.state == "loading" && vlc_st.state == "idle") {
@@ -143,9 +235,10 @@ impl PlaybackManager {
         }
         self.vlc.stop();
 
-        let storefront = req.storefront.as_deref().unwrap_or(&self.config.storefront);
-        let language = req.language.as_deref().unwrap_or(&self.config.language);
-        let hi_res = req.hi_res.unwrap_or(self.config.hi_res);
+        let settings = self.settings.get();
+        let storefront = req.storefront.as_deref().unwrap_or(&settings.storefront);
+        let language = req.language.as_deref().unwrap_or(&settings.language);
+        let hi_res = req.hi_res.unwrap_or(settings.hi_res);
 
         {
             let mut snap = self.snapshot.lock().unwrap();
@@ -162,6 +255,8 @@ impl PlaybackManager {
             .catalog
             .fetch_song(storefront, &req.track_id, language, req.developer_token.as_deref())
             .await?;
+
+        self.load_track_loudness(gen, &req.track_id, song.preview_url.clone());
 
         let enhanced_hls = song
             .enhanced_hls
@@ -275,7 +370,7 @@ impl PlaybackManager {
         let track_id = req.track_id.clone();
         let duration_ms = song.duration_ms;
         let cache_dir = self.config.cache_dir.clone();
-        let max_cache = self.config.max_cache_bytes;
+        let max_cache = settings.max_cache_bytes();
 
         tokio::task::spawn_blocking(move || {
             let result = run_cbcs_decrypt_loop(
@@ -345,9 +440,63 @@ impl PlaybackManager {
         self.emit();
     }
 
-    pub fn set_volume(&self, vol: i32) {
-        self.vlc.set_volume(vol);
+    pub fn set_volume(&self, volume: f64) {
+        self.level.lock().unwrap().volume = if volume.is_finite() { volume.clamp(0.0, 1.0) } else { 1.0 };
+        self.apply_level();
         self.emit();
+    }
+
+    pub fn set_normalization(&self, enabled: bool, target_lufs: Option<f64>) {
+        {
+            let mut level = self.level.lock().unwrap();
+            level.normalization = enabled;
+            if let Some(t) = target_lufs.filter(|t| t.is_finite()) {
+                level.target_lufs = t.clamp(-40.0, 0.0);
+            }
+        }
+        self.apply_level();
+        self.emit();
+    }
+
+    fn apply_level(&self) {
+        let vol = self.level.lock().unwrap().vlc_volume();
+        self.vlc.set_volume(vol);
+    }
+
+    /// Reads the track's Sound Check gain from its preview (cached per track) and applies it
+    /// once known, unless another track started meanwhile.
+    fn load_track_loudness(self: &Arc<Self>, gen: u64, track_id: &str, preview_url: Option<String>) {
+        let cached = self.loudness_cache.lock().unwrap().get(track_id).copied();
+        self.level.lock().unwrap().track_original_gain_db = cached.flatten();
+        self.apply_level();
+        if cached.is_some() {
+            return;
+        }
+        let Some(url) = preview_url else {
+            self.loudness_cache.lock().unwrap().insert(track_id.to_string(), None);
+            return;
+        };
+        let mgr = Arc::clone(self);
+        let track_id = track_id.to_string();
+        tokio::spawn(async move {
+            let gain = match mgr.catalog.http().get(&url).send().await.and_then(|r| r.error_for_status()) {
+                Ok(resp) => match resp.bytes().await {
+                    Ok(body) => loudness::find_itunnorm(&body).and_then(|n| loudness::soundcheck_original_gain_db(&n)),
+                    Err(_) => None,
+                },
+                Err(e) => {
+                    warn!(track = %track_id, error = %e, "Could not fetch preview for Sound Check");
+                    return;
+                }
+            };
+            mgr.loudness_cache.lock().unwrap().insert(track_id.clone(), gain);
+            if mgr.gen_counter.load(Ordering::SeqCst) == gen {
+                info!(track = %track_id, original_gain_db = ?gain, "Sound Check gain");
+                mgr.level.lock().unwrap().track_original_gain_db = gain;
+                mgr.apply_level();
+                mgr.emit();
+            }
+        });
     }
 
     pub fn set_mute(&self, muted: bool) {
@@ -548,5 +697,33 @@ impl Read for ChannelReader {
         out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
         self.pos += n;
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn level(volume: f64, original_gain_db: Option<f64>) -> AudioLevel {
+        AudioLevel { volume, normalization: true, target_lufs: -9.0, track_original_gain_db: original_gain_db }
+    }
+
+    /// The amplitude libVLC actually applies for a given volume.
+    fn vlc_amplitude(vol: i32) -> f64 {
+        (vol as f64 / 100.0).powi(3)
+    }
+
+    #[test]
+    fn vlc_volume_matches_requested_amplitude() {
+        assert_eq!(level(1.0, None).vlc_volume(), 100);
+        // -10.66 dB Sound Check retargeted to -9 LUFS is -3.66 dB, not -11 dB.
+        let l = level(1.0, Some(-10.66));
+        let want_db = 20.0 * l.amplitude().log10();
+        let got_db = 20.0 * vlc_amplitude(l.vlc_volume()).log10();
+        assert!((want_db - -3.66).abs() < 1e-6);
+        assert!((got_db - want_db).abs() < 0.15, "got {got_db} dB, want {want_db} dB");
+        // Cider's post-curve volume is a linear amplitude too.
+        let l = level(0.35934, None);
+        assert!((vlc_amplitude(l.vlc_volume()) - 0.35934).abs() < 0.01);
     }
 }

@@ -208,6 +208,29 @@ impl StreamReader {
     }
 }
 
+fn cached_tracks(cache_dir: &Path) -> Vec<(PathBuf, u64)> {
+    std::fs::read_dir(cache_dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("m4a"))
+        .filter_map(|e| Some((e.path(), e.metadata().ok()?.len())))
+        .collect()
+}
+
+/// Number of completed tracks in the cache and their total size in bytes.
+pub fn cache_usage(cache_dir: &Path) -> (usize, u64) {
+    let files = cached_tracks(cache_dir);
+    (files.len(), files.iter().map(|(_, sz)| sz).sum())
+}
+
+/// Deletes every completed track. A track that is playing keeps its open file handle.
+pub fn clear_cache(cache_dir: &Path) {
+    for (path, _) in cached_tracks(cache_dir) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Evicts oldest `.m4a` cache files if the cache directory exceeds `max_bytes`.
 pub fn enforce_cache_limit(cache_dir: &Path, max_bytes: u64) {
     let Ok(entries) = std::fs::read_dir(cache_dir) else {

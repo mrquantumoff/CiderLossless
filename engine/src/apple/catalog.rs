@@ -33,6 +33,8 @@ pub struct SongInfo {
     pub enhanced_hls: Option<String>,
     pub artwork_url: Option<String>,
     pub is_apple_digital_master: bool,
+    /// AAC preview; carries the iTunNORM Sound Check tag Cider normalizes with.
+    pub preview_url: Option<String>,
 }
 
 impl SongInfo {
@@ -81,6 +83,14 @@ struct ApiSongAttributes {
     extended_asset_urls: Option<ApiExtendedAssetUrls>,
     #[serde(default)]
     artwork: Option<ApiArtwork>,
+    #[serde(default)]
+    previews: Vec<ApiPreview>,
+}
+
+#[derive(Deserialize)]
+struct ApiPreview {
+    #[serde(default)]
+    url: String,
 }
 
 #[derive(Deserialize)]
@@ -236,6 +246,7 @@ impl CatalogClient {
             enhanced_hls,
             artwork_url,
             is_apple_digital_master: attr.is_apple_digital_master,
+            preview_url: attr.previews.into_iter().map(|p| p.url).find(|u| !u.is_empty()),
         })
     }
 }

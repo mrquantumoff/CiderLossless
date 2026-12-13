@@ -11,19 +11,12 @@ pub struct EngineConfig {
     pub drm_base_dir: PathBuf,
     pub lib64_dir: PathBuf,
     pub linker_dir: PathBuf,
-    pub storefront: String,
-    pub language: String,
-    pub hi_res: bool,
-    pub max_cache_bytes: u64,
 }
 
 impl EngineConfig {
     pub fn resolve(
         bind_addr: String,
         port: u16,
-        storefront: String,
-        language: String,
-        hi_res: bool,
         linker_dir: Option<PathBuf>,
         lib64_dir: Option<PathBuf>,
     ) -> Self {
@@ -69,10 +62,6 @@ impl EngineConfig {
             drm_base_dir,
             lib64_dir,
             linker_dir,
-            storefront,
-            language,
-            hi_res,
-            max_cache_bytes: 2 * 1024 * 1024 * 1024, // 2 GiB ALAC disk cache
         }
     }
 
@@ -81,6 +70,10 @@ impl EngineConfig {
         std::fs::create_dir_all(&self.cache_dir)?;
         std::fs::create_dir_all(&self.drm_base_dir)?;
         Ok(())
+    }
+
+    pub fn settings_path(&self) -> PathBuf {
+        self.config_dir.join("settings.json")
     }
 
     pub fn fairplay_libs_present(&self) -> bool {
