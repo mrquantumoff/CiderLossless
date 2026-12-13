@@ -8,6 +8,7 @@ const RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/Catalog lookup failed:.*status 404/i, "Apple Music no longer has this song, or it is not available in your region."],
   [/Library track lookup failed:.*status 404/i, "This library song isn't in the Apple Music catalog (uploaded or removed)."],
   [/status 40[13]|user token/i, "Apple Music sign-in expired. Sign in again and retry."],
+  [/FairPlay key context/i, "Apple rejected the decryption key. Retry it."],
   [/FairPlay DRM is not ready/i, "Playback engine isn't signed in yet. Sign in, then retry."],
   [/HLS master playlist|Variant selection/i, "Apple Music has no lossless stream for this song."],
   [/error sending request|timed out|connection (reset|refused|closed)|dns error|network/i, "Network error. Check your connection and retry."],

@@ -318,6 +318,23 @@ dialog.clossless-modal::backdrop {
 }
 .cl-ui .cl-dl-item {
   align-items: center;
+  height: auto;
+  min-height: 56px;
+  padding-block: 10px;
+}
+.cl-ui .cl-dl-item > .st-text {
+  flex: 1;
+  min-width: 0;
+}
+.cl-ui .cl-dl-item .st-desc {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+/* The full engine error is in the tooltip; one line is enough here. */
+.cl-ui .cl-dl-item .cl-error-raw {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .cl-ui .cl-dl-item-title {
   display: flex;
