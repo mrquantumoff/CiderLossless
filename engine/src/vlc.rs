@@ -56,6 +56,7 @@ extern "C" {
         opaque: *mut c_void,
     ) -> *mut LibVlcMedia;
     fn libvlc_media_release(media: *mut LibVlcMedia);
+    fn libvlc_media_new_path(instance: *mut LibVlcInstance, path: *const c_char) -> *mut LibVlcMedia;
 
     fn libvlc_media_player_new(instance: *mut LibVlcInstance) -> *mut LibVlcMediaPlayer;
     fn libvlc_media_player_release(mp: *mut LibVlcMediaPlayer);
@@ -225,6 +226,32 @@ impl VlcPlayer {
             return Err(VlcError::PlayFailed(ret));
         }
 
+        if let Some(ms) = start_ms.filter(|&m| m > 0) {
+            unsafe { libvlc_media_player_set_time(inner.mp, ms) };
+        }
+        Ok(())
+    }
+
+    /// Plays a local audio file (downloaded FLAC/WAV).
+    pub fn load_file(&self, path: &std::path::Path, start_ms: Option<i64>) -> Result<(), VlcError> {
+        let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes()).map_err(|_| VlcError::MediaFailed)?;
+        let mut inner = self.inner.lock().unwrap();
+        Self::detach_locked(&mut inner);
+        let media = unsafe { libvlc_media_new_path(inner.inst, c_path.as_ptr()) };
+        if media.is_null() {
+            return Err(VlcError::MediaFailed);
+        }
+        unsafe {
+            libvlc_media_player_set_media(inner.mp, media);
+            libvlc_media_release(media);
+            libvlc_audio_set_volume(inner.mp, inner.volume);
+            libvlc_audio_set_mute(inner.mp, if inner.muted { 1 } else { 0 });
+        }
+        let ret = unsafe { libvlc_media_player_play(inner.mp) };
+        if ret != 0 {
+            Self::detach_locked(&mut inner);
+            return Err(VlcError::PlayFailed(ret));
+        }
         if let Some(ms) = start_ms.filter(|&m| m > 0) {
             unsafe { libvlc_media_player_set_time(inner.mp, ms) };
         }

@@ -21,6 +21,7 @@ use crate::apple::library::{
 use crate::apple::lyrics::fetch_track_lyrics;
 use crate::config::EngineConfig;
 use crate::drm::{DrmError, DrmManager, FairPlayKeySession};
+use crate::download_index::{scan_untracked, DownloadIndex, IndexEntry};
 use crate::settings::{DownloadFormat, EngineSettings, SettingsStore, MAX_PARALLEL_DOWNLOADS};
 use crate::transcode::{transcode_m4a_to_output, TrackMetadata};
 
@@ -294,6 +295,9 @@ pub struct DownloadManager {
     notify: Notify,
     events_tx: broadcast::Sender<DownloadSummary>,
     artwork_cache: Mutex<ArtworkCache>,
+    index: Arc<DownloadIndex>,
+    /// Untracked files the index scan could not match, so later scans skip them.
+    unmatched_paths: Mutex<HashSet<String>>,
 }
 
 impl DownloadManager {
@@ -315,6 +319,7 @@ impl DownloadManager {
             .expect("reqwest streaming client");
 
         let (events_tx, _) = broadcast::channel(64);
+        let index = Arc::new(DownloadIndex::load(config.config_dir.join("downloads-index.json")));
         let mgr = Arc::new(Self {
             config,
             settings,
@@ -334,10 +339,13 @@ impl DownloadManager {
             notify: Notify::new(),
             events_tx,
             artwork_cache: Mutex::new(ArtworkCache::new()),
+            index,
+            unmatched_paths: Mutex::new(HashSet::new()),
         });
 
         if spawn_worker {
             Self::spawn_worker_loop(Arc::clone(&mgr));
+            Self::spawn_index_scan(Arc::clone(&mgr));
         }
         mgr
     }
@@ -803,9 +811,11 @@ impl DownloadManager {
     }
 
     /// Wakes the dispatcher, e.g. after the parallel-downloads setting changes.
-    pub fn wake(&self) {
+    pub fn wake(self: &Arc<Self>) {
         self.notify.notify_one();
         self.emit();
+        // The download folder may have changed.
+        Self::spawn_index_scan(Arc::clone(self));
     }
 
     /// Statuses of the newest job for each requested ID (catalog or library `i.…` ID).
@@ -820,15 +830,124 @@ impl DownloadManager {
                 }
             }
         }
-        found
+        let mut items: Vec<DownloadLookupItem> = found
             .into_iter()
+            .filter(|(id, job)| {
+                // A failed or cancelled retry must not hide a copy that is already on disk.
+                job.snap.status.is_pending_or_active()
+                    || matches!(job.snap.status, DownloadItemStatus::Completed | DownloadItemStatus::Skipped)
+                    || self.index.get(id).is_none()
+            })
             .map(|(id, job)| DownloadLookupItem {
                 id: id.to_string(),
                 job_id: job.snap.id.clone(),
                 status: job.snap.status,
                 progress_pct: job.snap.progress_pct,
             })
-            .collect()
+            .collect();
+        drop(st);
+        let answered: HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
+        for id in ids.iter().filter(|id| !answered.contains(id.as_str())) {
+            if self.index.get(id).is_some() {
+                items.push(DownloadLookupItem {
+                    id: id.clone(),
+                    job_id: String::new(),
+                    status: DownloadItemStatus::Completed,
+                    progress_pct: 100,
+                });
+            }
+        }
+        items
+    }
+
+    pub fn index(&self) -> Arc<DownloadIndex> {
+        Arc::clone(&self.index)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_in_index(
+        &self,
+        job: &DownloadJob,
+        catalog_id: &str,
+        song: &SongInfo,
+        path: &Path,
+        format: DownloadFormat,
+        sample_rate: u32,
+        bit_depth: u32,
+    ) {
+        self.index.record(
+            catalog_id,
+            Some(job.snap.source_id.as_str()),
+            IndexEntry {
+                path: path.to_string_lossy().into_owned(),
+                format: format.extension().to_uppercase(),
+                sample_rate,
+                bit_depth,
+                title: Some(song.name.clone()),
+                artist: Some(song.artist_name.clone()),
+                album: Some(song.album_name.clone()),
+                isrc: song.isrc.clone(),
+                aliases: Vec::new(),
+            },
+        );
+    }
+
+    /// Adds files in the download folder that the index does not know: by their
+    /// `APPLE_MUSIC_ID` tag, or by ISRC through the catalog for files saved before that tag.
+    fn spawn_index_scan(mgr: Arc<Self>) {
+        tokio::spawn(async move {
+            let dir = mgr.settings.get().resolved_download_dir();
+            let mut known = mgr.index.known_paths();
+            known.extend(mgr.unmatched_paths.lock().unwrap().iter().cloned());
+            let scanned = match tokio::task::spawn_blocking(move || scan_untracked(&dir, &known)).await {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            if scanned.is_empty() {
+                return;
+            }
+            let mut by_isrc: HashMap<String, Vec<IndexEntry>> = HashMap::new();
+            let mut unmatched = Vec::new();
+            for file in scanned {
+                match (file.apple_id, file.entry.isrc.clone()) {
+                    (Some(id), _) => mgr.index.record(&id, None, file.entry),
+                    (None, Some(isrc)) => by_isrc.entry(isrc).or_default().push(file.entry),
+                    (None, None) => unmatched.push(file.entry.path),
+                }
+            }
+            let storefront = mgr
+                .drm
+                .storefront_id()
+                .or_else(|| valid_storefront(&mgr.settings.get().storefront))
+                .unwrap_or_else(|| "us".into());
+            let isrcs: Vec<String> = by_isrc.keys().cloned().collect();
+            let mut matched_isrcs = HashSet::new();
+            for chunk in isrcs.chunks(25) {
+                match mgr.catalog.song_ids_by_isrc(&storefront, chunk).await {
+                    Ok(pairs) => {
+                        for (isrc, id) in pairs {
+                            if let Some(entries) = by_isrc.get(&isrc) {
+                                // Several files can share an ISRC; any of them plays the song.
+                                mgr.index.record(&id, None, entries[0].clone());
+                                matched_isrcs.insert(isrc);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "ISRC lookup for existing downloads failed");
+                        return; // retried on the next scan
+                    }
+                }
+            }
+            for (isrc, entries) in by_isrc {
+                if !matched_isrcs.contains(&isrc) {
+                    unmatched.extend(entries.into_iter().map(|e| e.path));
+                }
+            }
+            mgr.unmatched_paths.lock().unwrap().extend(unmatched);
+            info!(entries = mgr.index.known_paths().len(), "Download index updated from download folder");
+            mgr.emit();
+        });
     }
 
     /// One dispatcher fills up to `max_parallel_downloads` slots; each job runs in its own task
@@ -1027,6 +1146,7 @@ impl DownloadManager {
                 )
                 .await
             };
+            self.record_in_index(&job, &track_id, &song, &out_paths.audio_path, format, variant.sample_rate, variant.bit_depth);
             self.update_job(job_id, |snap| {
                 snap.status = DownloadItemStatus::Skipped;
                 snap.stage = Some("Already downloaded".into());
@@ -1155,6 +1275,7 @@ impl DownloadManager {
             record_label: song.record_label.clone(),
             lyrics: embedded_lyrics,
             artwork,
+            apple_id: Some(track_id.clone()),
         };
 
         // 6. Transcode + tag (if cached M4A failed to decode, re-download fresh once)
@@ -1285,6 +1406,15 @@ impl DownloadManager {
             "Downloaded lossless track"
         );
 
+        self.record_in_index(
+            &job,
+            &track_id,
+            &song,
+            &out_paths.audio_path,
+            format,
+            transcode_info.sample_rate,
+            transcode_info.bit_depth,
+        );
         self.update_job(job_id, |snap| {
             snap.status = DownloadItemStatus::Completed;
             snap.stage = Some("Done".into());

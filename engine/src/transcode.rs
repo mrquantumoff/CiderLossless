@@ -42,6 +42,8 @@ pub struct TrackMetadata {
     pub record_label: Option<String>,
     pub lyrics: Option<String>,
     pub artwork: Option<(Vec<u8>, String)>,
+    /// Catalog song ID, written as `APPLE_MUSIC_ID` so the download index can find the file.
+    pub apple_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -651,6 +653,14 @@ fn populate_common_tags(tag: &mut Tag, meta: &TrackMetadata, full_metadata: bool
             tag.insert_text(ItemKey::Lyrics, lyrics.clone());
         }
     }
+    if let Some(ref id) = meta.apple_id {
+        if tag.tag_type() == TagType::VorbisComments && !id.trim().is_empty() {
+            tag.push_unchecked(TagItem::new(
+                ItemKey::Unknown(crate::download_index::APPLE_MUSIC_ID_TAG.into()),
+                ItemValue::Text(id.trim().to_string()),
+            ));
+        }
+    }
 }
 
 /// Decodes a decrypted ALAC `.m4a` file and encodes + tags it into `out_part_path` as FLAC or WAV.
@@ -799,6 +809,7 @@ mod tests {
             record_label: Some("Test Records".into()),
             lyrics: Some("[00:01.00]Hello lossless\n".into()),
             artwork: Some((png, "image/png".into())),
+            apple_id: Some("1440857781".into()),
         }
     }
 
@@ -849,6 +860,10 @@ mod tests {
                 assert_eq!(tag.get_string(&ItemKey::TrackArtist), Some("Test Artist"));
                 assert_eq!(tag.get_string(&ItemKey::AlbumArtist), Some("Test Album Artist"));
                 assert_eq!(tag.get_string(&ItemKey::Lyrics), Some("[00:01.00]Hello lossless\n"));
+                let scanned = crate::download_index::scan_untracked(path.parent().unwrap(), &Default::default());
+                let found = scanned.iter().find(|f| f.entry.path == path.to_string_lossy()).unwrap();
+                assert_eq!(found.apple_id.as_deref(), Some("1440857781"));
+                assert_eq!(found.entry.isrc.as_deref(), Some("USRC00000001"));
                 assert_eq!(tag.pictures().len(), 1);
             }
 

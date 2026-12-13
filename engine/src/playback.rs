@@ -18,6 +18,7 @@ use crate::loudness;
 use crate::settings::SettingsStore;
 use crate::drm::{DrmManager, FairPlayKeySession};
 use crate::vlc::VlcPlayer;
+use crate::download_index::{DownloadIndex, IndexEntry};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioFormatInfo {
@@ -30,6 +31,9 @@ pub struct AudioFormatInfo {
     pub is_hi_res: bool,
     pub is_apple_digital_master: bool,
     pub cached: bool,
+    /// Playing a downloaded FLAC/WAV from the download folder instead of the stream.
+    #[serde(default)]
+    pub local_file: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,9 +153,15 @@ pub struct PlaybackManager {
     snapshot: Mutex<PlaybackSnapshot>,
     output: Mutex<Option<crate::output::OutputInfo>>,
     events_tx: broadcast::Sender<PlaybackSnapshot>,
+    download_index: std::sync::OnceLock<Arc<DownloadIndex>>,
 }
 
 impl PlaybackManager {
+    /// Lets playback use downloaded files; set once at startup.
+    pub fn set_download_index(&self, index: Arc<DownloadIndex>) {
+        let _ = self.download_index.set(index);
+    }
+
     pub fn new(
         config: EngineConfig,
         settings: Arc<SettingsStore>,
@@ -179,6 +189,7 @@ impl PlaybackManager {
             snapshot: Mutex::new(PlaybackSnapshot::default()),
             output: Mutex::new(None),
             events_tx,
+            download_index: std::sync::OnceLock::new(),
         });
         Self::spawn_clock(Arc::downgrade(&mgr));
         Self::spawn_output_probe(Arc::downgrade(&mgr));
@@ -260,7 +271,8 @@ impl PlaybackManager {
     }
 
     pub async fn play_track(self: &Arc<Self>, req: PlayTrackRequest) -> anyhow::Result<PlaybackSnapshot> {
-        if !self.drm.is_ready() {
+        let local = self.download_index.get().and_then(|idx| idx.get(&req.track_id));
+        if local.is_none() && !self.drm.is_ready() {
             anyhow::bail!("FairPlay DRM is not ready — sign in with Apple ID first");
         }
 
@@ -286,6 +298,10 @@ impl PlaybackManager {
             };
         }
         self.emit();
+
+        if let Some((_, entry)) = local {
+            return self.play_local_file(gen, &req, storefront, language, entry).await;
+        }
 
         // 1. Fetch song catalog metadata + enhancedHls URL
         let song = self
@@ -351,6 +367,7 @@ impl PlaybackManager {
                     is_hi_res,
                     is_apple_digital_master: song.is_apple_digital_master,
                     cached: true,
+                    local_file: false,
                 });
                 snap.error = None;
             }
@@ -394,6 +411,7 @@ impl PlaybackManager {
                 is_hi_res,
                 is_apple_digital_master: song.is_apple_digital_master,
                 cached: false,
+                local_file: false,
             });
             snap.error = None;
         }
@@ -446,6 +464,63 @@ impl PlaybackManager {
             }
         });
 
+        Ok(self.snapshot())
+    }
+
+    /// Plays a downloaded FLAC/WAV. Catalog metadata (artwork, Sound Check) is used when the
+    /// network allows; the file plays either way.
+    async fn play_local_file(
+        self: &Arc<Self>,
+        gen: u64,
+        req: &PlayTrackRequest,
+        storefront: &str,
+        language: &str,
+        entry: IndexEntry,
+    ) -> anyhow::Result<PlaybackSnapshot> {
+        let song = self
+            .catalog
+            .fetch_song(storefront, &req.track_id, language, req.developer_token.as_deref())
+            .await
+            .ok();
+        if let Some(ref song) = song {
+            self.load_track_loudness(gen, &req.track_id, song.preview_url.clone());
+        }
+        if self.gen_counter.load(Ordering::SeqCst) != gen {
+            return Ok(self.snapshot()); // a newer play request won
+        }
+
+        let path = std::path::PathBuf::from(&entry.path);
+        self.vlc.load_file(&path, req.start_ms)?;
+
+        let duration_ms = song.as_ref().map(|s| s.duration_ms).unwrap_or(0);
+        let file_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let bitrate_kbps = (file_len * 8).checked_div(duration_ms).unwrap_or(0) as u32;
+        let is_hi_res = entry.sample_rate > 48_000;
+        {
+            let mut snap = self.snapshot.lock().unwrap();
+            snap.state = "playing".into();
+            snap.track_id = Some(req.track_id.clone());
+            snap.title = song.as_ref().map(|s| s.name.clone()).or(entry.title.clone());
+            snap.artist = song.as_ref().map(|s| s.artist_name.clone()).or(entry.artist.clone());
+            snap.album = song.as_ref().map(|s| s.album_name.clone()).or(entry.album.clone());
+            snap.artwork_url = song.as_ref().and_then(|s| s.artwork_url.clone());
+            snap.duration_ms = duration_ms;
+            snap.format = Some(AudioFormatInfo {
+                codec: entry.format.clone(),
+                tier: if is_hi_res { "Hi-Res Lossless" } else { "Lossless" }.into(),
+                sample_rate: entry.sample_rate,
+                bit_depth: entry.bit_depth,
+                bitrate_kbps,
+                channels: 2,
+                is_hi_res,
+                is_apple_digital_master: song.as_ref().is_some_and(|s| s.is_apple_digital_master),
+                cached: true,
+                local_file: true,
+            });
+            snap.error = None;
+        }
+        self.emit();
+        info!(track = %req.track_id, path = %entry.path, "Playing downloaded file");
         Ok(self.snapshot())
     }
 

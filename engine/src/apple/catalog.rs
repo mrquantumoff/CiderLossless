@@ -325,6 +325,34 @@ impl CatalogClient {
         let parsed: ApiSongResp = resp.json().await?;
         parse_song_resp(parsed, storefront, song_id)
     }
+
+    /// Catalog song IDs for each ISRC (one recording can sit on several albums).
+    /// Takes at most 25 ISRCs per call, the API's filter limit.
+    pub async fn song_ids_by_isrc(
+        &self,
+        storefront: &str,
+        isrcs: &[String],
+    ) -> Result<Vec<(String, String)>, CatalogError> {
+        if isrcs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let url = format!(
+            "https://amp-api.music.apple.com/v1/catalog/{storefront}/songs?filter[isrc]={}",
+            isrcs.join(",")
+        );
+        let resp = self.authorized_get(&url, None, None).await?;
+        if !resp.status().is_success() {
+            return Err(CatalogError::ApiStatus(resp.status().as_u16()));
+        }
+        let body: serde_json::Value = resp.json().await?;
+        let mut out = Vec::new();
+        for song in body["data"].as_array().into_iter().flatten() {
+            if let (Some(id), Some(isrc)) = (song["id"].as_str(), song["attributes"]["isrc"].as_str()) {
+                out.push((isrc.to_ascii_uppercase(), id.to_string()));
+            }
+        }
+        Ok(out)
+    }
 }
 
 fn non_empty(s: Option<String>) -> Option<String> {

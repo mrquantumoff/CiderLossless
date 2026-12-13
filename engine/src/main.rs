@@ -4,6 +4,7 @@ mod cache;
 mod clock;
 mod config;
 mod download;
+mod download_index;
 mod drm;
 mod libs;
 mod loudness;
@@ -116,6 +117,7 @@ async fn main() -> anyhow::Result<()> {
     let vlc = Arc::new(VlcPlayer::new()?);
     let playback = PlaybackManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm), vlc);
     let downloads = DownloadManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm), true);
+    playback.set_download_index(downloads.index());
 
     let state = AppState {
         config: cfg.clone(),
