@@ -7,6 +7,7 @@ import {
   definePluginContext,
 } from "@ciderapp/pluginkit";
 import { openModal } from "./modal";
+import { AudioMenuSection } from "./audioMenu";
 
 import PluginConfig from "./plugin.config";
 import DownloadsPanel from "./components/DownloadsPanel.vue";
@@ -70,6 +71,7 @@ const { plugin, setupConfig, customElementName } = definePluginContext({
     badge.setEnabled(cfg.value.showQualityBadge, cfg.value.showFormatInfo !== false);
     badge.start();
     bridge.start();
+    new AudioMenuSection().start();
     new PageDownloads().start();
     new DownloadsDock().start();
     startUpdateChecks(() => cfg.value.checkForUpdates);

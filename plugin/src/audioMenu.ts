@@ -1,0 +1,142 @@
+import { watch } from "vue";
+import { AudioPipelineMode, formatSampleRate, losslessState } from "./state";
+import { applyPluginSettings, getPluginRuntime, usePluginConfig } from "./runtime";
+
+// Cider's volume quick menu (Output, Dolby Atmos, Crossfade, ...) is a `.volume-quick-menu`
+// teleported to <body> while open. A "Lossless" section joins it right after Output, built
+// from the menu's own classes; its `data-v-*` scope is copied from the live DOM because it
+// changes with every Cider build.
+
+const MENU = ".volume-quick-menu";
+const SECTION_CLASS = "clossless-vqm";
+const MODES: { value: AudioPipelineMode; label: string; title: string }[] = [
+  { value: "auto", label: "Auto", title: "Cider Audio when Cider's effects or transitions are on, otherwise direct" },
+  { value: "cider-audio", label: "Cider Audio", title: "Always through Cider's audio pipeline" },
+  { value: "direct", label: "Direct", title: "Always direct from the engine: native Hi-Res and bit-perfect" },
+];
+
+function scopeAttrs(el: Element | null): string[] {
+  return el ? [...el.attributes].map((a) => a.name).filter((n) => n.startsWith("data-v-")) : [];
+}
+
+function el(tag: string, className: string, scope: string[], text?: string): HTMLElement {
+  const node = document.createElement(tag);
+  node.className = className;
+  for (const attr of scope) node.setAttribute(attr, "");
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function formatLine(): string {
+  const q = losslessState.quality;
+  return [q.bitDepth ? `${q.bitDepth}-bit` : "", formatSampleRate(q.sampleRateHz)].filter(Boolean).join(" · ");
+}
+
+/** One or two short lines describing where the current track's audio goes. */
+function statusLines(): string[] {
+  const s = losslessState;
+  if (!s.connected) return ["Engine not running."];
+  if (!s.drm.fairplay_ready) return ["Sign in from Cider Lossless settings to play lossless."];
+  if (s.quality.source !== "engine") return [s.routing.reason && s.routing.reason !== "Idle" ? s.routing.reason : "Not playing lossless."];
+
+  const fmt = formatLine();
+  const wa = s.webAudio.active ? s.webAudio : null;
+  if (wa) {
+    const rate = formatSampleRate(wa.contextSampleRateHz);
+    const lines = [[fmt, `through Cider Audio${rate ? ` at ${rate}` : ""}`].filter(Boolean).join(" · ")];
+    const extra = [...wa.activeFeatures];
+    if (wa.transitionMode === "automix") extra.push("Automixing");
+    else if (wa.transitionMode === "crossfade") extra.push("Crossfading");
+    else if (wa.nextReady) extra.push("Next track preloaded");
+    if (extra.length) lines.push(extra.join(" · "));
+    return lines;
+  }
+
+  const out = s.playback?.output;
+  if (!out) return [[fmt, "direct"].filter(Boolean).join(" · ")];
+  const lines = [[fmt, out.bit_perfect ? "Bit-perfect" : `Resampled to ${formatSampleRate(out.sample_rate)}`].filter(Boolean).join(" · ")];
+  if (!out.bit_perfect && out.reasons.length) lines.push(out.reasons.join(", "));
+  const n = s.ciderLoudness;
+  if (n?.enabled) lines.push(`Sound Check ${n.gainDb > 0 ? "+" : ""}${n.gainDb.toFixed(1)} dB`);
+  return lines;
+}
+
+export class AudioMenuSection {
+  private observer: MutationObserver | null = null;
+
+  start() {
+    this.observer = new MutationObserver(() => this.attach());
+    // The menu is teleported straight into <body>, and Vue may re-render its children.
+    this.observer.observe(document.body, { childList: true, subtree: true });
+    watch(
+      () => [
+        usePluginConfig().audioPipeline,
+        losslessState.connected,
+        losslessState.drm.fairplay_ready,
+        { ...losslessState.quality },
+        { ...losslessState.webAudio },
+        losslessState.playback?.output,
+        losslessState.ciderLoudness,
+        losslessState.routing.reason,
+      ],
+      () => this.renderAll(),
+      { deep: true }
+    );
+    this.attach();
+  }
+
+  private attach() {
+    for (const menu of document.querySelectorAll<HTMLElement>(MENU)) {
+      if (menu.querySelector(`.${SECTION_CLASS}`)) continue;
+      const output = menu.querySelector(":scope > .vqm-section");
+      if (!output) continue;
+      const scope = scopeAttrs(output);
+      const divider = el("div", `vqm-divider ${SECTION_CLASS}-divider`, scope);
+      const section = el("div", `vqm-section ${SECTION_CLASS}`, scope);
+      output.after(divider, section);
+      this.render(section, scope);
+
+      const more = menu.querySelector(":scope > .vqm-more");
+      if (more && !menu.querySelector(`.${SECTION_CLASS}-more`)) {
+        const btn = el("button", `vqm-more ${SECTION_CLASS}-more`, scope, "Cider Lossless settings…");
+        btn.addEventListener("click", () => {
+          // Cider closes the menu on Escape.
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+          getPluginRuntime()?.openSettings();
+        });
+        more.after(btn);
+      }
+    }
+  }
+
+  private renderAll() {
+    for (const section of document.querySelectorAll<HTMLElement>(`${MENU} .${SECTION_CLASS}`)) {
+      this.render(section, scopeAttrs(section));
+    }
+  }
+
+  private render(section: HTMLElement, scope: string[]) {
+    const q = losslessState.quality;
+    const mode = usePluginConfig().audioPipeline ?? "auto";
+    const title = q.source === "engine" && q.label ? q.label : "Lossless";
+
+    const head = el("div", "vqm-section-title", scope, title);
+    const seg = el("div", "vqm-segmented", scope);
+    for (const m of MODES) {
+      const b = el("button", `vqm-seg${m.value === mode ? " active" : ""}`, scope, m.label) as HTMLButtonElement;
+      b.title = m.title;
+      b.addEventListener("click", () => this.setMode(m.value));
+      seg.appendChild(b);
+    }
+    const notes = statusLines().map((line) => el("div", "vqm-passthrough-note", scope, line));
+    section.replaceChildren(head, seg, ...notes);
+  }
+
+  private setMode(mode: AudioPipelineMode) {
+    const cfg = usePluginConfig();
+    if (cfg.audioPipeline === mode) return;
+    cfg.audioPipeline = mode;
+    applyPluginSettings();
+    this.renderAll();
+  }
+}
