@@ -11,7 +11,7 @@ const MENU = ".volume-quick-menu";
 const SECTION_CLASS = "clossless-vqm";
 const MODES: { value: AudioPipelineMode; label: string; title: string }[] = [
   { value: "auto", label: "Auto", title: "Cider Audio when Cider's effects or transitions are on, otherwise direct" },
-  { value: "cider-audio", label: "Cider Audio", title: "Always through Cider's audio pipeline" },
+  { value: "cider-audio", label: "Cider", title: "Always through Cider's audio pipeline" },
   { value: "direct", label: "Direct", title: "Always direct from the engine: native Hi-Res and bit-perfect" },
 ];
 
@@ -47,6 +47,7 @@ function statusLines(): string[] {
     const extra = [...wa.activeFeatures];
     if (wa.transitionMode === "automix") extra.push("Automixing");
     else if (wa.transitionMode === "crossfade") extra.push("Crossfading");
+    else if (wa.transitionMode === "gapless") extra.push("Gapless handoff");
     else if (wa.nextReady) extra.push("Next track preloaded");
     if (extra.length) lines.push(extra.join(" · "));
     return lines;
@@ -54,7 +55,7 @@ function statusLines(): string[] {
 
   const out = s.playback?.output;
   if (!out) return [[fmt, "direct"].filter(Boolean).join(" · ")];
-  const lines = [[fmt, out.bit_perfect ? "Bit-perfect" : `Resampled to ${formatSampleRate(out.sample_rate)}`].filter(Boolean).join(" · ")];
+  const lines = [[fmt, out.bit_perfect ? "Bit-perfect" : "", out.device].filter(Boolean).join(" · ")];
   if (!out.bit_perfect && out.reasons.length) lines.push(out.reasons.join(", "));
   const n = s.ciderLoudness;
   if (n?.enabled) lines.push(`Sound Check ${n.gainDb > 0 ? "+" : ""}${n.gainDb.toFixed(1)} dB`);
@@ -63,9 +64,10 @@ function statusLines(): string[] {
 
 export class AudioMenuSection {
   private observer: MutationObserver | null = null;
+  private scheduled = false;
 
   start() {
-    this.observer = new MutationObserver(() => this.attach());
+    this.observer = new MutationObserver(() => this.schedule());
     // The menu is teleported straight into <body>, and Vue may re-render its children.
     this.observer.observe(document.body, { childList: true, subtree: true });
     watch(
@@ -83,6 +85,15 @@ export class AudioMenuSection {
       { deep: true }
     );
     this.attach();
+  }
+
+  private schedule() {
+    if (this.scheduled) return;
+    this.scheduled = true;
+    requestAnimationFrame(() => {
+      this.scheduled = false;
+      this.attach();
+    });
   }
 
   private attach() {
@@ -119,6 +130,11 @@ export class AudioMenuSection {
     const q = losslessState.quality;
     const mode = usePluginConfig().audioPipeline ?? "auto";
     const title = q.source === "engine" && q.label ? q.label : "Lossless";
+    const lines = statusLines();
+    // Rebuilding on every state tick would swallow clicks and flicker tooltips.
+    const key = [mode, title, ...lines].join("|");
+    if (section.dataset.key === key) return;
+    section.dataset.key = key;
 
     const head = el("div", "vqm-section-title", scope, title);
     const seg = el("div", "vqm-segmented", scope);
@@ -128,7 +144,7 @@ export class AudioMenuSection {
       b.addEventListener("click", () => this.setMode(m.value));
       seg.appendChild(b);
     }
-    const notes = statusLines().map((line) => el("div", "vqm-passthrough-note", scope, line));
+    const notes = lines.map((line) => el("div", "vqm-passthrough-note", scope, line));
     section.replaceChildren(head, seg, ...notes);
   }
 
