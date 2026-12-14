@@ -620,20 +620,25 @@ impl PlaybackManager {
 
 /// Downloads the encrypted fMP4 from `media.file_url` over a synchronous streaming HTTP body,
 /// decrypts each fragment in-place with FairPlay CBCS, and appends it to `writer`.
-fn run_cbcs_decrypt_loop(
-    mgr: &Arc<PlaybackManager>,
-    gen: u64,
+pub(crate) fn decrypt_cbcs_stream<FStop, FInit, FFirst>(
+    drm: &Arc<DrmManager>,
+    http: reqwest::Client,
     track_id: &str,
     media: &CbcsMediaPlaylist,
     duration_ms: u64,
     mut writer: crate::cache::StreamWriter,
-) -> anyhow::Result<u64> {
-    let mut fp_session = mgr.drm.open_session()?;
+    should_stop: FStop,
+    on_init: FInit,
+    on_first_fragment: FFirst,
+) -> anyhow::Result<u64>
+where
+    FStop: Fn() -> bool,
+    FInit: Fn(&crate::alac::mp4::InitInfo),
+    FFirst: Fn(),
+{
+    let mut fp_session = drm.open_session()?;
 
-    // Use a dedicated streaming reqwest::blocking-style bridge via tokio handle + SyncIoBridge
-    // or a lightweight std blocking download with reqwest::Client via channel.
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<bytes::Bytes, String>>(16);
-    let http = mgr.catalog.http().clone();
     let file_url = media.file_url.clone();
 
     let dl_handle = tokio::runtime::Handle::current().spawn(async move {
@@ -678,31 +683,7 @@ fn run_cbcs_decrypt_loop(
         }
     };
 
-    // Update snapshot with exact ALAC cookie metadata if HLS omitted sample_rate/bit_depth
-    if init.sample_rate.is_some() || init.bit_depth.is_some() {
-        let mut snap = mgr.snapshot.lock().unwrap();
-        if let Some(ref mut fmt) = snap.format {
-            if let Some(sr) = init.sample_rate {
-                if fmt.sample_rate == 0 {
-                    fmt.sample_rate = sr;
-                    fmt.is_hi_res = sr > 48_000;
-                    fmt.tier = if fmt.is_hi_res {
-                        "Hi-Res Lossless".into()
-                    } else {
-                        "Lossless".into()
-                    };
-                }
-            }
-            if let Some(bd) = init.bit_depth {
-                if fmt.bit_depth == 0 {
-                    fmt.bit_depth = bd;
-                }
-            }
-            if let Some(ch) = init.channels {
-                fmt.channels = ch;
-            }
-        }
-    }
+    on_init(&init);
 
     let mut total_written = init.init_bytes.len() as u64;
     if let Err(e) = writer.append(&init.init_bytes) {
@@ -714,7 +695,7 @@ fn run_cbcs_decrypt_loop(
     let mut accumulated_tfdt: u64 = 0;
 
     loop {
-        if mgr.gen_counter.load(Ordering::SeqCst) != gen {
+        if should_stop() {
             dl_handle.abort();
             return Ok(total_written);
         }
@@ -763,9 +744,8 @@ fn run_cbcs_decrypt_loop(
             return Err(e.into());
         }
 
-        // After fragment 0 is written, emit updated live bitrate estimate
         if seq_num == 0 {
-            mgr.emit();
+            on_first_fragment();
         }
 
         accumulated_tfdt = next_tfdt;
@@ -775,6 +755,53 @@ fn run_cbcs_decrypt_loop(
     writer.finish()?;
     info!(track = %track_id, fragments = seq_num, bytes = total_written, "ALAC track decrypted and cached");
     Ok(total_written)
+}
+
+fn run_cbcs_decrypt_loop(
+    mgr: &Arc<PlaybackManager>,
+    gen: u64,
+    track_id: &str,
+    media: &CbcsMediaPlaylist,
+    duration_ms: u64,
+    writer: crate::cache::StreamWriter,
+) -> anyhow::Result<u64> {
+    decrypt_cbcs_stream(
+        &mgr.drm,
+        mgr.catalog.http().clone(),
+        track_id,
+        media,
+        duration_ms,
+        writer,
+        || mgr.gen_counter.load(Ordering::SeqCst) != gen,
+        |init| {
+            // Update snapshot with exact ALAC cookie metadata if HLS omitted sample_rate/bit_depth
+            if init.sample_rate.is_some() || init.bit_depth.is_some() {
+                let mut snap = mgr.snapshot.lock().unwrap();
+                if let Some(ref mut fmt) = snap.format {
+                    if let Some(sr) = init.sample_rate {
+                        if fmt.sample_rate == 0 {
+                            fmt.sample_rate = sr;
+                            fmt.is_hi_res = sr > 48_000;
+                            fmt.tier = if fmt.is_hi_res {
+                                "Hi-Res Lossless".into()
+                            } else {
+                                "Lossless".into()
+                            };
+                        }
+                    }
+                    if let Some(bd) = init.bit_depth {
+                        if fmt.bit_depth == 0 {
+                            fmt.bit_depth = bd;
+                        }
+                    }
+                    if let Some(ch) = init.channels {
+                        fmt.channels = ch;
+                    }
+                }
+            }
+        },
+        || mgr.emit(),
+    )
 }
 
 struct ChannelReader {

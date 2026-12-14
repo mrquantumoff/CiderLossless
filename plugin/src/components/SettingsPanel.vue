@@ -3,9 +3,16 @@ import { computed, onMounted, ref, watch } from "vue";
 import StSwitch from "./StSwitch.vue";
 import { closeModalOf } from "../modal";
 import PluginConfig from "../plugin.config";
-import { AtmosRoutingMode, CacheUsage, formatBytes, losslessState, MAX_PARALLEL_DOWNLOADS } from "../state";
+import {
+  AtmosRoutingMode,
+  AudioPipelineMode,
+  CacheUsage,
+  formatBytes,
+  losslessState,
+  MAX_PARALLEL_DOWNLOADS,
+} from "../state";
 import { applyPluginSettings, getPluginRuntime, usePluginConfig } from "../runtime";
-import { ciderNormalization, ciderStorefront } from "../cider";
+import { ciderAudioFeatures, ciderNormalization, ciderStorefront } from "../cider";
 import { downloadEntireLibrary } from "../downloadActions";
 import { EngineError } from "../engineClient";
 import { checkForUpdate, INSTALL_COMMAND, IS_WINDOWS } from "../updates";
@@ -46,6 +53,37 @@ const atmosModes: { value: AtmosRoutingMode; label: string; desc: string }[] = [
   { value: "force-cider", label: "Off", desc: "Never use the lossless engine." },
 ];
 const atmosDesc = computed(() => atmosModes.find((m) => m.value === cfg.atmosMode)?.desc ?? "");
+
+const pipelineModes: { value: AudioPipelineMode; label: string; desc: string }[] = [
+  {
+    value: "auto",
+    label: "Auto",
+    desc: "Routes lossless through Cider's audio pipeline when Listening Mode, Automix, Crossfade, Equalizer or Cider Audio are on; otherwise plays directly for native Hi-Res and bit-perfect output.",
+  },
+  {
+    value: "cider-audio",
+    label: "Cider Audio",
+    desc: "Always route lossless through Cider's audio pipeline (44.1 kHz) so Listening Mode, Automix, Crossfade, Equalizer, Cider Audio and the visualizer stay active.",
+  },
+  {
+    value: "direct",
+    label: "Direct engine",
+    desc: "Always play directly through the engine for native Hi-Res (up to 24-bit/192 kHz) and bit-perfect output. Bypasses Listening Mode, Cider Audio, Automix and Crossfade.",
+  },
+];
+const currentPipelineMode = computed<AudioPipelineMode>({
+  get: () => cfg.audioPipeline ?? "auto",
+  set: (v) => {
+    cfg.audioPipeline = v;
+  },
+});
+const pipelineDesc = computed(() => pipelineModes.find((m) => m.value === currentPipelineMode.value)?.desc ?? "");
+const ciderFeaturesSummary = computed(() => {
+  void state.webAudio.activeFeatures;
+  void state.webAudio.active;
+  const f = ciderAudioFeatures();
+  return f.activeLabels.length ? f.activeLabels.join(" · ") : "None active";
+});
 
 const normalization = computed(() => {
   const n = ciderNormalization();
@@ -199,7 +237,7 @@ async function copyInstallCommand() {
 }
 
 watch(
-  () => [cfg.atmosMode, cfg.showQualityBadge, cfg.showFormatInfo, cfg.checkForUpdates, cfg.engineUrl],
+  () => [cfg.atmosMode, cfg.audioPipeline, cfg.showQualityBadge, cfg.showFormatInfo, cfg.checkForUpdates, cfg.engineUrl],
   () => applyPluginSettings()
 );
 
@@ -385,6 +423,22 @@ onMounted(() => {
           <select v-model="cfg.atmosMode" class="cl-select" aria-label="Dolby Atmos routing">
             <option v-for="m in atmosModes" :key="m.value" :value="m.value">{{ m.label }}</option>
           </select>
+        </div>
+        <div class="st-tile">
+          <div class="st-text">
+            <div class="st-title">Audio pipeline</div>
+            <div class="st-desc">{{ pipelineDesc }}</div>
+          </div>
+          <select v-model="currentPipelineMode" class="cl-select" aria-label="Audio pipeline mode">
+            <option v-for="m in pipelineModes" :key="m.value" :value="m.value">{{ m.label }}</option>
+          </select>
+        </div>
+        <div class="st-tile">
+          <div class="st-text">
+            <div class="st-title">Cider audio features</div>
+            <div class="st-desc">Listening Mode, Automix, Crossfade, Equalizer and Cider Audio.</div>
+          </div>
+          <span class="st-value">{{ ciderFeaturesSummary }}</span>
         </div>
         <div class="st-tile">
           <div class="st-text">

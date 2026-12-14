@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { closeModalOf } from "../modal";
-import { currentTrackInfo } from "../cider";
+import { ciderNormalization, currentTrackInfo } from "../cider";
 import { downloadCurrentTrack } from "../downloadActions";
 import { formatBitrate, formatSampleRate, losslessState } from "../state";
 import { getPluginRuntime } from "../runtime";
@@ -9,17 +9,48 @@ import { getPluginRuntime } from "../runtime";
 const state = losslessState;
 const q = computed(() => state.quality);
 
-const source = computed(() =>
-  q.value.source === "engine"
-    ? q.value.localFile
-      ? "Downloaded file"
-      : q.value.cached
-      ? "Lossless engine, from cache"
-      : "Lossless engine"
-    : "Cider"
-);
+const webAudio = computed(() => (q.value.source === "engine" && state.webAudio.active ? state.webAudio : null));
+
+const source = computed(() => {
+  if (q.value.source !== "engine") return "Cider";
+  const base = q.value.localFile
+    ? "Downloaded file"
+    : q.value.cached
+    ? "Lossless engine, from cache"
+    : "Lossless engine";
+  return webAudio.value ? `${base} (via Cider Audio)` : base;
+});
+
+const pipeline = computed(() => {
+  if (q.value.source !== "engine") return null;
+  if (webAudio.value) {
+    const rate = formatSampleRate(webAudio.value.contextSampleRateHz);
+    return rate ? `Cider Audio (${rate})` : "Cider Audio";
+  }
+  return "Direct engine";
+});
+
+const ciderEffects = computed(() => {
+  const wa = webAudio.value;
+  if (!wa || wa.activeFeatures.length === 0) return null;
+  return wa.activeFeatures.join(" · ");
+});
+
+const transition = computed(() => {
+  const wa = webAudio.value;
+  if (!wa) return null;
+  if (wa.transitionMode === "automix") return "Automix active";
+  if (wa.transitionMode === "crossfade") return "Crossfade active";
+  if (wa.transitionMode === "gapless") return "Gapless handoff";
+  if (wa.nextReady) return "Next track preloaded";
+  return null;
+});
 
 const loudness = computed(() => {
+  if (webAudio.value) {
+    const n = ciderNormalization();
+    return n.enabled ? `${n.targetLufs} LUFS (Cider)` : "Off";
+  }
   const c = state.ciderLoudness;
   if (q.value.source === "engine" && c) {
     if (!c.enabled) return "Off";
@@ -32,12 +63,18 @@ const loudness = computed(() => {
   return `${n.target_lufs} LUFS · ${gain}`;
 });
 
-const outputInfo = computed(() => (q.value.source === "engine" ? state.playback?.output ?? null : null));
+const outputInfo = computed(() =>
+  q.value.source === "engine" && !webAudio.value ? state.playback?.output ?? null : null
+);
 const output = computed(() => {
   const o = outputInfo.value;
   return o ? `${o.device} · ${formatSampleRate(o.sample_rate)}` : null;
 });
 const bitPerfect = computed(() => {
+  if (webAudio.value) {
+    const rate = formatSampleRate(webAudio.value.contextSampleRateHz);
+    return rate ? `No: Routed through Cider Audio (${rate})` : "No: Routed through Cider Audio";
+  }
   const o = outputInfo.value;
   if (!o) return null;
   return o.bit_perfect ? "Yes" : `No: ${o.reasons.join(", ")}`;
@@ -50,6 +87,9 @@ const rows = computed(() =>
     ["Sample rate", formatSampleRate(q.value.sampleRateHz) || null],
     ["Bitrate", formatBitrate(q.value.bitrateKbps) || null],
     ["Channels", q.value.channels ? (q.value.channels === 2 ? "Stereo" : `${q.value.channels} ch`) : null],
+    ["Pipeline", pipeline.value],
+    ["Cider effects", ciderEffects.value],
+    ["Transition", transition.value],
     ["Sound Check", loudness.value],
     ["Output", output.value],
     ["Bit-perfect", bitPerfect.value],

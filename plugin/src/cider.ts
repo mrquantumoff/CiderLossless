@@ -81,14 +81,152 @@ export function ciderOutputGain(): number | null {
   return Number.isFinite(v) && v >= 0 ? v : null;
 }
 
+/** Unwraps Vue 3 reactive/ref proxies (including across separate Vue copies via `__v_raw`). */
+export function unwrapRaw<T>(value: T): T {
+  let cur: any = value;
+  while (cur && typeof cur === "object" && "__v_raw" in cur) {
+    const next = cur.__v_raw;
+    if (!next || next === cur) break;
+    cur = next;
+  }
+  return cur as T;
+}
+
+/** Cider's raw MKLite player instance (owns audio elements, Web Audio graph, crossfade & automix). */
+export function ciderPlayer(): AnyRecord | null {
+  return unwrapRaw(appleMusicStore()?.player ?? null);
+}
+
+/** Cider's shared Web Audio context (44.1 kHz). */
+export function ciderAudioContext(): AudioContext | null {
+  const ctx = unwrapRaw(
+    ciderPlayer()?.audioContext ??
+      (globalThis as any).ciderAudioContext ??
+      (globalThis as any).CiderAudio?.context ??
+      null
+  );
+  return ctx && typeof ctx.createGain === "function" && ctx.state !== "closed" ? (ctx as AudioContext) : null;
+}
+
+export type CiderListeningMode = "off" | "game" | "antifatigue";
+
+export function ciderListeningMode(): CiderListeningMode {
+  const mode = ciderSetting<string>("audio.occlusion.mode");
+  if (mode === "game" || mode === "antifatigue") return mode;
+  return "off";
+}
+
+export function listeningModeLabel(mode: CiderListeningMode): string {
+  if (mode === "game") return "Gaming";
+  if (mode === "antifatigue") return "Unwind";
+  return "Off";
+}
+
+export interface CiderAudioFeatures {
+  listeningMode: CiderListeningMode;
+  crossfade: boolean;
+  crossfadeDurationSec: number;
+  smoothSkip: boolean;
+  automix: boolean;
+  equalizer: boolean;
+  ciderAudio: boolean;
+  ciderAudioEffects: string[];
+  playbackRate: number;
+  activeLabels: string[];
+  anyActive: boolean;
+  signature: string;
+}
+
+/**
+ * Snapshot of Cider's active Web Audio DSP and transition features. Used by `auto` pipeline
+ * mode to decide whether lossless audio should flow through Cider's Web Audio graph (so
+ * Listening Mode, Cider Audio, EQ, Crossfade and Automix work) or bypass it directly to the
+ * engine for native Hi-Res and bit-perfect output.
+ */
+export function ciderAudioFeatures(): CiderAudioFeatures {
+  const listeningMode = ciderListeningMode();
+  const crossfadeDurationSec = Math.max(0, Number(ciderSetting("audio.crossfade.durationSec")) || 0);
+  const crossfade = ciderSetting<boolean>("audio.crossfade.enabled") === true && crossfadeDurationSec > 0;
+  const smoothSkip = crossfade && ciderSetting<boolean>("audio.crossfade.skipEnabled") === true;
+  const automix = ciderSetting<boolean>("audio.automix.enabled") === true;
+  const ciderAudio = ciderSetting<boolean>("audio.ciderAudio.enabled") === true;
+  const vibrantBass = Number(ciderSetting("audio.equalizer.vibrantBass")) || 0;
+  const equalizer = ciderSetting<boolean>("audio.equalizer.enabled") === true || (ciderAudio && vibrantBass > 0);
+  const ciderAudioEffects: string[] = [];
+  if (ciderAudio) {
+    if (ciderSetting<boolean>("audio.ciderAudio.ciderPPE") === true) ciderAudioEffects.push("CAP");
+    if (ciderSetting<boolean>("audio.ciderAudio.spatial") === true) ciderAudioEffects.push("Spatial");
+    if (
+      ciderSetting<boolean>("audio.ciderAudio.atmosphereRealizer1") === true ||
+      ciderSetting<boolean>("audio.ciderAudio.atmosphereRealizer2") === true
+    ) {
+      ciderAudioEffects.push("Atmosphere Realizer");
+    }
+    if (ciderSetting<boolean>("audio.ciderAudio.opportunisticCorrection_state") === true) {
+      ciderAudioEffects.push("Opportunistic Correction");
+    }
+    if (ciderSetting<boolean>("audio.ciderAudio.staticOptimizer.state") === true) {
+      ciderAudioEffects.push("Static Optimizer");
+    }
+  }
+
+  const el = ciderAudioElement();
+  const rawRate = el && Number.isFinite(el.playbackRate) && el.playbackRate > 0 ? el.playbackRate : 1;
+  const playbackRate = Math.abs(rawRate - 1) > 0.01 ? rawRate : 1;
+
+  const activeLabels: string[] = [];
+  if (listeningMode !== "off") activeLabels.push(`Listening Mode (${listeningModeLabel(listeningMode)})`);
+  if (automix) activeLabels.push("Automix");
+  if (crossfade) activeLabels.push(`Crossfade (${crossfadeDurationSec}s)`);
+  if (equalizer) activeLabels.push("Equalizer");
+  if (ciderAudio && ciderAudioEffects.length > 0) {
+    activeLabels.push(`Cider Audio (${ciderAudioEffects.join(", ")})`);
+  }
+  if (playbackRate !== 1) activeLabels.push(`Speed (${playbackRate.toFixed(2)}×)`);
+
+  const anyActive = activeLabels.length > 0;
+  const signature = `${listeningMode}|${crossfade ? crossfadeDurationSec : 0}|${automix ? 1 : 0}|${
+    equalizer ? 1 : 0
+  }|${ciderAudio ? ciderAudioEffects.join(",") : ""}|${playbackRate.toFixed(2)}`;
+
+  return {
+    listeningMode,
+    crossfade,
+    crossfadeDurationSec,
+    smoothSkip,
+    automix,
+    equalizer,
+    ciderAudio,
+    ciderAudioEffects,
+    playbackRate,
+    activeLabels,
+    anyActive,
+    signature,
+  };
+}
+
+/**
+ * Current track playback time in seconds, accounting for MKLite's seamless transition
+ * timestamp offset (when track 2 is appended into the same MSE buffer as track 1).
+ */
+export function ciderTrackTimeSec(player?: AnyRecord | null): number {
+  const p = player ?? ciderPlayer();
+  const el = (p?.audio instanceof HTMLAudioElement ? p.audio : null) ?? ciderAudioElement();
+  if (el && Number.isFinite(el.currentTime)) {
+    const offset = Number(p?._currentTimestampOffset) || 0;
+    if (offset > 1 && el.currentTime < offset - 1) return Math.max(0, el.currentTime);
+    return Math.max(0, el.currentTime - offset);
+  }
+  const t = Number(appleMusicStore()?.currentTime);
+  return Number.isFinite(t) ? Math.max(0, t) : 0;
+}
+
 /**
  * Cider's playback clock in ms; lyrics and the scrubber follow it. The audio element's
  * clock is precise, while the store's `currentTime` only updates a few times a second.
  */
 export function ciderPositionMs(): number {
-  const el = ciderAudioElement();
-  const t = el && Number.isFinite(el.currentTime) ? el.currentTime : Number(appleMusicStore()?.currentTime);
-  return Number.isFinite(t) ? t * 1000 : 0;
+  return ciderTrackTimeSec() * 1000;
 }
 
 export function isCiderPlaying(): boolean {
@@ -126,8 +264,114 @@ export function lastUserSeekTime(): number {
 }
 
 export function ciderAudioElement(): HTMLAudioElement | null {
-  const el = appleMusicStore()?.audioElement;
+  const el = unwrapRaw(ciderPlayer()?.audio ?? appleMusicStore()?.audioElement ?? null);
   return el instanceof HTMLAudioElement ? el : null;
+}
+
+export function catalogIdFromItem(item: AnyRecord | null | undefined): string | null {
+  if (!item || typeof item !== "object") return null;
+  const params = item.attributes?.playParams;
+  const relCatalogId = item.relationships?.catalog?.data?.[0]?.id;
+  const id = String(params?.catalogId ?? relCatalogId ?? params?.id ?? item.id ?? "").trim();
+  return id && !id.startsWith("i.") ? id : null;
+}
+
+export interface NextTrackCandidate {
+  /** Raw ID used by MKLite (`player.nextItemId` or queue item ID). */
+  rawId: string;
+  /** Catalog song ID for the lossless engine. */
+  catalogId: string;
+  /** Full MusicKit track item when found in Cider's queue (carries `audioTraits`). */
+  item: AnyRecord | null;
+}
+
+/** Looks up a queue item matching an ID (catalog ID, playParams ID, or library ID). */
+export function findQueueTrackById(id: string | null | undefined): AnyRecord | null {
+  if (!id) return null;
+  const store = appleMusicStore();
+  const queue: AnyRecord[] = Array.isArray(store?.queue) ? store.queue : [];
+  for (const entry of queue) {
+    const track = entry?.track ?? entry;
+    if (!track) continue;
+    const params = track.attributes?.playParams;
+    if (
+      track.id === id ||
+      params?.id === id ||
+      params?.catalogId === id ||
+      track.relationships?.catalog?.data?.[0]?.id === id
+    ) {
+      return track;
+    }
+  }
+  return null;
+}
+
+/**
+ * The upcoming track Cider will crossfade/automix/transition into, with its catalog ID
+ * and MusicKit item (for Atmos checks). Prefers `player.nextItemId` when present, falling
+ * back to the next entry in Cider's queue.
+ */
+export function ciderNextTrackCandidate(): NextTrackCandidate | null {
+  const store = appleMusicStore();
+  const player = ciderPlayer();
+  const rawNext: string | null = typeof player?.nextItemId === "string" && player.nextItemId ? player.nextItemId : null;
+
+  if (rawNext) {
+    const item = findQueueTrackById(rawNext);
+    const cat = catalogIdFromItem(item) ?? (!rawNext.startsWith("i.") && !rawNext.startsWith("ra.") ? rawNext : null);
+    if (cat) return { rawId: rawNext, catalogId: cat, item };
+  }
+
+  const queue: AnyRecord[] = Array.isArray(store?.queue) ? store.queue : [];
+  const pos = Number(store?.queuePosition);
+  if (!Number.isInteger(pos) || pos < 0 || queue.length === 0) return null;
+  const repeat = String(store?.repeatMode ?? player?._repeatMode ?? "none");
+  let nextIdx = -1;
+  if (repeat === "one") nextIdx = pos;
+  else if (pos + 1 < queue.length) nextIdx = pos + 1;
+  else if (repeat === "all") nextIdx = 0;
+
+  if (nextIdx < 0 || nextIdx >= queue.length) return null;
+  const item = queue[nextIdx]?.track ?? queue[nextIdx] ?? null;
+  const cat = catalogIdFromItem(item);
+  if (!cat) return null;
+  return { rawId: String(item?.id ?? cat), catalogId: cat, item };
+}
+
+export interface CiderAutomixInfo {
+  itemId: string;
+  nextItemId: string;
+  currentStartMs: number | null;
+  nextStartMs: number | null;
+  bpmMatchRequired: boolean;
+}
+
+export function ciderAutomixInfo(): CiderAutomixInfo | null {
+  const storeInfo = appleMusicStore()?.automixInfo;
+  if (storeInfo && typeof storeInfo === "object") {
+    return {
+      itemId: String(storeInfo.itemId ?? storeInfo.itemID ?? ""),
+      nextItemId: String(storeInfo.nextItemId ?? storeInfo.nextItemID ?? ""),
+      currentStartMs: Number.isFinite(Number(storeInfo.currentStartMs ?? storeInfo.currentStart))
+        ? Number(storeInfo.currentStartMs ?? storeInfo.currentStart)
+        : null,
+      nextStartMs: Number.isFinite(Number(storeInfo.nextStartMs ?? storeInfo.nextStart))
+        ? Number(storeInfo.nextStartMs ?? storeInfo.nextStart)
+        : null,
+      bpmMatchRequired: Boolean(storeInfo.bpmMatchRequired),
+    };
+  }
+  const pInfo = ciderPlayer()?.autoMixInfo;
+  if (pInfo && typeof pInfo === "object") {
+    return {
+      itemId: String(pInfo.itemID ?? pInfo.itemId ?? ""),
+      nextItemId: String(pInfo.nextItemID ?? pInfo.nextItemId ?? ""),
+      currentStartMs: Number.isFinite(Number(pInfo.currentStart)) ? Number(pInfo.currentStart) : null,
+      nextStartMs: Number.isFinite(Number(pInfo.nextStart)) ? Number(pInfo.nextStart) : null,
+      bpmMatchRequired: Boolean(pInfo.bpmMatchRequired),
+    };
+  }
+  return null;
 }
 
 export function notify(title: string, subtitle?: string): void {

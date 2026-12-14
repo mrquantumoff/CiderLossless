@@ -6,10 +6,13 @@ export type AtmosRoutingMode =
   | "force-lossless"
   | "force-cider";
 
+export type AudioPipelineMode = "auto" | "cider-audio" | "direct";
+
 /** Plugin-only preferences, stored by Cider. Engine settings live in the engine. */
 export interface PluginSettings {
   engineUrl: string;
   atmosMode: AtmosRoutingMode;
+  audioPipeline: AudioPipelineMode;
   showQualityBadge: boolean;
   /** Bit depth / sample rate (e.g. "24/44.1") inside the quality badge. */
   showFormatInfo: boolean;
@@ -19,6 +22,7 @@ export interface PluginSettings {
 export const defaultSettings: PluginSettings = {
   engineUrl: "http://127.0.0.1:10769",
   atmosMode: "auto",
+  audioPipeline: "auto",
   showQualityBadge: true,
   showFormatInfo: true,
   checkForUpdates: true,
@@ -224,6 +228,29 @@ export interface RoutingDecision {
   reason: string;
 }
 
+/** Live state when lossless audio is routed through Cider's Web Audio pipeline. */
+export interface WebAudioState {
+  active: boolean;
+  trackId: string | null;
+  format: AudioFormatInfo | null;
+  contextSampleRateHz: number | null;
+  activeFeatures: string[];
+  nextTrackId: string | null;
+  nextReady: boolean;
+  transitionMode: "automix" | "crossfade" | "gapless" | null;
+}
+
+export const emptyWebAudioState: WebAudioState = {
+  active: false,
+  trackId: null,
+  format: null,
+  contextSampleRateHz: null,
+  activeFeatures: [],
+  nextTrackId: null,
+  nextReady: false,
+  transitionMode: null,
+};
+
 /** What the quality badge and details popover show. */
 export interface DisplayQuality {
   kind: "hi-res" | "lossless" | "atmos" | "aac" | "none";
@@ -272,6 +299,7 @@ export const losslessState = reactive({
   playback: null as PlaybackSnapshot | null,
   downloads: { ...emptyDownloadSummary } as DownloadSummary,
   routing: { route: "cider", reason: "Idle" } as RoutingDecision,
+  webAudio: { ...emptyWebAudioState } as WebAudioState,
   quality: { ...emptyQuality } as DisplayQuality,
   lastBridgeError: null as string | null,
   /** Loudness gain mirrored from Cider's player, when available. */

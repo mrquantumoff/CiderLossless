@@ -208,6 +208,12 @@ impl StreamReader {
     }
 }
 
+impl Read for StreamReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.read_blocking(buf)
+    }
+}
+
 fn cached_tracks(cache_dir: &Path) -> Vec<(PathBuf, u64)> {
     std::fs::read_dir(cache_dir)
         .into_iter()

@@ -1,4 +1,5 @@
 import {
+  AudioFormatInfo,
   CacheUsage,
   DownloadItemStatus,
   DownloadLookupItem,
@@ -15,6 +16,25 @@ export interface PlayTrackPayload {
   track_id: string;
   storefront?: string;
   start_ms?: number;
+}
+
+export interface PrepareStreamPayload {
+  track_id: string;
+  storefront?: string;
+  hi_res?: boolean;
+}
+
+export interface PreparedStreamInfo {
+  stream_id: string;
+  stream_url: string;
+  content_type: string;
+  track_id: string;
+  title: string | null;
+  artist: string | null;
+  album: string | null;
+  artwork_url: string | null;
+  duration_ms: number;
+  format: AudioFormatInfo;
 }
 
 export interface EnqueueTrackPayload {
@@ -201,6 +221,15 @@ export class EngineClient {
 
   async playTrack(payload: PlayTrackPayload): Promise<void> {
     losslessState.playback = await this.post<PlaybackSnapshot>("/api/v1/playback/play", payload);
+  }
+
+  async prepareStream(payload: PrepareStreamPayload): Promise<PreparedStreamInfo> {
+    return this.post<PreparedStreamInfo>("/api/v1/stream/prepare", payload);
+  }
+
+  resolveStreamUrl(streamPath: string): string {
+    if (/^https?:\/\//i.test(streamPath)) return streamPath;
+    return `${this.baseUrl}${streamPath.startsWith("/") ? "" : "/"}${streamPath}`;
   }
 
   async pause(): Promise<void> {

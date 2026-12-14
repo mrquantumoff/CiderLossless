@@ -3,12 +3,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use bytes::Bytes;
 use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::BroadcastStream;
@@ -29,6 +31,7 @@ use crate::ffmpeg::FfmpegFetcher;
 use crate::libs::{FetchStatus, LibFetcher};
 use crate::playback::{PlayTrackRequest, PlaybackManager, PlaybackSnapshot};
 use crate::settings::{EngineSettings, SettingsError, SettingsPatch, SettingsStore};
+use crate::stream::{parse_byte_range, PrepareStreamRequest, StreamManager};
 
 /// How long playback continues after the last Cider event stream closes. Covers a plugin
 /// reload; a Cider quit stops the music.
@@ -43,6 +46,7 @@ pub struct AppState {
     pub ffmpeg: Arc<FfmpegFetcher>,
     pub catalog: Arc<CatalogClient>,
     pub playback: Arc<PlaybackManager>,
+    pub streams: Arc<StreamManager>,
     pub downloads: Arc<DownloadManager>,
     pub clients: Arc<AtomicUsize>,
 }
@@ -79,7 +83,8 @@ pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _| is_loopback_origin(origin)))
         .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_headers(Any)
+        .expose_headers([header::CONTENT_LENGTH, header::CONTENT_RANGE, header::ACCEPT_RANGES]);
 
     Router::new()
         .route("/api/v1/health", get(handle_health))
@@ -102,6 +107,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/playback/mute", post(handle_mute))
         .route("/api/v1/playback/normalization", put(handle_normalization))
         .route("/api/v1/playback/status", get(handle_playback_status))
+        .route("/api/v1/stream/prepare", post(handle_stream_prepare))
+        .route("/api/v1/stream/{id}", get(handle_stream_get).head(handle_stream_head))
         .route("/api/v1/downloads", get(handle_downloads_list))
         .route("/api/v1/downloads/acknowledge-tos", post(handle_downloads_ack_tos))
         .route("/api/v1/downloads/enqueue", post(handle_downloads_enqueue))
@@ -258,6 +265,7 @@ async fn handle_drm_challenge(State(state): State<AppState>, Json(req): Json<Cha
 
 async fn handle_drm_logout(State(state): State<AppState>) -> Response {
     state.playback.stop();
+    state.streams.clear();
     state.downloads.cancel_all();
     match state.drm.sign_out() {
         Ok(()) => Json(state.drm.status()).into_response(),
@@ -372,6 +380,122 @@ async fn handle_normalization(State(state): State<AppState>, Json(req): Json<Nor
 
 async fn handle_playback_status(State(state): State<AppState>) -> Json<PlaybackSnapshot> {
     Json(state.playback.snapshot())
+}
+
+async fn handle_stream_prepare(
+    State(state): State<AppState>,
+    Json(req): Json<PrepareStreamRequest>,
+) -> Response {
+    info!(track_id = %req.track_id, "Lossless HTTP stream prepare requested");
+    match state.streams.prepare_track(req).await {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn handle_stream_head(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(source) = state.streams.get_source(&id) else {
+        return err_json(StatusCode::NOT_FOUND, "Stream not found");
+    };
+    let content_type = source.content_type();
+    let total = match tokio::task::spawn_blocking(move || source.total_bytes_blocking()).await {
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, total)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::empty())
+        .unwrap()
+}
+
+async fn handle_stream_get(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(source) = state.streams.get_source(&id) else {
+        return err_json(StatusCode::NOT_FOUND, "Stream not found");
+    };
+    let content_type = source.content_type();
+    let (reader, total) = match tokio::task::spawn_blocking(move || source.open_reader()).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let range_hdr = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok());
+
+    let (status, start, end) = if let Some(hdr) = range_hdr {
+        match parse_byte_range(hdr, total) {
+            Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
+            None => {
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .body(Body::empty())
+                    .unwrap();
+            }
+        }
+    } else if total == 0 {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CONTENT_LENGTH, 0)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .body(Body::empty())
+            .unwrap();
+    } else {
+        (StatusCode::OK, 0, total - 1)
+    };
+
+    let content_len = end - start + 1;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+    tokio::task::spawn_blocking(move || {
+        let mut reader = reader;
+        let mut offset = start;
+        let mut remaining = content_len;
+        let mut buf = vec![0u8; 65_536];
+        while remaining > 0 {
+            let want = (remaining as usize).min(buf.len());
+            match reader.read_at(offset, &mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    offset += n as u64;
+                    remaining -= n as u64;
+                    if tx.blocking_send(Ok(Bytes::copy_from_slice(&buf[..n]))).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+
+    let body_stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, content_len)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CACHE_CONTROL, "no-store");
+    if status == StatusCode::PARTIAL_CONTENT {
+        builder = builder.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}"));
+    }
+    builder.body(Body::from_stream(body_stream)).unwrap()
 }
 
 #[derive(Deserialize)]
@@ -623,9 +747,12 @@ impl Drop for ClientGuard {
         let state = self.state.clone();
         tokio::spawn(async move {
             tokio::time::sleep(CLIENT_GONE_GRACE).await;
-            if state.clients.load(Ordering::SeqCst) == 0 && state.playback.snapshot().track_id.is_some() {
-                info!("Cider disconnected; stopping playback");
-                state.playback.stop();
+            if state.clients.load(Ordering::SeqCst) == 0 {
+                if state.playback.snapshot().track_id.is_some() {
+                    info!("Cider disconnected; stopping playback");
+                    state.playback.stop();
+                }
+                state.streams.clear();
             }
         });
     }
@@ -699,6 +826,7 @@ mod tests {
         let catalog = Arc::new(CatalogClient::new());
         let vlc = Arc::new(VlcPlayer::new().expect("libvlc available"));
         let playback = PlaybackManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm), vlc);
+        let streams = StreamManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm));
         let downloads = DownloadManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm), false);
         let libs = LibFetcher::new(cfg.lib64_dir.clone());
 
@@ -710,6 +838,7 @@ mod tests {
             ffmpeg: FfmpegFetcher::new(),
             catalog,
             playback,
+            streams: Arc::clone(&streams),
             downloads,
             clients: Arc::new(AtomicUsize::new(0)),
         });
@@ -858,6 +987,7 @@ mod tests {
         assert_eq!(page["summary"]["queued"], 2);
 
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -868,6 +998,63 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+
+        // Lossless HTTP stream endpoint: HEAD, full GET, Range 206, and invalid Range 416.
+        let sample_wav = tmp.join("sample.wav");
+        let mut wav_bytes = crate::stream::build_wav_header(44_100, 16, 2, 16).to_vec();
+        wav_bytes.extend_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+        std::fs::write(&sample_wav, &wav_bytes).unwrap();
+        streams.insert_test_file("test-stream", sample_wav, "audio/wav");
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("HEAD")
+                    .uri("/api/v1/stream/test-stream")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
+        assert_eq!(resp.headers().get(header::CONTENT_LENGTH).unwrap(), "60");
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/stream/test-stream")
+                    .header(header::RANGE, "bytes=44-51")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(resp.headers().get(header::CONTENT_RANGE).unwrap(), "bytes 44-51/60");
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], &[0, 1, 2, 3, 4, 5, 6, 7]);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/stream/test-stream")
+                    .header(header::RANGE, "bytes=999-")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        let resp = app
+            .oneshot(Request::builder().uri("/api/v1/stream/missing").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -3,6 +3,7 @@ import { decidePlaybackRoute } from "./atmosDetector";
 import {
   appleMusicStore,
   ciderAudioElement,
+  ciderAudioFeatures,
   ciderNormalization,
   ciderOutputGain,
   isCiderAtmosEnabled,
@@ -16,6 +17,7 @@ import {
 } from "./cider";
 import { EngineClient } from "./engineClient";
 import {
+  AudioFormatInfo,
   DisplayQuality,
   emptyQuality,
   formatBitrate,
@@ -23,6 +25,7 @@ import {
   losslessState,
   PluginSettings,
 } from "./state";
+import { WebAudioBridge } from "./webAudioBridge";
 
 const TICK_MS = 250;
 /*
@@ -60,10 +63,12 @@ function startPositionMs(): number {
 }
 
 function catalogId(item: any): string | null {
+  if (!item || typeof item !== "object") return null;
+  if (typeof item.type === "string" && item.type.includes("music-video")) return null;
   const params = item?.attributes?.playParams;
-  const id = String(params?.catalogId ?? params?.id ?? "");
-  // Library-only uploads ("i.…") have no catalog stream for the engine to fetch.
-  return id && !id.startsWith("i.") ? id : null;
+  const id = String(params?.catalogId ?? item?.relationships?.catalog?.data?.[0]?.id ?? params?.id ?? item?.id ?? "").trim();
+  // Library-only uploads ("i.…") and live radio ("ra.…") have no catalog ALAC stream.
+  return id && !id.startsWith("i.") && !id.startsWith("ra.") ? id : null;
 }
 
 /**
@@ -76,6 +81,8 @@ export class PlaybackBridge {
   private boundEl: HTMLAudioElement | null = null;
   private trackKey: string | null = null;
   private routeLossless = false;
+  private useWebAudio = false;
+  private routeGen = 0;
   private mutedByUs = false;
   private savedGain: number | null = null;
   private mutedGainNode: GainNode | null = null;
@@ -89,8 +96,8 @@ export class PlaybackBridge {
   private rateShadowEl: HTMLAudioElement | null = null;
   private lastCiderTime = -1;
   private currentId: string | null = null;
-  /** Learned from each correction's residual so the next seek lands on the engine clock. */
   private engineWasReady = false;
+  private readonly webAudio: WebAudioBridge;
 
   private readonly onPlay = () => this.ciderTransport("play");
   private readonly onPause = () => this.ciderTransport("pause");
@@ -104,7 +111,13 @@ export class PlaybackBridge {
     private readonly engine: EngineClient,
     private readonly getSettings: () => PluginSettings,
     private readonly onQualityChange: () => void
-  ) {}
+  ) {
+    this.webAudio = new WebAudioBridge(
+      engine,
+      (item) => decidePlaybackRoute(item, this.getSettings().atmosMode).route === "lossless",
+      () => this.updateQuality()
+    );
+  }
 
   start() {
     this.timer = window.setInterval(() => this.tick(), TICK_MS);
@@ -115,6 +128,8 @@ export class PlaybackBridge {
     if (this.timer !== null) clearInterval(this.timer);
     this.timer = null;
     this.bindAudioElement(null);
+    this.webAudio.dispose();
+    this.useWebAudio = false;
     this.unmuteCider();
     this.engine.stop().catch(() => {});
   }
@@ -123,6 +138,14 @@ export class PlaybackBridge {
   reevaluate() {
     this.trackKey = null;
     this.tick();
+  }
+
+  private wantCiderAudioPipeline(): boolean {
+    const mode = this.getSettings().audioPipeline ?? "auto";
+    if (mode === "direct") return false;
+    if (!this.webAudio.canAttach()) return false;
+    if (mode === "cider-audio") return true;
+    return ciderAudioFeatures().anyActive;
   }
 
   private tick() {
@@ -134,22 +157,32 @@ export class PlaybackBridge {
     const engineReady = losslessState.connected && losslessState.drm.fairplay_ready;
     // Traits can arrive after the item itself (e.g. a restored queue), so they are part of the key.
     const traits = (item?.attributes?.audioTraits ?? []).join(",");
-    const key = id ? `${id}|${traits}|${this.getSettings().atmosMode}|${isCiderAtmosEnabled()}|${engineReady}` : null;
+    const wantWebAudio = this.wantCiderAudioPipeline();
+    const key = id
+      ? `${id}|${traits}|${this.getSettings().atmosMode}|${isCiderAtmosEnabled()}|${engineReady}|${wantWebAudio}`
+      : null;
     if (key !== this.trackKey) {
       this.trackKey = key;
-      this.routeTrack(item, id).catch((e) => console.error("[CiderLossless] routing failed", e));
+      this.routeTrack(item, id, wantWebAudio).catch((e) => console.error("[CiderLossless] routing failed", e));
     } else if (this.routeLossless) {
-      this.muteCider();
-      this.syncAudioLevel();
-      this.syncClock();
+      if (this.useWebAudio) {
+        this.webAudio.tick();
+      } else {
+        this.muteCider();
+        this.syncAudioLevel();
+        this.syncClock();
+      }
     }
     if (engineReady && !this.engineWasReady) losslessState.lastBridgeError = null;
     this.engineWasReady = engineReady;
     this.updateQuality();
   }
 
-  private async routeTrack(item: any, id: string | null) {
+  private async routeTrack(item: any, id: string | null, wantWebAudio: boolean) {
+    const gen = ++this.routeGen;
     const prevId = this.currentId;
+    const prevWebAudio = this.useWebAudio;
+    const wasLossless = this.routeLossless;
     this.currentId = id;
     // A different song than before: Cider's clock may still hold the previous song's position
     // for a moment, so never take the start position from it.
@@ -160,16 +193,74 @@ export class PlaybackBridge {
       return;
     }
     const decision = decidePlaybackRoute(item, this.getSettings().atmosMode);
-    losslessState.routing = decision;
     if (decision.route === "cider") {
+      losslessState.routing = decision;
       this.useCider();
       return;
     }
 
+    if (wantWebAudio) {
+      const features = ciderAudioFeatures().activeLabels;
+      losslessState.routing = {
+        route: "lossless",
+        reason: features.length
+          ? `Playing lossless through Cider Audio (${features.join(", ")})`
+          : "Playing lossless through Cider Audio",
+      };
+
+      // Switching from Direct (libVLC) -> Cider Audio on the same song: keep libVLC playing
+      // until the lossless WAV deck is buffered and ready, then hand off in one microtask.
+      const handoffFromDirect = !newSong && wasLossless && !prevWebAudio;
+      const handoffMs = handoffFromDirect
+        ? Math.round(this.engineClockMs() ?? ciderPositionMs())
+        : newSong
+        ? 0
+        : Math.round(ciderPositionMs());
+
+      const completeSwitch = () => {
+        if (gen !== this.routeGen) return;
+        if (wasLossless && !prevWebAudio) {
+          this.engine.stop().catch(() => {});
+        }
+        // Restore CiderAudio's shared gainNode (so our lossless deck is audible), while
+        // keeping Cider's own AAC <audio> element muted.
+        this.unmuteCiderAudioBus();
+        this.routeLossless = true;
+        this.useWebAudio = true;
+        losslessState.ciderLoudness = null;
+      };
+
+      if (!handoffFromDirect) {
+        completeSwitch();
+      }
+      try {
+        await this.webAudio.activateTrack(id, handoffMs, handoffFromDirect ? completeSwitch : undefined);
+        if (gen !== this.routeGen) return;
+        losslessState.lastBridgeError = null;
+      } catch (err: any) {
+        if (gen !== this.routeGen) return;
+        console.warn("[CiderLossless] Cider Audio bridge failed, falling back to Cider:", err);
+        losslessState.lastBridgeError = err?.message ?? String(err);
+        losslessState.routing = { route: "cider", reason: `Engine error: ${losslessState.lastBridgeError}` };
+        this.useCider();
+      }
+      return;
+    }
+
+    losslessState.routing = decision;
+
+    // Switching from Cider Audio -> Direct (libVLC): detach Web Audio decks cleanly first.
+    const switchingFromWebAudio = !newSong && wasLossless && prevWebAudio;
+    const directStartMs = switchingFromWebAudio ? Math.round(ciderPositionMs()) : newSong ? 0 : startPositionMs();
+    if (prevWebAudio || this.webAudio.isActive()) {
+      this.webAudio.deactivate();
+    }
+    this.useWebAudio = false;
+
     // Same song re-routed (engine reconnect, setting change) and the engine already has it:
     // keep playing instead of restarting it.
     const pb = losslessState.playback;
-    if (!newSong && this.routeLossless && pb?.track_id === id && ["playing", "paused", "loading"].includes(pb.state)) {
+    if (!newSong && !switchingFromWebAudio && this.routeLossless && pb?.track_id === id && ["playing", "paused", "loading"].includes(pb.state)) {
       this.muteCider();
       await this.syncAudioLevel();
       return;
@@ -181,14 +272,20 @@ export class PlaybackBridge {
     this.sentNormalization = "";
     try {
       await this.syncAudioLevel();
+      if (gen !== this.routeGen) return;
       await this.engine.playTrack({
         track_id: id,
         storefront: ciderStorefront() ?? undefined,
-        start_ms: newSong ? 0 : startPositionMs(),
+        start_ms: directStartMs,
       });
+      if (gen !== this.routeGen) {
+        this.engine.stop().catch(() => {});
+        return;
+      }
       if (!isCiderPlaying()) await this.engine.pause();
       losslessState.lastBridgeError = null;
     } catch (err: any) {
+      if (gen !== this.routeGen) return;
       // Fall back to Cider so music never stops silently.
       console.warn("[CiderLossless] falling back to Cider:", err);
       losslessState.lastBridgeError = err?.message ?? String(err);
@@ -198,10 +295,12 @@ export class PlaybackBridge {
   }
 
   private useCider() {
-    const wasLossless = this.routeLossless;
+    const wasDirectLossless = this.routeLossless && !this.useWebAudio;
     this.routeLossless = false;
+    this.useWebAudio = false;
+    this.webAudio.deactivate();
     this.unmuteCider();
-    if (wasLossless) this.engine.stop().catch(() => {});
+    if (wasDirectLossless) this.engine.stop().catch(() => {});
   }
 
   /**
@@ -329,7 +428,7 @@ export class PlaybackBridge {
   }
 
   private ciderTransport(kind: "play" | "pause") {
-    if (!this.routeLossless || Date.now() < this.selfSeekUntil) return;
+    if (!this.routeLossless || this.useWebAudio || Date.now() < this.selfSeekUntil) return;
     if (kind === "play") {
       this.muteCider();
       this.engine.resume().catch(() => {});
@@ -339,7 +438,7 @@ export class PlaybackBridge {
   }
 
   private ciderSeeked() {
-    if (!this.routeLossless || Date.now() < this.selfSeekUntil) return;
+    if (!this.routeLossless || this.useWebAudio || Date.now() < this.selfSeekUntil) return;
     // Only the user's seeks move the engine; Cider's own clock jumps are undone by syncClock.
     if (Date.now() - lastUserSeekTime() > USER_SEEK_WINDOW_MS) return;
     this.lastSeekAt = Date.now();
@@ -382,6 +481,21 @@ export class PlaybackBridge {
     }
   }
 
+  /**
+   * Restores CiderAudio's shared master gain node (and playbackRate shadow) so our Web Audio
+   * lossless decks are audible through Cider's pipeline, while keeping Cider's own AAC
+   * `<audio>` element muted.
+   */
+  private unmuteCiderAudioBus() {
+    this.unshadowRate();
+    this.mutedByUs = false;
+    if (this.mutedGainNode && this.savedGain !== null) this.mutedGainNode.gain.value = this.savedGain;
+    this.mutedGainNode = null;
+    this.savedGain = null;
+    const el = ciderAudioElement();
+    if (el && !el.muted) el.muted = true;
+  }
+
   private unmuteCider() {
     this.unshadowRate();
     if (!this.mutedByUs) return;
@@ -401,31 +515,38 @@ export class PlaybackBridge {
     this.onQualityChange();
   }
 
+  private formatToQuality(fmt: AudioFormatInfo): DisplayQuality {
+    const detail = [
+      fmt.codec,
+      fmt.bit_depth ? `${fmt.bit_depth}-bit` : "",
+      formatSampleRate(fmt.sample_rate),
+      formatBitrate(fmt.bitrate_kbps),
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    return {
+      kind: fmt.is_hi_res ? "hi-res" : "lossless",
+      label: fmt.is_hi_res ? "Hi-Res Lossless" : "Lossless",
+      detail,
+      source: "engine",
+      codec: fmt.codec,
+      sampleRateHz: fmt.sample_rate || null,
+      bitDepth: fmt.bit_depth || null,
+      bitrateKbps: fmt.bitrate_kbps || null,
+      channels: fmt.channels || 2,
+      isAppleDigitalMaster: fmt.is_apple_digital_master,
+      cached: fmt.cached,
+      localFile: fmt.local_file === true,
+    };
+  }
+
   private computeQuality(): DisplayQuality {
+    if (this.routeLossless && this.useWebAudio && losslessState.webAudio.format) {
+      return this.formatToQuality(losslessState.webAudio.format);
+    }
     const fmt = losslessState.playback?.format;
-    if (this.routeLossless && fmt) {
-      const detail = [
-        fmt.codec,
-        fmt.bit_depth ? `${fmt.bit_depth}-bit` : "",
-        formatSampleRate(fmt.sample_rate),
-        formatBitrate(fmt.bitrate_kbps),
-      ]
-        .filter(Boolean)
-        .join(" · ");
-      return {
-        kind: fmt.is_hi_res ? "hi-res" : "lossless",
-        label: fmt.is_hi_res ? "Hi-Res Lossless" : "Lossless",
-        detail,
-        source: "engine",
-        codec: fmt.codec,
-        sampleRateHz: fmt.sample_rate || null,
-        bitDepth: fmt.bit_depth || null,
-        bitrateKbps: fmt.bitrate_kbps || null,
-        channels: fmt.channels || 2,
-        isAppleDigitalMaster: fmt.is_apple_digital_master,
-        cached: fmt.cached,
-        localFile: fmt.local_file === true,
-      };
+    if (this.routeLossless && !this.useWebAudio && fmt) {
+      return this.formatToQuality(fmt);
     }
 
     const stream = ciderStreamFlavor();
