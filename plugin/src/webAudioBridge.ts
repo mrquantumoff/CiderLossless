@@ -53,6 +53,25 @@ function copyPreservesPitch(from: HTMLAudioElement, to: HTMLAudioElement): void 
 }
 
 /**
+ * Where a deck joins MKLite's graph. Older Cider builds expose the per-track filter chain
+ * (`primaryFilterNode`, `nextStagingGainNode`); newer ones only expose the gain nodes. Either
+ * way the deck must enter at or before the gain node, which carries volume, Sound Check and
+ * crossfade ramps: joining further down (occlusion bus, middleware) ignores the volume slider.
+ */
+function primaryInput(player: any): AudioNode | null {
+  return unwrapRaw(player?.primaryFilterNode ?? player?.primaryGainNode ?? null);
+}
+
+function nextInput(player: any): AudioNode | null {
+  return unwrapRaw(player?.nextStagingGainNode ?? player?.nextFilterNode ?? player?.nextGainNode ?? null);
+}
+
+/** The node that becomes `primaryInput` once MKLite promotes the next pipeline. */
+function nextPromotedInput(player: any): AudioNode | null {
+  return unwrapRaw(player?.nextFilterNode ?? player?.nextGainNode ?? null);
+}
+
+/**
  * Feeds decoded lossless audio from the local engine directly into Cider's MKLite Web Audio
  * graph (primary + next decks), bypassing only Cider's AAC `MediaElementAudioSourceNode`s.
  *
@@ -126,7 +145,7 @@ export class WebAudioBridge {
   canAttach(): boolean {
     const player = ciderPlayer();
     const ctx = ciderAudioContext();
-    return Boolean(ctx && player && (player.primaryFilterNode || (globalThis as any).occlusionBus?.input || (globalThis as any).middlewareNode));
+    return Boolean(ctx && player && primaryInput(player));
   }
 
   isActive(): boolean {
@@ -188,7 +207,7 @@ export class WebAudioBridge {
       this.muteElement(player.audio);
       this.hijackSource(
         player.primaryMediaElementSource,
-        player.primaryFilterNode ?? (globalThis as any).occlusionBus?.input ?? (globalThis as any).middlewareNode ?? null,
+        primaryInput(player),
         player.primaryAnalyserNode ?? null
       );
       if (this.primaryDeck) {
@@ -452,18 +471,13 @@ export class WebAudioBridge {
   }
 
   private attachDeckToPrimary(player: any, deck: LosslessDeck): void {
-    const filter: AudioNode | null = unwrapRaw(
-      player.primaryFilterNode ??
-        (globalThis as any).occlusionBus?.input ??
-        (globalThis as any).middlewareNode ??
-        null
-    );
+    const filter = primaryInput(player);
     if (!filter) return;
     const analyser: AnalyserNode | null = unwrapRaw(player.primaryAnalyserNode ?? null);
 
     // Belt-and-suspenders: both mute Cider's AAC element and disconnect its Web Audio source.
     this.muteElement(player.audio);
-    this.hijackSource(player.primaryMediaElementSource, player.primaryFilterNode ?? filter, analyser);
+    this.hijackSource(player.primaryMediaElementSource, filter, analyser);
 
     // If this deck was promoted from `nextDeck`, it is already feeding `primaryFilterNode` via
     // MKLite's `nextStagingGainNode` (at unity gain). Do NOT double-connect to `primaryFilterNode`!
@@ -487,8 +501,8 @@ export class WebAudioBridge {
   }
 
   private attachDeckToNext(player: any, deck: LosslessDeck, fadeInMs = 0): void {
-    const staging: AudioNode | null = unwrapRaw(player.nextStagingGainNode ?? player.nextFilterNode ?? null);
-    const filter: AudioNode | null = unwrapRaw(player.nextFilterNode ?? staging);
+    const staging = nextInput(player);
+    const filter = nextPromotedInput(player);
     if (!staging || !filter) return;
     const analyser: AnalyserNode | null = unwrapRaw(player.nextAnalyserNode ?? null);
 
@@ -590,7 +604,7 @@ export class WebAudioBridge {
     const promotedIsOurNext =
       this.nextDeck.trackId !== null &&
       this.nextDeck.connectedNode !== null &&
-      this.nextDeck.ownedFilterNode === unwrapRaw(player.primaryFilterNode);
+      this.nextDeck.ownedFilterNode === primaryInput(player);
 
     this.transitionActive = false;
     this.transitionMode = null;
@@ -748,7 +762,7 @@ export class WebAudioBridge {
       if (
         this.nextDeck.trackId === cand.catalogId &&
         this.nextDeck.el.readyState >= 2 &&
-        player.nextStagingGainNode &&
+        nextInput(player) &&
         this.canRouteTrackLossless(cand.item)
       ) {
         this.attachDeckToNext(player, this.nextDeck);
@@ -809,7 +823,7 @@ export class WebAudioBridge {
         }
 
         if (player && this.canRouteTrackLossless(item)) {
-          if (player.nextStagingGainNode || player.nextFilterNode) {
+          if (nextInput(player)) {
             this.attachDeckToNext(player, deck, urgentFadeIn ? 15 : 0);
           }
           if (this.transitionActive && this.transitionTargetTrackId === catalogId) {
@@ -934,7 +948,7 @@ export class WebAudioBridge {
     const nextEl = unwrapRaw(player.nextAudio);
     if (!(nextEl instanceof HTMLAudioElement)) return;
 
-    if (deck.el.readyState >= 2 && (player.nextStagingGainNode || player.nextFilterNode)) {
+    if (deck.el.readyState >= 2 && nextInput(player)) {
       const nextItem = findQueueTrackById(player.nextItemId ?? deck.trackId);
       if (this.canRouteTrackLossless(nextItem)) {
         this.attachDeckToNext(player, deck);

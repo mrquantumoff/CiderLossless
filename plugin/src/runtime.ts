@@ -1,4 +1,5 @@
 import { saveConfig } from "@ciderapp/pluginkit";
+import { nextTick } from "vue";
 import type { EngineClient } from "./engineClient";
 import type { PlaybackBridge } from "./playbackBridge";
 import type { QualityBadge } from "./qualityBadge";
@@ -31,7 +32,8 @@ export function usePluginConfig(): PluginSettings {
 
 /** Persists plugin settings and applies them to the running bridge, badge and engine client. */
 export function applyPluginSettings() {
-  saveConfig();
+  // pluginkit copies the config ref into Cider's config from a watcher; save after it has run.
+  nextTick(() => saveConfig());
   const cfg = usePluginConfig();
   if (!runtime) return;
   runtime.engine.setBaseUrl(cfg.engineUrl);

@@ -108,18 +108,23 @@ export function ciderAudioContext(): AudioContext | null {
   return ctx && typeof ctx.createGain === "function" && ctx.state !== "closed" ? (ctx as AudioContext) : null;
 }
 
-export type CiderListeningMode = "off" | "game" | "antifatigue";
+/** "off", "game", "antifatigue", "cozy", or whatever mode a newer Cider adds. */
+export type CiderListeningMode = string;
 
 export function ciderListeningMode(): CiderListeningMode {
   const mode = ciderSetting<string>("audio.occlusion.mode");
-  if (mode === "game" || mode === "antifatigue") return mode;
-  return "off";
+  return typeof mode === "string" && mode ? mode : "off";
 }
 
 export function listeningModeLabel(mode: CiderListeningMode): string {
-  if (mode === "game") return "Gaming";
-  if (mode === "antifatigue") return "Unwind";
-  return "Off";
+  const labels: Record<string, string> = { off: "Off", game: "Gaming", antifatigue: "Unwind", cozy: "Cozy" };
+  return labels[mode] ?? mode.charAt(0).toUpperCase() + mode.slice(1);
+}
+
+/** Cider's "Radio Sound" effect (audio.radio.mode), or null when off. */
+export function ciderRadioSound(): string | null {
+  const mode = ciderSetting<string>("audio.radio.mode");
+  return typeof mode === "string" && mode && mode !== "off" ? mode : null;
 }
 
 export interface CiderAudioFeatures {
@@ -145,6 +150,7 @@ export interface CiderAudioFeatures {
  */
 export function ciderAudioFeatures(): CiderAudioFeatures {
   const listeningMode = ciderListeningMode();
+  const radioSound = ciderRadioSound();
   const crossfadeDurationSec = Math.max(0, Number(ciderSetting("audio.crossfade.durationSec")) || 0);
   const crossfade = ciderSetting<boolean>("audio.crossfade.enabled") === true && crossfadeDurationSec > 0;
   const smoothSkip = crossfade && ciderSetting<boolean>("audio.crossfade.skipEnabled") === true;
@@ -176,6 +182,7 @@ export function ciderAudioFeatures(): CiderAudioFeatures {
 
   const activeLabels: string[] = [];
   if (listeningMode !== "off") activeLabels.push(`Listening Mode (${listeningModeLabel(listeningMode)})`);
+  if (radioSound) activeLabels.push("Radio Sound");
   if (automix) activeLabels.push("Automix");
   if (crossfade) activeLabels.push(`Crossfade (${crossfadeDurationSec}s)`);
   if (equalizer) activeLabels.push("Equalizer");
@@ -185,7 +192,7 @@ export function ciderAudioFeatures(): CiderAudioFeatures {
   if (playbackRate !== 1) activeLabels.push(`Speed (${playbackRate.toFixed(2)}×)`);
 
   const anyActive = activeLabels.length > 0;
-  const signature = `${listeningMode}|${crossfade ? crossfadeDurationSec : 0}|${automix ? 1 : 0}|${
+  const signature = `${listeningMode}|${radioSound ?? ""}|${crossfade ? crossfadeDurationSec : 0}|${automix ? 1 : 0}|${
     equalizer ? 1 : 0
   }|${ciderAudio ? ciderAudioEffects.join(",") : ""}|${playbackRate.toFixed(2)}`;
 
