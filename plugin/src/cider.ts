@@ -236,6 +236,29 @@ export function ciderPositionMs(): number {
   return ciderTrackTimeSec() * 1000;
 }
 
+/** Seconds left in the current track by Cider's own clock, or null if unknown. */
+export function ciderRemainingSec(): number | null {
+  const store = appleMusicStore();
+  const dur = Number(store?.duration);
+  const t = Number(store?.currentTime);
+  return Number.isFinite(dur) && dur > 0 && Number.isFinite(t) ? Math.max(0, dur - t) : null;
+}
+
+/** Whether Cider's player holds a separate next-track element (needed for crossfade and Automix). */
+export function ciderHasNextElement(): boolean {
+  return ciderPlayer()?.nextAudio instanceof HTMLAudioElement;
+}
+
+/**
+ * Asks Cider's player to (re)load the next track. It picks the handoff itself: a seamless
+ * append when crossfade and Automix are off, a second element when either is on.
+ */
+export function preloadCiderNext(catalogId: string, item: AnyRecord | null): Promise<void> {
+  const player = ciderPlayer();
+  if (typeof player?.preloadNextByID !== "function") return Promise.resolve();
+  return Promise.resolve(player.preloadNextByID(catalogId, item ?? null));
+}
+
 export function isCiderPlaying(): boolean {
   return appleMusicStore()?.isPlaying === true;
 }

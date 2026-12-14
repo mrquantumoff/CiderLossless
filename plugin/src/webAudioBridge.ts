@@ -10,6 +10,7 @@ import {
   findQueueTrackById,
   unwrapRaw,
 } from "./cider";
+import { CiderNextArmer } from "./ciderNextArm";
 import { EngineClient, PreparedStreamInfo } from "./engineClient";
 import { emptyWebAudioState, losslessState } from "./state";
 
@@ -100,6 +101,7 @@ export class WebAudioBridge {
   private trackStartedAt = 0;
 
   private transitionActive = false;
+  private readonly nextArmer = new CiderNextArmer();
   private transitionMode: "automix" | "crossfade" | "gapless" | null = null;
   private transitionTargetTrackId: string | null = null;
 
@@ -327,6 +329,7 @@ export class WebAudioBridge {
     if (player) {
       this.bindPlayerEvents(player);
       this.maybePreloadNext();
+      this.nextArmer.tick(this.primaryDeck?.trackId ?? null, this.transitionActive);
     }
     this.publishState();
   }
