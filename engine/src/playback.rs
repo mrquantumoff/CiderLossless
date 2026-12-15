@@ -632,6 +632,7 @@ impl PlaybackManager {
         }
         self.vlc.stop();
         self.native.stop();
+        *self.output_fallback.lock().unwrap() = None;
         {
             let mut snap = self.snapshot.lock().unwrap();
             *snap = PlaybackSnapshot::default();

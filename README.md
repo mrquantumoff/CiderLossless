@@ -58,7 +58,7 @@ The engine log is at `%APPDATA%\cider-lossless\engine.log` (Start menu → *Cide
 
 **Bit-perfect output on Windows.** *Settings → Playback → Output* picks where direct playback goes:
 
-- **Follow Cider** (default) uses WASAPI exclusive whenever Cider's own output is set to WASAPI exclusive, on the same device.
+- **Follow Cider** (default) asks for WASAPI exclusive on Cider's device whenever Cider's own output is set to WASAPI exclusive.
 - **WASAPI exclusive** takes the chosen device and plays each track at its own sample rate and bit depth.
 - **ASIO** plays through the chosen ASIO driver at each track's sample rate.
 - **Shared** goes through the Windows mixer.

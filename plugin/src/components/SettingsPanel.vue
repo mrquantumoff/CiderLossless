@@ -100,7 +100,7 @@ const outputDesc = computed(() => {
     default:
       return ciderExclusiveOutputDevice() === null
         ? "Uses Cider's output setting, currently shared mode. Choose WASAPI exclusive in Cider's audio settings, or here, for bit-perfect output."
-        : "Uses Cider's output setting, currently WASAPI exclusive: tracks play bit-perfect at their own sample rate on Cider's output device.";
+        : "Uses Cider's output setting, currently WASAPI exclusive: tracks play bit-perfect at their own sample rate on Cider's device. If Cider is holding the device itself, lossless plays through Cider's audio pipeline.";
   }
 });
 const deviceChoices = computed(() => {

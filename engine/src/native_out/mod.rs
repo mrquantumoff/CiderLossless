@@ -5,6 +5,9 @@
 //! rate, converting each sample into the device's format. With unity gain and a device format
 //! at least as wide as the source, the samples reach the driver unchanged.
 
+// The sinks are Windows-only; elsewhere only the system output is offered.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -515,18 +518,21 @@ fn decode_loop(
     start_frame: u64,
 ) -> anyhow::Result<()> {
     let stopped = || shared.state.lock().unwrap().stopped;
+    // A newer seek or stop makes the current skip pointless.
+    let superseded = || stopped() || commands.0.lock().unwrap().is_some();
     let mut epoch = shared.state.lock().unwrap().epoch;
     let mut source = media.open()?;
-    source.skip(start_frame)?;
+    source.skip(start_frame, &superseded)?;
     let mut chunk = Vec::with_capacity(4096 * shared.channels);
     loop {
         if stopped() {
             return Ok(());
         }
-        if let Some(Command::Seek { epoch: e, frame }) = commands.0.lock().unwrap().take() {
+        let command = commands.0.lock().unwrap().take();
+        if let Some(Command::Seek { epoch: e, frame }) = command {
             epoch = e;
             source = media.open()?;
-            source.skip(frame)?;
+            source.skip(frame, &superseded)?;
         }
         chunk.clear();
         let n = source.read(4096, &mut chunk)?;
@@ -639,7 +645,7 @@ mod tests {
         println!("{info:?}");
         std::thread::sleep(std::time::Duration::from_millis(1500));
         let st = player.status();
-        println!("after 1.5 s: {} ms, {}", st.position_ms, st.state);
+        println!("after 1.5 s: {} ms, {} {:?}", st.position_ms, st.state, player.error());
         assert_eq!(st.state, "playing");
         assert!((11_300..=11_600).contains(&st.position_ms), "position follows the device clock");
 

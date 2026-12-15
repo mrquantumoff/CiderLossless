@@ -39,9 +39,10 @@ pub(super) trait PcmSource: Send {
     /// Appends up to `max_frames` frames to `out`; 0 at the end of the track.
     fn read(&mut self, max_frames: usize, out: &mut Vec<i32>) -> anyhow::Result<usize>;
 
-    fn skip(&mut self, mut frames: u64) -> anyhow::Result<()> {
+    /// Decodes and drops `frames` frames; stops early once `cancelled` returns true.
+    fn skip(&mut self, mut frames: u64, cancelled: &dyn Fn() -> bool) -> anyhow::Result<()> {
         let mut scratch = Vec::new();
-        while frames > 0 {
+        while frames > 0 && !cancelled() {
             scratch.clear();
             let n = self.read(frames.min(16384) as usize, &mut scratch)?;
             if n == 0 {

@@ -169,13 +169,20 @@ fn open_client(device_id: &str, rate: u32, channels: u32, src_bits: u32) -> Resu
     let activate = || unsafe { dev.Activate::<IAudioClient>(CLSCTX_ALL, None) }.map_err(|e| failed("activate", e));
     let client = activate()?;
 
-    let format = candidates(src_bits)
-        .into_iter()
-        .find(|f| {
-            let wfx = wave_format(*f, rate, channels);
-            unsafe { client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &wfx.Format, None) }.is_ok()
-        })
-        .ok_or_else(|| OpenError::Unsupported(format!("{name} can't play {} kHz in exclusive mode", rate as f64 / 1000.0)))?;
+    let mut format = None;
+    for f in candidates(src_bits) {
+        let wfx = wave_format(f, rate, channels);
+        let hr = unsafe { client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &wfx.Format, None) };
+        if hr == AUDCLNT_E_DEVICE_IN_USE {
+            return Err(OpenError::Busy(name));
+        }
+        if hr.is_ok() {
+            format = Some(f);
+            break;
+        }
+    }
+    let format =
+        format.ok_or_else(|| OpenError::Unsupported(format!("{name} can't play {} kHz in exclusive mode", rate as f64 / 1000.0)))?;
     let wfx = wave_format(format, rate, channels);
 
     let mut period = 0i64;
