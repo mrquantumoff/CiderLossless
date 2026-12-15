@@ -412,6 +412,17 @@ export function notify(title: string, subtitle?: string): void {
   }
 }
 
+/**
+ * Cider 4 for Windows can render through its own WASAPI exclusive host
+ * (Settings → Audio → Output: `audio.hostAudioCapture.mode` "exclusive"). Returns the endpoint it
+ * uses, "" for the default device, or null when Cider plays in shared mode.
+ */
+export function ciderExclusiveOutputDevice(): string | null {
+  if (ciderSetting<string>("audio.hostAudioCapture.mode") !== "exclusive") return null;
+  const id = ciderSetting<string>("audio.hostAudioCapture.deviceId") ?? "";
+  return id === "default" ? "" : id;
+}
+
 /** Opens `url` in the system browser. A plain link or `window.open` stays inside Cider's WebView. */
 export function openExternal(url: string): void {
   const host = (globalThis as any).chrome?.webview?.hostObjects?.windowControls;

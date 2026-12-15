@@ -22,6 +22,7 @@ import { QualityBadge } from "./qualityBadge";
 import { setPluginRuntime } from "./runtime";
 import { defaultSettings, losslessState } from "./state";
 import { startUpdateChecks } from "./updates";
+import { OutputSync } from "./outputSync";
 
 const pinia = createPinia();
 
@@ -53,7 +54,8 @@ const { plugin, setupConfig, customElementName } = definePluginContext({
     const badge = new QualityBadge(openDetails);
     const engine = new EngineClient(cfg.value.engineUrl, () => badge.update());
     const bridge = new PlaybackBridge(engine, () => cfg.value, () => badge.update());
-    setPluginRuntime({ engine, bridge, badge, openSettings, openDetails, openDownloads }, () => cfg.value);
+    const outputSync = new OutputSync(engine, () => cfg.value);
+    setPluginRuntime({ engine, bridge, badge, outputSync, openSettings, openDetails, openDownloads }, () => cfg.value);
 
     addMainMenuEntry({ label: "Cider Lossless…", onClick: openSettings });
     addMainMenuEntry({ label: "Cider Lossless Downloads…", onClick: openDownloads });
@@ -71,6 +73,7 @@ const { plugin, setupConfig, customElementName } = definePluginContext({
     badge.setEnabled(cfg.value.showQualityBadge, cfg.value.showFormatInfo !== false);
     badge.start();
     bridge.start();
+    outputSync.start(() => bridge.reevaluate());
     new AudioMenuSection().start();
     new PageDownloads().start();
     new DownloadsDock().start();

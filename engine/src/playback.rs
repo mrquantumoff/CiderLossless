@@ -18,6 +18,8 @@ use crate::loudness;
 use crate::settings::SettingsStore;
 use crate::drm::{DrmManager, FairPlayKeySession};
 use crate::vlc::VlcPlayer;
+use crate::native_out::{Media, NativePlayer, NativeTrack, OpenError};
+use crate::settings::OutputMode;
 use crate::download_index::{DownloadIndex, IndexEntry};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +58,9 @@ pub struct PlaybackSnapshot {
     pub output: Option<crate::output::OutputInfo>,
     /// Unix time in ms when `position_ms` was sampled, so clients can extrapolate the clock.
     pub sampled_at_ms: u64,
+    /// Exclusive output was requested but another app holds the device in exclusive mode.
+    #[serde(default)]
+    pub output_busy: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +126,7 @@ impl Default for PlaybackSnapshot {
             normalization: NormalizationInfo { enabled: false, target_lufs: loudness::DEFAULT_TARGET_LUFS, gain_db: None },
             output: None,
             sampled_at_ms: 0,
+            output_busy: false,
         }
     }
 }
@@ -148,6 +154,9 @@ pub struct PlaybackManager {
     catalog: Arc<CatalogClient>,
     drm: Arc<DrmManager>,
     vlc: Arc<VlcPlayer>,
+    native: NativePlayer,
+    /// Why the last track fell back from exclusive to system output.
+    output_fallback: Mutex<Option<OpenError>>,
     gen_counter: AtomicU64,
     active_job: Mutex<Option<ActiveJob>>,
     snapshot: Mutex<PlaybackSnapshot>,
@@ -184,6 +193,8 @@ impl PlaybackManager {
             catalog,
             drm,
             vlc,
+            native: NativePlayer::default(),
+            output_fallback: Mutex::new(None),
             gen_counter: AtomicU64::new(0),
             active_job: Mutex::new(None),
             snapshot: Mutex::new(PlaybackSnapshot::default()),
@@ -202,8 +213,8 @@ impl PlaybackManager {
             .name("vlc-clock".into())
             .spawn(move || {
                 while let Some(mgr) = weak.upgrade() {
-                    let st = mgr.vlc.status();
-                    mgr.clock.lock().unwrap().observe(st.position_ms, st.state == "playing", std::time::Instant::now());
+                    let (position_ms, state) = mgr.out_status();
+                    mgr.clock.lock().unwrap().observe(position_ms, state == "playing", std::time::Instant::now());
                     drop(mgr);
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
@@ -218,9 +229,11 @@ impl PlaybackManager {
             .spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 let Some(mgr) = weak.upgrade() else { break };
-                let playing = mgr.vlc.status().state == "playing";
+                let playing = mgr.out_status().1 == "playing";
                 let format = mgr.snapshot.lock().unwrap().format.clone();
                 let info = match (playing, format) {
+                    (true, Some(_)) if mgr.native.is_active() => mgr.native.output_info(mgr.settings.get().output_mode),
+                    (true, Some(_)) if cfg!(windows) => Some(mgr.shared_output_info()),
                     (true, Some(f)) => {
                         let unity = mgr.level.lock().unwrap().vlc_volume() == 100;
                         crate::output::probe(f.sample_rate, f.bit_depth, unity)
@@ -240,16 +253,72 @@ impl PlaybackManager {
             .expect("spawn output probe thread");
     }
 
+    /// Position and state of whichever output is playing.
+    fn out_status(&self) -> (i64, &'static str) {
+        if self.native.is_active() {
+            let st = self.native.status();
+            (st.position_ms, st.state)
+        } else {
+            let st = self.vlc.status();
+            (st.position_ms, st.state)
+        }
+    }
+
+    /// Windows shared-mode output, and why it isn't exclusive.
+    fn shared_output_info(&self) -> crate::output::OutputInfo {
+        let reason = match self.output_fallback.lock().unwrap().as_ref() {
+            Some(e) => format!("Exclusive output unavailable: {e}"),
+            None => "Shared mode goes through the Windows mixer".to_string(),
+        };
+        crate::output::OutputInfo {
+            device: "Windows (shared mode)".into(),
+            sample_rate: 0,
+            format: String::new(),
+            bit_perfect: false,
+            reasons: vec![reason],
+        }
+    }
+
+    /// Starts `media` on the configured output. Exclusive modes fall back to libVLC when the
+    /// device can't be opened, e.g. it is busy or doesn't support the track's sample rate.
+    fn start_output(&self, media: Media, sample_rate: u32, bit_depth: u32, channels: u32, start_ms: Option<i64>) -> anyhow::Result<()> {
+        self.native.stop();
+        let settings = self.settings.get();
+        *self.output_fallback.lock().unwrap() = None;
+        if settings.output_mode != OutputMode::System {
+            let track = NativeTrack { media, sample_rate, bit_depth, channels, start_ms: start_ms.unwrap_or(0) };
+            let media = match self.native.load(track, settings.output_mode, &settings.output_device) {
+                Ok(_) => return Ok(()),
+                Err((e, media)) => {
+                    warn!(error = %e, "Exclusive output unavailable; using system output");
+                    *self.output_fallback.lock().unwrap() = Some(e);
+                    media
+                }
+            };
+            return self.start_vlc(media, start_ms);
+        }
+        self.start_vlc(media, start_ms)
+    }
+
+    fn start_vlc(&self, media: Media, start_ms: Option<i64>) -> anyhow::Result<()> {
+        match media {
+            Media::Stream(stream) => self.vlc.load_stream(stream.open_reader()?, start_ms)?,
+            Media::File { path, .. } => self.vlc.load_file(&path, start_ms)?,
+        }
+        Ok(())
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<PlaybackSnapshot> {
         self.events_tx.subscribe()
     }
 
     pub fn snapshot(&self) -> PlaybackSnapshot {
-        let vlc_st = self.vlc.status();
+        let (_, out_state) = self.out_status();
         let mut snap = self.snapshot.lock().unwrap().clone();
         snap.position_ms = self.clock.lock().unwrap().now_ms(std::time::Instant::now()).round() as i64;
         snap.sampled_at_ms = unix_ms();
-        snap.muted = vlc_st.muted;
+        snap.muted = if self.native.is_active() { self.native.muted() } else { self.vlc.status().muted };
+        snap.output_busy = matches!(*self.output_fallback.lock().unwrap(), Some(OpenError::Busy(_)));
         {
             let level = self.level.lock().unwrap();
             snap.volume = level.volume;
@@ -258,8 +327,11 @@ impl PlaybackManager {
         snap.output = self.output.lock().unwrap().clone();
         if snap.track_id.is_some() && snap.error.is_none() {
             // Preserve "loading" while VLC is still starting up
-            if !(snap.state == "loading" && vlc_st.state == "idle") {
-                snap.state = vlc_st.state.to_string();
+            if !(snap.state == "loading" && out_state == "idle") {
+                snap.state = out_state.to_string();
+            }
+            if out_state == "error" {
+                snap.error = self.native.error();
             }
         }
         snap
@@ -282,6 +354,7 @@ impl PlaybackManager {
             prev.stream.abort();
         }
         self.vlc.stop();
+        self.native.stop();
         self.clock.lock().unwrap().restart(req.start_ms.unwrap_or(0), std::time::Instant::now());
 
         let settings = self.settings.get();
@@ -341,8 +414,13 @@ impl PlaybackManager {
                 initial_bitrate
             };
 
-            let reader = cached_stream.open_reader()?;
-            self.vlc.load_stream(reader, req.start_ms)?;
+            self.start_output(
+                Media::Stream(Arc::clone(&cached_stream)),
+                variant.sample_rate,
+                variant.bit_depth,
+                variant.channels,
+                req.start_ms,
+            )?;
 
             *self.active_job.lock().unwrap() = Some(ActiveJob {
                 stream: cached_stream,
@@ -386,7 +464,6 @@ impl PlaybackManager {
         let media = CbcsMediaPlaylist::fetch(self.catalog.http(), &variant.url).await?;
 
         let (stream, writer) = ProgressiveStream::create(&self.config.cache_dir, &cache_key)?;
-        let reader = stream.open_reader()?;
 
         *self.active_job.lock().unwrap() = Some(ActiveJob {
             stream: Arc::clone(&stream),
@@ -417,8 +494,14 @@ impl PlaybackManager {
         }
         self.emit();
 
-        // Start libVLC immediately on the progressive stream (blocks on first bytes until init+frag0 land)
-        self.vlc.load_stream(reader, req.start_ms)?;
+        // Start output immediately on the progressive stream (it blocks on the first bytes until init+frag0 land)
+        self.start_output(
+            Media::Stream(Arc::clone(&stream)),
+            variant.sample_rate,
+            variant.bit_depth,
+            variant.channels,
+            req.start_ms,
+        )?;
 
         // Spawn blocking decryptor thread to download + FairPlay-decrypt the fMP4 fragments
         let mgr = Arc::clone(self);
@@ -490,7 +573,13 @@ impl PlaybackManager {
         }
 
         let path = std::path::PathBuf::from(&entry.path);
-        self.vlc.load_file(&path, req.start_ms)?;
+        self.start_output(
+            Media::File { path: path.clone(), bit_depth: entry.bit_depth },
+            entry.sample_rate,
+            entry.bit_depth,
+            2,
+            req.start_ms,
+        )?;
 
         let duration_ms = song.as_ref().map(|s| s.duration_ms).unwrap_or(0);
         let file_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -526,11 +615,13 @@ impl PlaybackManager {
 
     pub fn pause(&self) {
         self.vlc.pause();
+        self.native.pause();
         self.emit();
     }
 
     pub fn resume(&self) {
         self.vlc.resume();
+        self.native.resume();
         self.emit();
     }
 
@@ -540,6 +631,7 @@ impl PlaybackManager {
             prev.stream.abort();
         }
         self.vlc.stop();
+        self.native.stop();
         {
             let mut snap = self.snapshot.lock().unwrap();
             *snap = PlaybackSnapshot::default();
@@ -550,6 +642,7 @@ impl PlaybackManager {
     pub fn seek_ms(&self, pos_ms: i64) {
         self.clock.lock().unwrap().restart(pos_ms, std::time::Instant::now());
         self.vlc.seek_ms(pos_ms);
+        self.native.seek_ms(pos_ms);
         self.emit();
     }
 
@@ -572,8 +665,12 @@ impl PlaybackManager {
     }
 
     fn apply_level(&self) {
-        let vol = self.level.lock().unwrap().vlc_volume();
+        let (vol, amplitude) = {
+            let level = self.level.lock().unwrap();
+            (level.vlc_volume(), level.amplitude())
+        };
         self.vlc.set_volume(vol);
+        self.native.set_gain(amplitude);
     }
 
     /// Reads the track's Sound Check gain from its preview (cached per track) and applies it
@@ -614,6 +711,7 @@ impl PlaybackManager {
 
     pub fn set_mute(&self, muted: bool) {
         self.vlc.set_mute(muted);
+        self.native.set_mute(muted);
         self.emit();
     }
 }

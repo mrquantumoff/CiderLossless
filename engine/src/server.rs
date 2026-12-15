@@ -124,6 +124,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/downloads/item/{id}/cancel", post(handle_downloads_item_cancel))
         .route("/api/v1/downloads/pick-folder", post(handle_downloads_pick_folder))
         .route("/api/v1/downloads/open-folder", post(handle_downloads_open_folder))
+        .route("/api/v1/output/devices", get(handle_output_devices))
         .route("/api/v1/events", get(handle_events))
         .layer(cors)
         .with_state(state)
@@ -686,6 +687,13 @@ async fn handle_downloads_open_folder(State(state): State<AppState>) -> Response
     let dir = state.settings.get().resolved_download_dir();
     match download::open_folder(&dir) {
         Ok(()) => Json(OkResp { ok: true }).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn handle_output_devices() -> Response {
+    match tokio::task::spawn_blocking(crate::native_out::list_devices).await {
+        Ok(devices) => Json(devices).into_response(),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

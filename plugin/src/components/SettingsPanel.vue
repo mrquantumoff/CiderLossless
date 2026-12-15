@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import StSwitch from "./StSwitch.vue";
 import { closeModalOf } from "../modal";
 import PluginConfig from "../plugin.config";
@@ -10,9 +10,11 @@ import {
   formatBytes,
   losslessState,
   MAX_PARALLEL_DOWNLOADS,
+  OutputChoice,
+  OutputDevices,
 } from "../state";
 import { applyPluginSettings, getPluginRuntime, usePluginConfig } from "../runtime";
-import { ciderAudioFeatures, ciderNormalization, ciderStorefront, openExternal } from "../cider";
+import { ciderAudioFeatures, ciderExclusiveOutputDevice, ciderNormalization, ciderStorefront, openExternal } from "../cider";
 import { downloadEntireLibrary } from "../downloadActions";
 import { EngineError } from "../engineClient";
 import { checkForUpdate, INSTALL_COMMAND, IS_WINDOWS } from "../updates";
@@ -78,6 +80,49 @@ const currentPipelineMode = computed<AudioPipelineMode>({
   },
 });
 const pipelineDesc = computed(() => pipelineModes.find((m) => m.value === currentPipelineMode.value)?.desc ?? "");
+const outputModes: { value: OutputChoice; label: string }[] = [
+  { value: "cider", label: "Follow Cider" },
+  { value: "system", label: "Shared (Windows mixer)" },
+  { value: "wasapi-exclusive", label: "WASAPI exclusive" },
+  { value: "asio", label: "ASIO" },
+];
+const outputDevices = ref<OutputDevices | null>(null);
+const ciderOutputTick = ref(0);
+const outputDesc = computed(() => {
+  void ciderOutputTick.value;
+  switch (cfg.outputMode ?? "cider") {
+    case "system":
+      return "Plays through the Windows mixer, which resamples to the rate set for the device.";
+    case "wasapi-exclusive":
+      return "Takes the device for itself and plays each track bit-perfect at its own sample rate and bit depth. Other apps are silent meanwhile.";
+    case "asio":
+      return "Plays bit-perfect through the ASIO driver at each track's own sample rate. Other apps can't use the driver meanwhile.";
+    default:
+      return ciderExclusiveOutputDevice() === null
+        ? "Uses Cider's output setting, currently shared mode. Choose WASAPI exclusive in Cider's audio settings, or here, for bit-perfect output."
+        : "Uses Cider's output setting, currently WASAPI exclusive: tracks play bit-perfect at their own sample rate on Cider's output device.";
+  }
+});
+const deviceChoices = computed(() => {
+  const list = cfg.outputMode === "asio" ? outputDevices.value?.asio : outputDevices.value?.wasapi;
+  return list ?? [];
+});
+
+async function loadOutputDevices() {
+  if (!IS_WINDOWS) return;
+  try {
+    outputDevices.value = (await engine()?.outputDevices()) ?? null;
+  } catch {
+    outputDevices.value = null;
+  }
+}
+
+function setOutputMode(mode: OutputChoice) {
+  if (mode !== cfg.outputMode) cfg.outputDevice = "";
+  cfg.outputMode = mode;
+  if (mode === "wasapi-exclusive" || mode === "asio") loadOutputDevices();
+}
+
 const ciderFeaturesSummary = computed(() => {
   void state.webAudio.activeFeatures;
   void state.webAudio.active;
@@ -237,7 +282,16 @@ async function copyInstallCommand() {
 }
 
 watch(
-  () => [cfg.atmosMode, cfg.audioPipeline, cfg.showQualityBadge, cfg.showFormatInfo, cfg.checkForUpdates, cfg.engineUrl],
+  () => [
+    cfg.atmosMode,
+    cfg.audioPipeline,
+    cfg.showQualityBadge,
+    cfg.showFormatInfo,
+    cfg.checkForUpdates,
+    cfg.engineUrl,
+    cfg.outputMode,
+    cfg.outputDevice,
+  ],
   () => applyPluginSettings()
 );
 
@@ -256,6 +310,10 @@ onMounted(() => {
   engine()?.refreshInfo().catch(() => {});
   refreshCache();
   if (cfg.checkForUpdates) checkForUpdate();
+  loadOutputDevices();
+  // Cider's own output setting can change while this panel is open.
+  const timer = window.setInterval(() => ciderOutputTick.value++, 2000);
+  onUnmounted(() => window.clearInterval(timer));
 });
 </script>
 
@@ -436,6 +494,33 @@ onMounted(() => {
           </div>
           <select v-model="currentPipelineMode" class="cl-select" aria-label="Audio pipeline mode">
             <option v-for="m in pipelineModes" :key="m.value" :value="m.value">{{ m.label }}</option>
+          </select>
+        </div>
+        <div v-if="IS_WINDOWS" class="st-tile">
+          <div class="st-text">
+            <div class="st-title">Output</div>
+            <div class="st-desc">{{ outputDesc }}</div>
+            <div v-if="state.outputBusy" class="st-desc cl-error">
+              The device is held by another app in exclusive mode, so lossless plays through Cider's audio pipeline.
+            </div>
+          </div>
+          <select
+            :value="cfg.outputMode ?? 'cider'"
+            class="cl-select"
+            aria-label="Output"
+            @change="setOutputMode(($event.target as HTMLSelectElement).value as OutputChoice)"
+          >
+            <option v-for="m in outputModes" :key="m.value" :value="m.value">{{ m.label }}</option>
+          </select>
+        </div>
+        <div v-if="IS_WINDOWS && (cfg.outputMode === 'wasapi-exclusive' || cfg.outputMode === 'asio')" class="st-tile">
+          <div class="st-text">
+            <div class="st-title">{{ cfg.outputMode === "asio" ? "ASIO driver" : "Output device" }}</div>
+            <div class="st-desc">Applies to direct playback. Cider's audio pipeline uses Cider's own output.</div>
+          </div>
+          <select v-model="cfg.outputDevice" class="cl-select" aria-label="Output device">
+            <option value="">{{ cfg.outputMode === "asio" ? "First installed driver" : "Default device" }}</option>
+            <option v-for="d in deviceChoices" :key="d.id" :value="d.id">{{ d.name || d.id }}</option>
           </select>
         </div>
         <div class="st-tile">

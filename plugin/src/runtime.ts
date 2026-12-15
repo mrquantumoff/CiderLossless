@@ -1,6 +1,7 @@
 import { saveConfig } from "@ciderapp/pluginkit";
 import { nextTick } from "vue";
 import type { EngineClient } from "./engineClient";
+import type { OutputSync } from "./outputSync";
 import type { PlaybackBridge } from "./playbackBridge";
 import type { QualityBadge } from "./qualityBadge";
 import { defaultSettings, PluginSettings } from "./state";
@@ -9,6 +10,7 @@ export interface PluginRuntime {
   engine: EngineClient;
   bridge: PlaybackBridge;
   badge: QualityBadge;
+  outputSync: OutputSync;
   openSettings: () => void;
   openDetails: () => void;
   openDownloads: () => void;
@@ -38,5 +40,6 @@ export function applyPluginSettings() {
   if (!runtime) return;
   runtime.engine.setBaseUrl(cfg.engineUrl);
   runtime.badge.setEnabled(cfg.showQualityBadge, cfg.showFormatInfo !== false);
-  runtime.bridge.reevaluate();
+  const rt = runtime;
+  rt.outputSync.sync().finally(() => rt.bridge.reevaluate());
 }

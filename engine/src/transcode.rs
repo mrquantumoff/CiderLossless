@@ -162,7 +162,7 @@ impl<R: Read> AlacPcmDecoder<R> {
     }
 }
 
-fn extract_right_aligned_samples(
+pub(crate) fn extract_right_aligned_samples(
     buf: AudioBufferRef<'_>,
     bit_depth: u32,
     out: &mut Vec<i32>,

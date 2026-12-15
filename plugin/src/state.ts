@@ -8,6 +8,12 @@ export type AtmosRoutingMode =
 
 export type AudioPipelineMode = "auto" | "cider-audio" | "direct";
 
+/** Where direct playback goes on Windows. `cider` mirrors Cider's own WASAPI exclusive setting. */
+export type OutputChoice = "cider" | "system" | "wasapi-exclusive" | "asio";
+
+/** The engine's `output_mode` setting. */
+export type EngineOutputMode = "system" | "wasapi_exclusive" | "asio";
+
 /** Plugin-only preferences, stored by Cider. Engine settings live in the engine. */
 export interface PluginSettings {
   engineUrl: string;
@@ -17,6 +23,9 @@ export interface PluginSettings {
   /** Bit depth / sample rate (e.g. "24/44.1") inside the quality badge. */
   showFormatInfo: boolean;
   checkForUpdates: boolean;
+  outputMode: OutputChoice;
+  /** WASAPI endpoint ID or ASIO driver name for the explicit output modes; empty for the default. */
+  outputDevice: string;
 }
 
 export const defaultSettings: PluginSettings = {
@@ -26,6 +35,8 @@ export const defaultSettings: PluginSettings = {
   showQualityBadge: true,
   showFormatInfo: true,
   checkForUpdates: true,
+  outputMode: "cider",
+  outputDevice: "",
 };
 
 export interface PendingChallenge {
@@ -74,6 +85,8 @@ export interface EngineSettings {
   download_tos_acknowledged: boolean;
   max_parallel_downloads: number;
   use_ffmpeg_for_flac: boolean;
+  output_mode: EngineOutputMode;
+  output_device: string;
   /** Reported by the engine: whether `ffmpeg` is on its PATH. */
   ffmpeg_available?: boolean;
   /** Reported by the engine: it can download FFmpeg itself (Windows). */
@@ -212,6 +225,19 @@ export interface PlaybackSnapshot {
   normalization: { enabled: boolean; target_lufs: number; gain_db: number | null };
   output?: OutputInfo | null;
   sampled_at_ms: number;
+  /** Exclusive output was asked for, but another app holds the device exclusively. */
+  output_busy?: boolean;
+}
+
+export interface OutputDevice {
+  id: string;
+  name: string;
+  is_default: boolean;
+}
+
+export interface OutputDevices {
+  wasapi: OutputDevice[];
+  asio: OutputDevice[];
 }
 
 /** What the sound server does with the engine's stream; see engine/src/output.rs. */
@@ -306,6 +332,8 @@ export const losslessState = reactive({
   ciderLoudness: null as { enabled: boolean; targetLufs: number; gainDb: number } | null,
   /** A newer release. `installerUrl` is the Windows setup.exe asset, when the release has one. */
   update: null as { version: string; url: string; installerUrl: string | null } | null,
+  /** The exclusive output device was held by another app; lossless goes through Cider's pipeline. */
+  outputBusy: false,
 });
 
 export function formatSampleRate(hz: number | null): string {

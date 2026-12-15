@@ -142,8 +142,11 @@ export class PlaybackBridge {
 
   private wantCiderAudioPipeline(): boolean {
     const mode = this.getSettings().audioPipeline ?? "auto";
-    if (mode === "direct") return false;
     if (!this.webAudio.canAttach()) return false;
+    // Cider's own exclusive renderer holds the device: play through it rather than not at all.
+    if (losslessState.playback?.output_busy) losslessState.outputBusy = true;
+    if (losslessState.outputBusy) return true;
+    if (mode === "direct") return false;
     if (mode === "cider-audio") return true;
     return ciderAudioFeatures().anyActive;
   }

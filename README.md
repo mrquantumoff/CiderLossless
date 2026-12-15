@@ -54,7 +54,16 @@ Download `CiderLossless-<version>-windows-x64-setup.exe` from the latest release
 
 The installer puts the engine in `%LOCALAPPDATA%\Programs\CiderLossless`, starts it now and at every logon, and copies the plugin into Cider's plugins folder. Restart Cider, open **Cider Lossless…** from the main menu, download the FairPlay libraries and sign in.
 
-The engine log is at `%APPDATA%\cider-lossless\engine.log` (Start menu → *Cider Lossless engine log*). Uninstall from *Settings → Apps*; your sign-in and settings in `%APPDATA%\cider-lossless` are kept. The bit-perfect indicator is Linux-only. For FLAC downloads, *Settings → Download FFmpeg* in the plugin fetches a pinned FFmpeg build (about 120 MB); downloads are otherwise untested on Windows.
+The engine log is at `%APPDATA%\cider-lossless\engine.log` (Start menu → *Cider Lossless engine log*). Uninstall from *Settings → Apps*; your sign-in and settings in `%APPDATA%\cider-lossless` are kept. For FLAC downloads, *Settings → Download FFmpeg* in the plugin fetches a pinned FFmpeg build (about 120 MB); downloads are otherwise untested on Windows.
+
+**Bit-perfect output on Windows.** *Settings → Playback → Output* picks where direct playback goes:
+
+- **Follow Cider** (default) uses WASAPI exclusive whenever Cider's own output is set to WASAPI exclusive, on the same device.
+- **WASAPI exclusive** takes the chosen device and plays each track at its own sample rate and bit depth.
+- **ASIO** plays through the chosen ASIO driver at each track's sample rate.
+- **Shared** goes through the Windows mixer.
+
+The quality badge shows Bit-perfect while Cider's volume is at 100% and Sound Check is off. If the device can't play a track's sample rate, that track falls back to shared output and the volume menu says why. If another app already holds the device in exclusive mode (for example Cider's own WASAPI exclusive output), lossless plays through Cider's audio pipeline instead.
 
 `scripts/build-windows.sh` cross-builds the installer on Linux.
 

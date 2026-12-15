@@ -12,6 +12,7 @@ mod drm;
 mod ffmpeg;
 mod libs;
 mod loudness;
+mod native_out;
 mod output;
 mod playback;
 mod server;

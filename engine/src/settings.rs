@@ -23,6 +23,19 @@ impl DownloadFormat {
     }
 }
 
+/// Where direct (non-Web Audio) playback goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputMode {
+    /// libVLC through the system mixer.
+    #[default]
+    System,
+    /// Windows only: WASAPI exclusive mode at the track's sample rate.
+    WasapiExclusive,
+    /// Windows only: an ASIO driver at the track's sample rate.
+    Asio,
+}
+
 pub fn default_download_dir() -> String {
     dirs::audio_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join("Music")))
@@ -69,6 +82,9 @@ pub struct EngineSettings {
     /// Encode FLAC with the system `ffmpeg` instead of the built-in encoder. When ffmpeg
     /// is missing, tracks up to 96 kHz still use the built-in encoder.
     pub use_ffmpeg_for_flac: bool,
+    pub output_mode: OutputMode,
+    /// WASAPI endpoint ID or ASIO driver name; empty for the default device or first driver.
+    pub output_device: String,
 }
 
 pub const MAX_PARALLEL_DOWNLOADS: u8 = 8;
@@ -87,6 +103,8 @@ impl Default for EngineSettings {
             download_tos_acknowledged: false,
             max_parallel_downloads: 3,
             use_ffmpeg_for_flac: true,
+            output_mode: OutputMode::System,
+            output_device: String::new(),
         }
     }
 }
@@ -115,6 +133,8 @@ pub struct SettingsPatch {
     pub download_tos_acknowledged: Option<bool>,
     pub max_parallel_downloads: Option<u8>,
     pub use_ffmpeg_for_flac: Option<bool>,
+    pub output_mode: Option<OutputMode>,
+    pub output_device: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -220,6 +240,15 @@ impl SettingsStore {
         }
         if let Some(ffmpeg) = patch.use_ffmpeg_for_flac {
             next.use_ffmpeg_for_flac = ffmpeg;
+        }
+        if let Some(mode) = patch.output_mode {
+            if mode != OutputMode::System && !cfg!(windows) {
+                return Err(SettingsError::Invalid("Exclusive output is only available on Windows".into()));
+            }
+            next.output_mode = mode;
+        }
+        if let Some(device) = patch.output_device {
+            next.output_device = device.trim().to_string();
         }
 
         if let Some(dir) = self.path.parent() {

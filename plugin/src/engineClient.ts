@@ -7,6 +7,7 @@ import {
   DownloadSummary,
   DrmStatus,
   EngineSettings,
+  OutputDevices,
   LibsFetchStatus,
   losslessState,
   PlaybackSnapshot,
@@ -209,6 +210,10 @@ export class EngineClient {
     const s = await this.request<EngineSettings>("/api/v1/settings", { method: "PUT", body: JSON.stringify(patch) });
     losslessState.engineSettings = s;
     return s;
+  }
+
+  outputDevices(): Promise<OutputDevices> {
+    return this.request<OutputDevices>("/api/v1/output/devices");
   }
 
   cacheUsage(): Promise<CacheUsage> {
