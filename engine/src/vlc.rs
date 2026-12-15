@@ -72,6 +72,16 @@ extern "C" {
     fn libvlc_audio_set_volume(mp: *mut LibVlcMediaPlayer, volume: c_int) -> c_int;
     fn libvlc_audio_get_mute(mp: *mut LibVlcMediaPlayer) -> c_int;
     fn libvlc_audio_set_mute(mp: *mut LibVlcMediaPlayer, mute: c_int);
+    fn libvlc_audio_output_device_enum(mp: *mut LibVlcMediaPlayer) -> *mut LibVlcAudioOutputDevice;
+    fn libvlc_audio_output_device_list_release(list: *mut LibVlcAudioOutputDevice);
+    fn libvlc_audio_output_device_set(mp: *mut LibVlcMediaPlayer, module: *const c_char, device_id: *const c_char);
+}
+
+#[repr(C)]
+struct LibVlcAudioOutputDevice {
+    next: *mut LibVlcAudioOutputDevice,
+    device: *mut c_char,
+    description: *mut c_char,
 }
 
 #[derive(Debug, Error)]
@@ -298,6 +308,33 @@ impl VlcPlayer {
         unsafe { libvlc_audio_set_mute(inner.mp, if muted { 1 } else { 0 }) };
     }
 
+    /// Audio output devices as (id, description), as the current audio output names them.
+    pub fn devices(&self) -> Vec<(String, String)> {
+        let inner = self.inner.lock().unwrap();
+        let mut out = Vec::new();
+        unsafe {
+            let list = libvlc_audio_output_device_enum(inner.mp);
+            let mut cur = list;
+            while !cur.is_null() {
+                let s = |p: *mut c_char| if p.is_null() { String::new() } else { std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned() };
+                out.push((s((*cur).device), s((*cur).description)));
+                cur = (*cur).next;
+            }
+            if !list.is_null() {
+                libvlc_audio_output_device_list_release(list);
+            }
+        }
+        out
+    }
+
+    /// Moves output to `device_id` ("" is the system default), also while playing. On Windows
+    /// the IDs are WASAPI endpoint IDs, the same ones the exclusive output uses.
+    pub fn set_device(&self, device_id: &str) {
+        let Ok(id) = CString::new(device_id) else { return };
+        let inner = self.inner.lock().unwrap();
+        unsafe { libvlc_audio_output_device_set(inner.mp, ptr::null(), id.as_ptr()) };
+    }
+
     pub fn status(&self) -> VlcStatus {
         let inner = self.inner.lock().unwrap();
         let raw_state = unsafe { libvlc_media_player_get_state(inner.mp) };
@@ -346,5 +383,31 @@ impl Drop for VlcPlayer {
             libvlc_media_player_release(inner.mp);
             libvlc_release(inner.inst);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    /// `CL_TEST_FLAC=<file> cargo test -- --ignored vlc_switches_device`
+    #[test]
+    #[ignore]
+    fn vlc_switches_device_while_playing() {
+        let vlc = super::VlcPlayer::new().unwrap();
+        let devices = vlc.devices();
+        println!("{devices:?}");
+        vlc.set_mute(true);
+        vlc.set_device("");
+        vlc.load_file(std::path::Path::new(&std::env::var("CL_TEST_FLAC").unwrap()), None).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        let before = vlc.status();
+        for (id, _) in devices.iter().rev() {
+            vlc.set_device(id);
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+        }
+        let after = vlc.status();
+        println!("{} ms {} -> {} ms {}", before.position_ms, before.state, after.position_ms, after.state);
+        assert_eq!(after.state, "playing");
+        assert!(after.position_ms > before.position_ms + 1000, "kept playing across device switches");
     }
 }

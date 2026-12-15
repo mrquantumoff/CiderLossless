@@ -14,7 +14,7 @@ import {
   OutputDevices,
 } from "../state";
 import { applyPluginSettings, getPluginRuntime, usePluginConfig } from "../runtime";
-import { ciderAudioFeatures, ciderExclusiveOutputDevice, ciderNormalization, ciderStorefront, openExternal } from "../cider";
+import { ciderAudioFeatures, ciderOutput, ciderNormalization, ciderStorefront, openExternal } from "../cider";
 import { downloadEntireLibrary } from "../downloadActions";
 import { EngineError } from "../engineClient";
 import { checkForUpdate, INSTALL_COMMAND, IS_WINDOWS } from "../updates";
@@ -92,15 +92,17 @@ const outputDesc = computed(() => {
   void ciderOutputTick.value;
   switch (cfg.outputMode ?? "cider") {
     case "system":
-      return "Plays through the Windows mixer, which resamples to the rate set for the device.";
+      return "Plays through the Windows mixer on the chosen device. The mixer resamples to the rate set for the device.";
     case "wasapi-exclusive":
       return "Takes the device for itself and plays each track bit-perfect at its own sample rate and bit depth. Other apps are silent meanwhile.";
     case "asio":
       return "Plays bit-perfect through the ASIO driver at each track's own sample rate. Other apps can't use the driver meanwhile.";
-    default:
-      return ciderExclusiveOutputDevice() === null
-        ? "Uses Cider's output setting, currently shared mode. Choose WASAPI exclusive in Cider's audio settings, or here, for bit-perfect output."
-        : "Uses Cider's output setting, currently WASAPI exclusive: tracks play bit-perfect at their own sample rate on Cider's device. If Cider is holding the device itself, lossless plays through Cider's audio pipeline.";
+    default: {
+      const out = ciderOutput();
+      return out.kind === "host" && out.exclusive
+        ? "Uses the device and mode picked in Cider's volume menu, currently WASAPI exclusive: tracks play bit-perfect at their own sample rate. If Cider is holding the device itself, lossless plays through Cider's audio pipeline."
+        : "Uses the device picked in Cider's volume menu, in shared mode. Choose WASAPI exclusive in Cider's audio settings, or here, for bit-perfect output.";
+    }
   }
 });
 const deviceChoices = computed(() => {
@@ -120,7 +122,7 @@ async function loadOutputDevices() {
 function setOutputMode(mode: OutputChoice) {
   if (mode !== cfg.outputMode) cfg.outputDevice = "";
   cfg.outputMode = mode;
-  if (mode === "wasapi-exclusive" || mode === "asio") loadOutputDevices();
+  if (mode !== "cider") loadOutputDevices();
 }
 
 const ciderFeaturesSummary = computed(() => {
@@ -513,7 +515,7 @@ onMounted(() => {
             <option v-for="m in outputModes" :key="m.value" :value="m.value">{{ m.label }}</option>
           </select>
         </div>
-        <div v-if="IS_WINDOWS && (cfg.outputMode === 'wasapi-exclusive' || cfg.outputMode === 'asio')" class="st-tile">
+        <div v-if="IS_WINDOWS && cfg.outputMode && cfg.outputMode !== 'cider'" class="st-tile">
           <div class="st-text">
             <div class="st-title">{{ cfg.outputMode === "asio" ? "ASIO driver" : "Output device" }}</div>
             <div class="st-desc">Applies to direct playback. Cider's audio pipeline uses Cider's own output.</div>

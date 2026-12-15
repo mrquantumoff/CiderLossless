@@ -413,14 +413,32 @@ export function notify(title: string, subtitle?: string): void {
 }
 
 /**
- * Cider 4 for Windows can render through its own WASAPI exclusive host
- * (Settings → Audio → Output: `audio.hostAudioCapture.mode` "exclusive"). Returns the endpoint it
- * uses, "" for the default device, or null when Cider plays in shared mode.
+ * Where Cider sends its audio, as chosen in its volume menu's Output list.
+ * - `host`: Cider 4 for Windows renders through its own WASAPI host (`audio.hostAudioCapture.mode`
+ *   "capture" or "exclusive"); `endpointId` is a WASAPI endpoint ID, "" for the default device.
+ * - `browser`: Chromium plays it; `deviceId` is a Chromium media device ID ("default" or a hash).
  */
-export function ciderExclusiveOutputDevice(): string | null {
-  if (ciderSetting<string>("audio.hostAudioCapture.mode") !== "exclusive") return null;
-  const id = ciderSetting<string>("audio.hostAudioCapture.deviceId") ?? "";
-  return id === "default" ? "" : id;
+export type CiderOutput =
+  | { kind: "host"; exclusive: boolean; endpointId: string }
+  | { kind: "browser"; deviceId: string };
+
+export function ciderOutput(): CiderOutput {
+  const mode = ciderSetting<string>("audio.hostAudioCapture.mode") ?? "off";
+  if (mode !== "off") {
+    const id = ciderSetting<string>("audio.hostAudioCapture.deviceId") ?? "";
+    return { kind: "host", exclusive: mode === "exclusive", endpointId: id === "default" ? "" : id };
+  }
+  return { kind: "browser", deviceId: ciderSetting<string>("audio.deviceOutput") || "default" };
+}
+
+/** The label Chromium shows for an audio output device ID, which is the device's Windows name. */
+export async function browserOutputLabel(deviceId: string): Promise<string | null> {
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    return devices.find((d) => d.kind === "audiooutput" && d.deviceId === deviceId)?.label || null;
+  } catch {
+    return null;
+  }
 }
 
 /** Opens `url` in the system browser. A plain link or `window.open` stays inside Cider's WebView. */

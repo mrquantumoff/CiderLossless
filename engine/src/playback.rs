@@ -264,14 +264,25 @@ impl PlaybackManager {
         }
     }
 
+    /// Applies a changed output device to shared-mode playback without restarting the track.
+    /// Exclusive output picks the device up when the next track (or replay) opens it.
+    pub fn apply_output_device(&self) {
+        // Device choice is Windows-only; on Linux the sound server routes the stream.
+        if cfg!(windows) && !self.native.is_active() {
+            self.vlc.set_device(&self.settings.get().output_device);
+        }
+    }
+
     /// Windows shared-mode output, and why it isn't exclusive.
     fn shared_output_info(&self) -> crate::output::OutputInfo {
         let reason = match self.output_fallback.lock().unwrap().as_ref() {
             Some(e) => format!("Exclusive output unavailable: {e}"),
             None => "Shared mode goes through the Windows mixer".to_string(),
         };
+        let id = self.settings.get().output_device;
+        let name = self.vlc.devices().into_iter().find(|(d, _)| *d == id).map(|(_, name)| name);
         crate::output::OutputInfo {
-            device: "Windows (shared mode)".into(),
+            device: format!("{} (shared mode)", name.filter(|n| !n.is_empty() && !id.is_empty()).unwrap_or_else(|| "Windows default".into())),
             sample_rate: 0,
             format: String::new(),
             bit_perfect: false,
@@ -301,6 +312,7 @@ impl PlaybackManager {
     }
 
     fn start_vlc(&self, media: Media, start_ms: Option<i64>) -> anyhow::Result<()> {
+        self.apply_output_device();
         match media {
             Media::Stream(stream) => self.vlc.load_stream(stream.open_reader()?, start_ms)?,
             Media::File { path, .. } => self.vlc.load_file(&path, start_ms)?,

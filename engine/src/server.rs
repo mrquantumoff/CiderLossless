@@ -198,6 +198,7 @@ async fn handle_put_settings(State(state): State<AppState>, Json(patch): Json<Se
         Ok(s) => {
             cache::enforce_cache_limit(&state.config.cache_dir, s.max_cache_bytes());
             state.downloads.wake();
+            state.playback.apply_output_device();
             Json(SettingsView::new(s, &state)).into_response()
         }
         Err(e @ SettingsError::Invalid(_)) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
