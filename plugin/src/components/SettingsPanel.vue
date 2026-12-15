@@ -12,7 +12,7 @@ import {
   MAX_PARALLEL_DOWNLOADS,
 } from "../state";
 import { applyPluginSettings, getPluginRuntime, usePluginConfig } from "../runtime";
-import { ciderAudioFeatures, ciderNormalization, ciderStorefront } from "../cider";
+import { ciderAudioFeatures, ciderNormalization, ciderStorefront, openExternal } from "../cider";
 import { downloadEntireLibrary } from "../downloadActions";
 import { EngineError } from "../engineClient";
 import { checkForUpdate, INSTALL_COMMAND, IS_WINDOWS } from "../updates";
@@ -284,12 +284,17 @@ onMounted(() => {
           <div class="st-text">
             <div class="st-title">Cider Lossless {{ state.update.version }} is available</div>
             <div v-if="IS_WINDOWS" class="st-desc">
-              Download the Windows installer from the
-              <a :href="state.update.url" target="_blank" rel="noopener">release page</a> and run it, then restart Cider.
+              Download the new installer and run it, then restart Cider.
+              <a :href="state.update.url" @click.prevent="openExternal(state.update.url)">Release notes</a>
             </div>
             <div v-else class="st-desc">Run the installer again to update the engine and this plugin, then restart Cider.</div>
           </div>
-          <div v-if="!IS_WINDOWS" class="cl-inline">
+          <div v-if="IS_WINDOWS" class="cl-inline">
+            <button class="cl-btn" @click="openExternal(state.update.installerUrl ?? state.update.url)">
+              {{ state.update.installerUrl ? "Download installer" : "Open release page" }}
+            </button>
+          </div>
+          <div v-else class="cl-inline">
             <code class="cl-code">{{ INSTALL_COMMAND }}</code>
             <button class="cl-btn" @click="copyInstallCommand">{{ copied ? "Copied" : "Copy" }}</button>
           </div>

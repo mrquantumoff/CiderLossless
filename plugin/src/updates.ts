@@ -28,13 +28,22 @@ export async function checkForUpdate(): Promise<void> {
   try {
     const resp = await fetch(RELEASES_API, { headers: { Accept: "application/vnd.github+json" } });
     if (!resp.ok) return;
-    const release = (await resp.json()) as { tag_name?: string; html_url?: string };
+    const release = (await resp.json()) as {
+      tag_name?: string;
+      html_url?: string;
+      assets?: { name?: string; browser_download_url?: string }[];
+    };
     const tag = release.tag_name;
     if (!tag || !isNewer(tag, PluginConfig.version)) {
       losslessState.update = null;
       return;
     }
-    losslessState.update = { version: tag.replace(/^v/, ""), url: release.html_url ?? "" };
+    const installer = release.assets?.find((a) => a.name?.endsWith("-windows-x64-setup.exe"));
+    losslessState.update = {
+      version: tag.replace(/^v/, ""),
+      url: release.html_url ?? "",
+      installerUrl: installer?.browser_download_url ?? null,
+    };
     let notified: string | null = null;
     try {
       notified = localStorage.getItem(NOTIFIED_KEY);
@@ -42,7 +51,12 @@ export async function checkForUpdate(): Promise<void> {
       // storage unavailable
     }
     if (notified !== tag) {
-      notify(`Cider Lossless ${tag} is available`, "Re-run the installer to update. Details in the plugin's settings.");
+      notify(
+        `Cider Lossless ${tag} is available`,
+        IS_WINDOWS
+          ? "Download the new installer from the plugin's settings."
+          : "Re-run the installer to update. Details in the plugin's settings.",
+      );
       try {
         localStorage.setItem(NOTIFIED_KEY, tag);
       } catch {

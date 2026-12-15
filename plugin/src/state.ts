@@ -304,7 +304,8 @@ export const losslessState = reactive({
   lastBridgeError: null as string | null,
   /** Loudness gain mirrored from Cider's player, when available. */
   ciderLoudness: null as { enabled: boolean; targetLufs: number; gainDb: number } | null,
-  update: null as { version: string; url: string } | null,
+  /** A newer release. `installerUrl` is the Windows setup.exe asset, when the release has one. */
+  update: null as { version: string; url: string; installerUrl: string | null } | null,
 });
 
 export function formatSampleRate(hz: number | null): string {

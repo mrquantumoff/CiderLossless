@@ -412,6 +412,16 @@ export function notify(title: string, subtitle?: string): void {
   }
 }
 
+/** Opens `url` in the system browser. A plain link or `window.open` stays inside Cider's WebView. */
+export function openExternal(url: string): void {
+  const host = (globalThis as any).chrome?.webview?.hostObjects?.windowControls;
+  if (host?.OpenInBrowser) {
+    Promise.resolve(host.OpenInBrowser(url)).catch(() => window.open(url, "_blank"));
+    return;
+  }
+  window.open(url, "_blank");
+}
+
 export interface CurrentTrackInfo {
   trackId: string;
   title: string;
