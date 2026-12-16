@@ -219,59 +219,156 @@ extern "C" void aml_refresh_decrypt_ctx_guarded(void)
 }
 #else
 
-/* MinGW has the C signal API but not POSIX sigaction/sigsetjmp.  Keep the
- * exception barrier available on Windows; abort recovery is intentionally not
- * emulated because longjmp from a Windows signal handler is not reliable
- * across the Android ELF guest stack. */
+/* Windows: an SVError that escapes Apple's code ends in the guest's abort(), which libhybris maps to the UCRT abort().
+ * That raises SIGABRT on the aborting thread first and runs a handler installed with signal(), so the same recovery as
+ * above works: the handler jumps back to the guarded call. Unrecovered, one rejected key (Invalid CKC) took the whole
+ * engine down, playback included, until the next sign-in to Windows started it again.
+ *
+ * The jump is __builtin_longjmp, which only restores registers. MinGW's longjmp unwinds the stack through SEH, and the
+ * guest frames between the guarded call and abort() have no unwind data. The abandoned guest frames are dropped as on
+ * Linux. UCRT resets SIGABRT to SIG_DFL before it runs the handler, so the handler installs itself again. */
+static thread_local void *g_recovery_jmp[5];
+static thread_local bool g_recovery_valid = false;
+
+static void sigabrt_handler(int /*sig*/)
+{
+    if (g_recovery_valid) {
+        g_recovery_valid = false;
+        signal(SIGABRT, sigabrt_handler);
+        fprintf(stderr, "[guard] abort in Android library; recovering\n");
+        fflush(stderr);
+        __builtin_longjmp(g_recovery_jmp, 1);
+    }
+    /* Returning lets abort() end the process. */
+    fprintf(stderr, "[guard] abort with no recovery point; letting it crash\n");
+    fflush(stderr);
+}
+
+/* As above: the first guarded call in installs the handler and remembers the previous one, the last one out restores
+ * it. Every call installs it again, since a recovery on another thread reset it to SIG_DFL. */
+static std::mutex g_sig_mu;
+static int g_sig_users = 0;
+static void (*g_sig_prev)(int) = SIG_DFL;
+
+static void arm_sigabrt()
+{
+    std::lock_guard<std::mutex> lk(g_sig_mu);
+    void (*prev)(int) = signal(SIGABRT, sigabrt_handler);
+    if (g_sig_users++ == 0) g_sig_prev = prev == sigabrt_handler ? SIG_DFL : prev;
+}
+
+static void disarm_sigabrt()
+{
+    std::lock_guard<std::mutex> lk(g_sig_mu);
+    if (--g_sig_users == 0) signal(SIGABRT, g_sig_prev);
+}
+
+/* Runs call() with an abort recovery point. Returns false if Android code aborted inside it. __builtin_setjmp must
+ * stay in a function of its own that is not inlined; the callers' try/catch lives in call(). */
+template <class F> static __attribute__((noinline)) bool run_guarded(F &&call)
+{
+    arm_sigabrt();
+    if (__builtin_setjmp(g_recovery_jmp)) {
+        disarm_sigabrt();
+        return false;
+    }
+    g_recovery_valid = true;
+    call();
+    g_recovery_valid = false;
+    disarm_sigabrt();
+    return true;
+}
+
 extern "C" void *aml_open_kd_ctx_guarded(const char *adam, const char *uri)
 {
-    try {
-        return drm_lib_open_kd_ctx(adam, uri);
-    } catch (const std::exception &e) {
-        fprintf(stderr, "[guard] key context exception: %s\n", e.what());
-    } catch (...) {
-        fprintf(stderr, "[guard] key context: unknown C++ exception\n");
+    void *result = nullptr;
+    bool returned = run_guarded([&] {
+        try {
+            result = drm_lib_open_kd_ctx(adam, uri);
+        } catch (const std::exception &e) {
+            fprintf(stderr, "[guard] key context exception: %s\n", e.what());
+        } catch (...) {
+            fprintf(stderr, "[guard] key context: unknown C++ exception\n");
+        }
+    });
+    if (!returned) {
+        fprintf(stderr, "[guard] key context: SVError escaped (Invalid CKC or FPS failure)\n");
+        fflush(stderr);
+        return nullptr;
     }
-    return nullptr;
+    return result;
 }
 
 extern "C" int aml_lib_login_guarded(const char *username, const char *password)
 {
-    try {
-        return drm_lib_login(username, password);
-    } catch (const std::exception &e) {
-        fprintf(stderr, "[guard] drm_lib_login exception: %s\n", e.what());
-    } catch (...) {
-        fprintf(stderr, "[guard] drm_lib_login: unknown C++ exception\n");
+    int result = -1;
+    bool forget = false;
+    bool returned = run_guarded([&] {
+        try {
+            result = drm_lib_login(username, password);
+        } catch (const std::exception &e) {
+            fprintf(stderr, "[guard] drm_lib_login exception: %s\n", e.what());
+            forget = true;
+        } catch (...) {
+            fprintf(stderr, "[guard] drm_lib_login: unknown C++ exception\n");
+            forget = true;
+        }
+    });
+    if (!returned) {
+        fprintf(stderr, "[guard] drm_lib_login: exception escaped\n");
+        fflush(stderr);
+        result = -1;
+        forget = true;
     }
-    drm_lib_forget_credentials(); /* the normal return path forgets them; an exception skips it */
-    return -1;
+    if (forget) drm_lib_forget_credentials(); /* the normal return path forgets them; these skip it */
+    return result;
 }
 
+/* refresh_decrypt_ctx holds g_fp_call_mutex across the call, so a recovered abort releases it here. */
 extern "C" void aml_refresh_decrypt_ctx_guarded(void)
 {
-    try {
-        refresh_decrypt_ctx();
-    } catch (const std::exception &e) {
-        fprintf(stderr, "[guard] refresh_decrypt_ctx exception: %s\n", e.what());
-        pthread_mutex_unlock(&g_fp_call_mutex);
-    } catch (...) {
-        fprintf(stderr, "[guard] refresh_decrypt_ctx: unknown C++ exception\n");
+    bool returned = run_guarded([&] {
+        try {
+            refresh_decrypt_ctx();
+        } catch (const std::exception &e) {
+            fprintf(stderr, "[guard] refresh_decrypt_ctx exception: %s\n", e.what());
+            pthread_mutex_unlock(&g_fp_call_mutex);
+        } catch (...) {
+            fprintf(stderr, "[guard] refresh_decrypt_ctx: unknown C++ exception\n");
+            pthread_mutex_unlock(&g_fp_call_mutex);
+        }
+    });
+    if (!returned) {
+        fprintf(stderr, "[guard] refresh_decrypt_ctx: SVError escaped; the recovery worker will retry\n");
+        fflush(stderr);
         pthread_mutex_unlock(&g_fp_call_mutex);
     }
 }
 
 extern "C" int aml_lib_init_guarded(const drm_lib_config_t *cfg)
 {
-    try {
-        return drm_lib_init(cfg);
-    } catch (const std::exception &e) {
-        fprintf(stderr, "[guard] drm_lib_init exception: %s\n", e.what());
-        drm_lib_abort_init();
-    } catch (...) {
-        fprintf(stderr, "[guard] drm_lib_init: unknown C++ exception\n");
-        drm_lib_abort_init();
+    int result = -1;
+    bool failed = false;
+    bool returned = run_guarded([&] {
+        try {
+            result = drm_lib_init(cfg);
+        } catch (const std::exception &e) {
+            fprintf(stderr, "[guard] drm_lib_init exception: %s\n", e.what());
+            failed = true;
+        } catch (...) {
+            fprintf(stderr, "[guard] drm_lib_init: unknown C++ exception\n");
+            failed = true;
+        }
+    });
+    if (!returned) {
+        fprintf(stderr, "[guard] drm_lib_init: SVError escaped\n");
+        fflush(stderr);
+        failed = true;
     }
-    return -1;
+    if (failed) {
+        drm_lib_abort_init();
+        return -1;
+    }
+    return result;
 }
 #endif
