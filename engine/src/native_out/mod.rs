@@ -8,8 +8,7 @@
 // The sinks are Windows-only; elsewhere only the system output is offered.
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
@@ -172,26 +171,37 @@ fn open_sink(
     }
 }
 
-struct RingState {
-    buf: VecDeque<i32>,
-    /// Bumped by every flush, so a producer can tell its data went stale.
-    epoch: u64,
-    eof: bool,
-    paused: bool,
-    stopped: bool,
-    /// Frames handed to the device since the last flush.
-    played_frames: u64,
-    /// Whether any real audio has been handed to the device since the last flush.
-    started: bool,
-}
-
-/// State shared by the decode worker, the sink's render thread and the player.
+/// A single-producer, single-consumer ring between the decode worker and the device.
+///
+/// The device's render thread runs at real-time priority and must never wait on another
+/// thread: with a lock, a normal-priority thread preempted while holding it (under CPU load,
+/// e.g. downloads encoding) made the device miss its deadline and click. Everything the render
+/// thread touches is therefore atomic.
+///
+/// A flush (seek) bumps `epoch`. Data written for an older epoch is stale: before the worker
+/// writes the first samples of a new epoch it publishes `mark`, the epoch and the write position
+/// where that epoch's data begins, and the reader skips everything before it. Until the mark
+/// for the current epoch appears, everything buffered is stale and is dropped.
 pub struct Shared {
     channels: usize,
-    capacity: usize,
     src_bits: u32,
-    state: Mutex<RingState>,
-    cond: Condvar,
+    slots: Box<[AtomicI32]>,
+    /// Samples ever written (worker) and read (render thread); the ring holds `head - tail`.
+    head: AtomicU64,
+    tail: AtomicU64,
+    epoch: AtomicU64,
+    /// `epoch` (low 16 bits) << 48 | the `head` where that epoch's data starts.
+    mark: AtomicU64,
+    /// The epoch the worker last wrote for; only the worker touches it.
+    writer_epoch: AtomicU64,
+    /// `epoch + 1` of an epoch whose track has been fully decoded, 0 when none.
+    eof: AtomicU64,
+    paused: AtomicBool,
+    stopped: AtomicBool,
+    /// Frames handed to the device since the last flush.
+    played_frames: AtomicU64,
+    /// Whether any real audio has been handed to the device since the last flush.
+    started: AtomicBool,
     /// `f64` bits of the linear gain; exactly 1.0 means bit-perfect.
     gain: AtomicU64,
     muted: AtomicBool,
@@ -199,24 +209,31 @@ pub struct Shared {
     device_error: Mutex<Option<String>>,
 }
 
+const MARK_POS_BITS: u32 = 48;
+
+fn pack_mark(epoch: u64, pos: u64) -> u64 {
+    ((epoch & 0xffff) << MARK_POS_BITS) | (pos & ((1 << MARK_POS_BITS) - 1))
+}
+
 impl Shared {
     fn new(sample_rate: u32, channels: u32, src_bits: u32) -> Arc<Self> {
-        // Half a second of audio between decoder and device.
-        let capacity = (sample_rate as usize / 2).max(4096) * channels as usize;
+        // A second of audio between decoder and device, so a busy CPU can stall decoding
+        // for a while without the device running dry.
+        let capacity = (sample_rate as usize).max(8192) * channels as usize;
         Arc::new(Self {
             channels: channels as usize,
-            capacity,
             src_bits,
-            state: Mutex::new(RingState {
-                buf: VecDeque::with_capacity(capacity),
-                epoch: 0,
-                eof: false,
-                paused: false,
-                stopped: false,
-                played_frames: 0,
-                started: false,
-            }),
-            cond: Condvar::new(),
+            slots: (0..capacity).map(|_| AtomicI32::new(0)).collect(),
+            head: AtomicU64::new(0),
+            tail: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
+            mark: AtomicU64::new(pack_mark(0, 0)),
+            writer_epoch: AtomicU64::new(0),
+            eof: AtomicU64::new(0),
+            paused: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            played_frames: AtomicU64::new(0),
+            started: AtomicBool::new(false),
             gain: AtomicU64::new(1.0f64.to_bits()),
             muted: AtomicBool::new(false),
             device_error: Mutex::new(None),
@@ -240,20 +257,60 @@ impl Shared {
         (g != 1.0).then_some(g)
     }
 
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn set_eof(&self, epoch: u64) {
+        if self.epoch() == epoch {
+            self.eof.store(epoch + 1, Ordering::Release);
+        }
+    }
+
+    fn played_frames(&self) -> u64 {
+        self.played_frames.load(Ordering::Acquire)
+    }
+
     /// Fills `out` with `frames` interleaved frames for the device. Missing audio (paused,
-    /// buffering, ended) is silence and does not advance the position.
+    /// buffering, ended) is silence and does not advance the position. Never blocks.
     pub fn pull(&self, frames: usize, out: &mut Vec<i32>) {
         let want = frames * self.channels;
         out.clear();
-        let mut st = self.state.lock().unwrap();
-        if !st.paused {
-            let take = want.min(st.buf.len());
-            out.extend(st.buf.drain(..take));
-            st.played_frames += (take / self.channels) as u64;
-            st.started |= take > 0;
+        if !self.paused.load(Ordering::Acquire) {
+            let cur = self.epoch();
+            // `head` before `mark`: the worker publishes a mark before the data after it, so a
+            // head that already covers new-epoch data comes with that epoch's mark.
+            let head = self.head.load(Ordering::Acquire);
+            let mark = self.mark.load(Ordering::Acquire);
+            let mut tail = self.tail.load(Ordering::Relaxed);
+            if mark >> MARK_POS_BITS == cur & 0xffff {
+                tail = tail.max((mark & ((1 << MARK_POS_BITS) - 1)).min(head));
+            } else {
+                tail = head; // nothing for the current epoch yet; all of it is stale
+            }
+            let avail = (head - tail) as usize;
+            let take = want.min(avail) / self.channels * self.channels;
+            let cap = self.slots.len() as u64;
+            out.extend((0..take as u64).map(|i| self.slots[((tail + i) % cap) as usize].load(Ordering::Relaxed)));
+            self.tail.store(tail + take as u64, Ordering::Release);
+            // A flush in the meantime zeroed the count for the new epoch; don't add stale frames to it.
+            if take > 0 && self.epoch() == cur {
+                self.played_frames.fetch_add((take / self.channels) as u64, Ordering::AcqRel);
+                self.started.store(true, Ordering::Release);
+            }
         }
-        drop(st);
-        self.cond.notify_all();
         out.resize(want, 0);
     }
 
@@ -261,35 +318,48 @@ impl Shared {
         *self.device_error.lock().unwrap() = Some(msg);
     }
 
-    /// Appends samples, blocking while the ring is full. Returns false once `epoch` is stale
-    /// or the session stopped.
+    /// Appends samples, waiting while the ring is full. Returns false once `epoch` is stale or
+    /// the session stopped. Only the decode worker calls this.
     fn push(&self, epoch: u64, mut samples: &[i32]) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let cap = self.slots.len() as u64;
         while !samples.is_empty() {
-            if st.stopped || st.epoch != epoch {
+            if self.stopped() || self.epoch() != epoch {
                 return false;
             }
-            let room = self.capacity.saturating_sub(st.buf.len());
+            let head = self.head.load(Ordering::Relaxed);
+            if self.writer_epoch.load(Ordering::Relaxed) != epoch {
+                self.mark.store(pack_mark(epoch, head), Ordering::Release);
+                self.writer_epoch.store(epoch, Ordering::Relaxed);
+            }
+            let room = (cap - (head - self.tail.load(Ordering::Acquire))) as usize / self.channels * self.channels;
             if room == 0 {
-                st = self.cond.wait(st).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(5));
                 continue;
             }
             let n = room.min(samples.len());
-            st.buf.extend(&samples[..n]);
+            for (i, s) in samples[..n].iter().enumerate() {
+                self.slots[((head + i as u64) % cap) as usize].store(*s, Ordering::Relaxed);
+            }
+            self.head.store(head + n as u64, Ordering::Release);
             samples = &samples[n..];
         }
         true
     }
 
+    /// Drops everything buffered and starts a new epoch, returned for the next pushes.
     fn flush(&self) -> u64 {
-        let mut st = self.state.lock().unwrap();
-        st.buf.clear();
-        st.epoch += 1;
-        st.eof = false;
-        st.played_frames = 0;
-        st.started = false;
-        self.cond.notify_all();
-        st.epoch
+        let epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.eof.store(0, Ordering::Release);
+        self.played_frames.store(0, Ordering::Release);
+        self.started.store(false, Ordering::Release);
+        epoch
+    }
+
+    /// Whether the current epoch's track has been decoded to the end and fully played.
+    fn ended(&self) -> bool {
+        let cur = self.epoch();
+        self.eof.load(Ordering::Acquire) == cur + 1
+            && self.head.load(Ordering::Acquire) == self.tail.load(Ordering::Acquire)
     }
 }
 
@@ -310,11 +380,7 @@ struct Session {
 
 impl Session {
     fn stop(&mut self) {
-        {
-            let mut st = self.shared.state.lock().unwrap();
-            st.stopped = true;
-        }
-        self.shared.cond.notify_all();
+        self.shared.stop();
         self.commands.1.notify_all();
         if let Some(w) = self.worker.take() {
             let _ = w.join();
@@ -381,6 +447,12 @@ impl NativePlayer {
             std::thread::Builder::new()
                 .name("native-decode".into())
                 .spawn(move || {
+                    // Decoding is cheap, but it must keep up while downloads keep every core busy.
+                    #[cfg(windows)]
+                    unsafe {
+                        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                    }
                     if let Err(e) = decode_loop(&media, &shared, &commands, start_frame) {
                         error!(error = %e, "Native output decode failed");
                         *error.lock().unwrap() = Some(e.to_string());
@@ -420,7 +492,7 @@ impl NativePlayer {
 
     fn set_paused(&self, paused: bool) {
         if let Some(s) = self.session.lock().unwrap().as_ref() {
-            s.shared.state.lock().unwrap().paused = paused;
+            s.shared.set_paused(paused);
         }
     }
 
@@ -458,15 +530,15 @@ impl NativePlayer {
             return NativeStatus { position_ms: 0, state: "idle" };
         };
         let failed = s.error.lock().unwrap().is_some() || s.shared.device_error.lock().unwrap().is_some();
-        let st = s.shared.state.lock().unwrap();
-        let position_ms = s.base_ms + (st.played_frames * 1000 / s.sample_rate.max(1) as u64) as i64;
+        let sh = &s.shared;
+        let position_ms = s.base_ms + (sh.played_frames() * 1000 / s.sample_rate.max(1) as u64) as i64;
         let state = if failed {
             "error"
-        } else if st.paused {
+        } else if sh.paused.load(Ordering::Acquire) {
             "paused"
-        } else if st.eof && st.buf.is_empty() {
+        } else if sh.ended() {
             "ended"
-        } else if !st.started {
+        } else if !sh.started.load(Ordering::Acquire) {
             "loading"
         } else {
             "playing"
@@ -517,10 +589,10 @@ fn decode_loop(
     commands: &(Mutex<Option<Command>>, Condvar),
     start_frame: u64,
 ) -> anyhow::Result<()> {
-    let stopped = || shared.state.lock().unwrap().stopped;
+    let stopped = || shared.stopped();
     // A newer seek or stop makes the current skip pointless.
     let superseded = || stopped() || commands.0.lock().unwrap().is_some();
-    let mut epoch = shared.state.lock().unwrap().epoch;
+    let mut epoch = shared.epoch();
     let mut source = media.open()?;
     source.skip(start_frame, &superseded)?;
     let mut chunk = Vec::with_capacity(4096 * shared.channels);
@@ -537,12 +609,7 @@ fn decode_loop(
         chunk.clear();
         let n = source.read(4096, &mut chunk)?;
         if n == 0 {
-            {
-                let mut st = shared.state.lock().unwrap();
-                if st.epoch == epoch {
-                    st.eof = true;
-                }
-            }
+            shared.set_eof(epoch);
             // Ended: wait for a seek back into the track, or for stop.
             let mut cmd = commands.0.lock().unwrap();
             while cmd.is_none() && !stopped() {
@@ -607,7 +674,7 @@ mod tests {
         for (mode, device) in targets {
             for rate in [44100, 96000, 192000] {
                 let shared = Shared::new(rate, 2, 24);
-                let epoch = shared.state.lock().unwrap().epoch;
+                let epoch = shared.epoch();
                 match open_sink(mode, &device, rate, 2, 24, Arc::clone(&shared)) {
                     Ok(sink) => {
                         let feeder = {
@@ -615,11 +682,10 @@ mod tests {
                             std::thread::spawn(move || shared.push(epoch, &vec![0; rate as usize * 2]))
                         };
                         std::thread::sleep(std::time::Duration::from_millis(1200));
-                        let played = shared.state.lock().unwrap().played_frames;
+                        let played = shared.played_frames();
                         println!("{mode:?} {device:?} {rate}: {:?} played {played} frames", sink.info());
                         drop(sink);
-                        shared.state.lock().unwrap().stopped = true;
-                        shared.cond.notify_all();
+                        shared.stop();
                         let _ = feeder.join();
                         assert!(played as f64 > rate as f64 * 0.9, "device consumed audio at the track rate");
                     }
@@ -682,23 +748,29 @@ mod tests {
     #[test]
     fn ring_tracks_position_and_silence() {
         let shared = Shared::new(44100, 2, 16);
-        let epoch = shared.state.lock().unwrap().epoch;
+        let epoch = shared.epoch();
         assert!(shared.push(epoch, &[1, 2, 3, 4, 5, 6]));
         let mut out = Vec::new();
         shared.pull(2, &mut out);
         assert_eq!(out, vec![1, 2, 3, 4]);
         shared.pull(2, &mut out);
         assert_eq!(out, vec![5, 6, 0, 0], "underrun pads with silence");
-        assert_eq!(shared.state.lock().unwrap().played_frames, 3);
+        assert_eq!(shared.played_frames(), 3);
 
-        shared.state.lock().unwrap().paused = true;
+        shared.set_paused(true);
         assert!(shared.push(epoch, &[7, 8]));
         shared.pull(1, &mut out);
         assert_eq!(out, vec![0, 0], "paused outputs silence and keeps the queue");
 
         let next = shared.flush();
         assert!(!shared.push(epoch, &[9, 9]), "stale epoch is dropped");
+        assert_eq!(shared.played_frames(), 0);
+        shared.set_paused(false);
+        shared.pull(1, &mut out);
+        assert_eq!(out, vec![0, 0], "a flush drops what was queued before it");
         assert!(shared.push(next, &[9, 9]));
-        assert_eq!(shared.state.lock().unwrap().played_frames, 0);
+        shared.pull(1, &mut out);
+        assert_eq!(out, vec![9, 9]);
+        assert_eq!(shared.played_frames(), 1);
     }
 }

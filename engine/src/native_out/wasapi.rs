@@ -131,6 +131,9 @@ fn find_device(en: &IMMDeviceEnumerator, id: &str) -> windows::core::Result<IMMD
     unsafe { en.GetDefaultAudioEndpoint(eRender, eConsole) }
 }
 
+/// 20 ms in 100 ns units: the device buffer asked for in exclusive mode.
+const PREFERRED_PERIOD_HNS: i64 = 200_000;
+
 pub struct WasapiSink {
     info: SinkInfo,
     stop: Arc<AtomicBool>,
@@ -166,8 +169,8 @@ fn open_client(device_id: &str, rate: u32, channels: u32, src_bits: u32) -> Resu
     let en = enumerator().map_err(|e| failed("device enumerator", e))?;
     let dev = find_device(&en, device_id).map_err(|e| failed("device", e))?;
     let name = friendly_name(&dev);
-    let activate = || unsafe { dev.Activate::<IAudioClient>(CLSCTX_ALL, None) }.map_err(|e| failed("activate", e));
-    let client = activate()?;
+    let activate = || unsafe { dev.Activate::<IAudioClient>(CLSCTX_ALL, None) };
+    let client = activate().map_err(|e| failed("activate", e))?;
 
     let mut format = None;
     for f in candidates(src_bits) {
@@ -187,20 +190,42 @@ fn open_client(device_id: &str, rate: u32, channels: u32, src_bits: u32) -> Resu
 
     let mut period = 0i64;
     unsafe { client.GetDevicePeriod(Some(&mut period), None) }.map_err(|e| failed("device period", e))?;
-    let init = |client: &IAudioClient, period: i64| unsafe {
-        client.Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, period, period, &wfx.Format, None)
-    };
-    let client = match init(&client, period) {
-        Ok(()) => client,
-        Err(e) if e.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED => {
-            // The driver wants a period that is a whole number of its buffer frames.
-            let frames = unsafe { client.GetBufferSize() }.map_err(|e| failed("buffer size", e))?;
-            let aligned = (10_000_000.0 * frames as f64 / rate as f64).round() as i64;
-            let client = activate()?;
-            init(&client, aligned).map_err(|e| failed("initialize", e))?;
-            client
+    drop(client);
+    // A failed Initialize leaves the client unusable, so each attempt activates a fresh one.
+    let init = |period: i64| -> windows::core::Result<IAudioClient> {
+        let initialize = |client: &IAudioClient, period: i64| unsafe {
+            client.Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, period, period, &wfx.Format, None)
+        };
+        let client = activate()?;
+        match initialize(&client, period) {
+            Ok(()) => Ok(client),
+            Err(e) if e.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED => {
+                // The driver wants a period that is a whole number of its buffer frames; the failed
+                // client reports that buffer size.
+                let frames = unsafe { client.GetBufferSize() }?;
+                let client = activate()?;
+                initialize(&client, (10_000_000.0 * frames as f64 / rate as f64).round() as i64)?;
+                Ok(client)
+            }
+            Err(e) => Err(e),
         }
-        Err(e) if e.code() == AUDCLNT_E_DEVICE_IN_USE => return Err(OpenError::Busy(name)),
+    };
+    // The driver's default period (often 3–10 ms) leaves no slack: one late wake-up of the
+    // render thread is a click. 20 ms rides out scheduling hiccups; volume and pause react a
+    // little later, which music playback doesn't notice. Drivers that refuse it get their default.
+    let preferred = period.max(PREFERRED_PERIOD_HNS);
+    let busy = |e: &windows::core::Error| e.code() == AUDCLNT_E_DEVICE_IN_USE;
+    let client = match init(preferred) {
+        Ok(c) => c,
+        Err(e) if busy(&e) => return Err(OpenError::Busy(name)),
+        Err(e) if preferred != period => {
+            tracing::info!(error = %e, "Device refused a 20 ms buffer; using its default period");
+            match init(period) {
+                Ok(c) => c,
+                Err(e) if busy(&e) => return Err(OpenError::Busy(name)),
+                Err(e) => return Err(failed("initialize", e)),
+            }
+        }
         Err(e) => return Err(failed("initialize", e)),
     };
 
