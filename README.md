@@ -7,7 +7,7 @@ CiderLossless pairs a Cider plugin with a small local engine. The engine decrypt
 ## Features
 
 - **Lossless playback in Cider.** Songs play as ALAC up to 24-bit/192 kHz while Cider's queue, controls, scrubber, lyrics, volume and Sound Check keep working. Dolby Atmos tracks can stay in Cider.
-- **Listening Mode, Cider Audio, Automix & Crossfade.** When Cider's Listening Mode (Gaming / Unwind), Automix, Crossfade, Equalizer, or Cider Audio Lab (CAP, Spatialization, Atmosphere Realizer) are enabled, CiderLossless automatically feeds decoded lossless PCM directly into Cider's Web Audio pipeline (with dual-deck preloading for Automix and Crossfade). Turn them off (or pick *Direct engine* in Settings → Audio pipeline) to return to native Hi-Res / bit-perfect libVLC output.
+- **Listening Mode, Cider Audio, Automix & Crossfade.** When Cider's Listening Mode (Gaming / Unwind), Automix, Crossfade, Equalizer, or Sing (Cider 4.1) are enabled, CiderLossless automatically feeds decoded lossless PCM directly into Cider's Web Audio pipeline (with dual-deck preloading for Automix and Crossfade). Cider Audio Lab alone doesn't trigger this; pick *Cider Audio* as the pipeline to use it with lossless. Turn them off (or pick *Direct engine* in Settings → Audio pipeline) to return to native Hi-Res / bit-perfect libVLC output.
 - **Quality badge.** Cider's badge row shows Lossless, Hi-Res or Atmos with bit depth and sample rate (e.g. `24/96`). Click the badge for codec, bitrate, pipeline and routing details.
 - **Downloads.** Save songs, albums, playlists or your whole library as tagged FLAC or WAV with cover art and synced lyrics.
   - Download buttons sit on album and playlist headers and on every song row; albums also get a Lossless or Hi-Res chip.

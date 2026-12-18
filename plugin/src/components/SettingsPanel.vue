@@ -60,17 +60,17 @@ const pipelineModes: { value: AudioPipelineMode; label: string; desc: string }[]
   {
     value: "auto",
     label: "Auto",
-    desc: "Routes lossless through Cider's audio pipeline when Listening Mode, Automix, Crossfade, Equalizer or Cider Audio are on; otherwise plays directly for native Hi-Res and bit-perfect output.",
+    desc: "Routes lossless through Cider's audio pipeline when Listening Mode, Sing, Automix, Crossfade or Equalizer are on; otherwise plays directly for native Hi-Res and bit-perfect output.",
   },
   {
     value: "cider-audio",
     label: "Cider Audio",
-    desc: "Always route lossless through Cider's audio pipeline (44.1 kHz) so Listening Mode, Automix, Crossfade, Equalizer, Cider Audio and the visualizer stay active.",
+    desc: "Always route lossless through Cider's audio pipeline (44.1 kHz) so Listening Mode, Sing, Automix, Crossfade, Equalizer, Audio Lab and the visualizer stay active.",
   },
   {
     value: "direct",
     label: "Direct engine",
-    desc: "Always play directly through the engine for native Hi-Res (up to 24-bit/192 kHz) and bit-perfect output. Bypasses Listening Mode, Cider Audio, Automix and Crossfade.",
+    desc: "Always play directly through the engine for native Hi-Res (up to 24-bit/192 kHz) and bit-perfect output. Bypasses Listening Mode, Sing, Audio Lab, Automix and Crossfade.",
   },
 ];
 const currentPipelineMode = computed<AudioPipelineMode>({
@@ -528,7 +528,7 @@ onMounted(() => {
         <div class="st-tile">
           <div class="st-text">
             <div class="st-title">Cider audio features</div>
-            <div class="st-desc">Listening Mode, Automix, Crossfade, Equalizer and Cider Audio.</div>
+            <div class="st-desc">Listening Mode, Sing, Automix, Crossfade and Equalizer. Audio Lab alone doesn't leave direct output.</div>
           </div>
           <span class="st-value">{{ ciderFeaturesSummary }}</span>
         </div>

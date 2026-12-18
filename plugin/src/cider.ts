@@ -147,6 +147,25 @@ export function ciderRadioSound(): string | null {
   return typeof mode === "string" && mode && mode !== "off" ? mode : null;
 }
 
+export interface CiderSingState {
+  /** The user has Sing (vocal removal, Cider 4.1) on, or it is starting. */
+  active: boolean;
+  /** Seconds by which Cider's audible output trails its audio element while Sing is in the path. */
+  latencySec: number;
+}
+
+export function ciderSingState(): CiderSingState {
+  try {
+    const s = ciderPlayer()?.getVocalCancellationState?.();
+    return {
+      active: s?.status === "on" || s?.status === "starting",
+      latencySec: s?.holdActive === true ? Math.max(0, Number(s.holdLatencySec) || 0) : 0,
+    };
+  } catch {
+    return { active: false, latencySec: 0 };
+  }
+}
+
 export interface CiderAudioFeatures {
   listeningMode: CiderListeningMode;
   crossfade: boolean;
@@ -154,8 +173,7 @@ export interface CiderAudioFeatures {
   smoothSkip: boolean;
   automix: boolean;
   equalizer: boolean;
-  ciderAudio: boolean;
-  ciderAudioEffects: string[];
+  sing: boolean;
   playbackRate: number;
   activeLabels: string[];
   anyActive: boolean;
@@ -165,8 +183,9 @@ export interface CiderAudioFeatures {
 /**
  * Snapshot of Cider's active Web Audio DSP and transition features. Used by `auto` pipeline
  * mode to decide whether lossless audio should flow through Cider's Web Audio graph (so
- * Listening Mode, Cider Audio, EQ, Crossfade and Automix work) or bypass it directly to the
- * engine for native Hi-Res and bit-perfect output.
+ * Listening Mode, EQ, Sing, Crossfade and Automix work) or bypass it directly to the engine for
+ * native Hi-Res and bit-perfect output. Cider Audio Lab is deliberately not among them: it is an
+ * enhancer for lossy audio, not a reason to give up direct output.
  */
 export function ciderAudioFeatures(): CiderAudioFeatures {
   const listeningMode = ciderListeningMode();
@@ -175,26 +194,8 @@ export function ciderAudioFeatures(): CiderAudioFeatures {
   const crossfade = ciderSetting<boolean>("audio.crossfade.enabled") === true && crossfadeDurationSec > 0;
   const smoothSkip = crossfade && ciderSetting<boolean>("audio.crossfade.skipEnabled") === true;
   const automix = ciderSetting<boolean>("audio.automix.enabled") === true;
-  const ciderAudio = ciderSetting<boolean>("audio.ciderAudio.enabled") === true;
-  const vibrantBass = Number(ciderSetting("audio.equalizer.vibrantBass")) || 0;
-  const equalizer = ciderSetting<boolean>("audio.equalizer.enabled") === true || (ciderAudio && vibrantBass > 0);
-  const ciderAudioEffects: string[] = [];
-  if (ciderAudio) {
-    if (ciderSetting<boolean>("audio.ciderAudio.ciderPPE") === true) ciderAudioEffects.push("CAP");
-    if (ciderSetting<boolean>("audio.ciderAudio.spatial") === true) ciderAudioEffects.push("Spatial");
-    if (
-      ciderSetting<boolean>("audio.ciderAudio.atmosphereRealizer1") === true ||
-      ciderSetting<boolean>("audio.ciderAudio.atmosphereRealizer2") === true
-    ) {
-      ciderAudioEffects.push("Atmosphere Realizer");
-    }
-    if (ciderSetting<boolean>("audio.ciderAudio.opportunisticCorrection_state") === true) {
-      ciderAudioEffects.push("Opportunistic Correction");
-    }
-    if (ciderSetting<boolean>("audio.ciderAudio.staticOptimizer.state") === true) {
-      ciderAudioEffects.push("Static Optimizer");
-    }
-  }
+  const equalizer = ciderSetting<boolean>("audio.equalizer.enabled") === true;
+  const sing = ciderSingState().active;
 
   const el = ciderAudioElement();
   const rawRate = el && Number.isFinite(el.playbackRate) && el.playbackRate > 0 ? el.playbackRate : 1;
@@ -206,15 +207,13 @@ export function ciderAudioFeatures(): CiderAudioFeatures {
   if (automix) activeLabels.push("Automix");
   if (crossfade) activeLabels.push(`Crossfade (${crossfadeDurationSec}s)`);
   if (equalizer) activeLabels.push("Equalizer");
-  if (ciderAudio && ciderAudioEffects.length > 0) {
-    activeLabels.push(`Cider Audio (${ciderAudioEffects.join(", ")})`);
-  }
+  if (sing) activeLabels.push("Sing");
   if (playbackRate !== 1) activeLabels.push(`Speed (${playbackRate.toFixed(2)}×)`);
 
   const anyActive = activeLabels.length > 0;
   const signature = `${listeningMode}|${radioSound ?? ""}|${crossfade ? crossfadeDurationSec : 0}|${automix ? 1 : 0}|${
     equalizer ? 1 : 0
-  }|${ciderAudio ? ciderAudioEffects.join(",") : ""}|${playbackRate.toFixed(2)}`;
+  }|${sing ? 1 : 0}|${playbackRate.toFixed(2)}`;
 
   return {
     listeningMode,
@@ -223,8 +222,7 @@ export function ciderAudioFeatures(): CiderAudioFeatures {
     smoothSkip,
     automix,
     equalizer,
-    ciderAudio,
-    ciderAudioEffects,
+    sing,
     playbackRate,
     activeLabels,
     anyActive,
@@ -251,6 +249,31 @@ export function ciderTrackTimeSec(player?: AnyRecord | null): number {
   }
   const t = Number(appleMusicStore()?.currentTime);
   return Number.isFinite(t) ? Math.max(0, t) : 0;
+}
+
+const timestampOffsets = new WeakMap<HTMLAudioElement, number>();
+
+/**
+ * Where Cider's audio element is in the current track, i.e. what it feeds into the audio graph.
+ * Ahead of `ciderTrackTimeSec` (what is audible) by Sing's latency while Sing is in the path.
+ */
+export function ciderElementTrackTimeSec(player: AnyRecord): number {
+  const audible = ciderTrackTimeSec(player);
+  const el = asAudioElement(player.audio);
+  if (!el || player.trackClockHeld) return audible;
+  const { latencySec } = ciderSingState();
+  if (latencySec === 0) {
+    timestampOffsets.set(el, el.currentTime - audible);
+    return audible;
+  }
+  const lag = latencySec * (el.playbackRate > 0 ? el.playbackRate : 1);
+  const offset = el.currentTime - audible - lag;
+  const known = timestampOffsets.get(el) ?? 0;
+  // Right after a start or seek Cider holds the audible clock still until Sing's buffer has
+  // filled, which makes the offset look smaller than it is.
+  const held = known - offset > 0.02 && known - offset <= lag + 0.05;
+  if (!held) timestampOffsets.set(el, offset);
+  return Math.max(0, el.currentTime - (held ? known : offset));
 }
 
 /**

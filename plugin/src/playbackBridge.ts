@@ -48,6 +48,8 @@ const SELF_SEEK_GRACE_MS = 900;
 const NEW_SONG_SYNC_HOLD_MS = 5000;
 /** A Cider "seeked" event counts as the user's if a seek action ran this recently. */
 const USER_SEEK_WINDOW_MS = 3000;
+/** How long the engine may take to reach the position it was started at. */
+const PENDING_START_MS = 4000;
 const NATIVE_RATE = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "playbackRate")!;
 
 /**
@@ -93,6 +95,8 @@ export class PlaybackBridge {
   private selfSeekUntil = 0;
   private lastSeekAt = 0;
   private holdSyncUntil = 0;
+  /** Where the engine was last told to start, until its clock gets there. */
+  private pendingStart: { ms: number; until: number } | null = null;
   private rateShadowEl: HTMLAudioElement | null = null;
   private lastCiderTime = -1;
   private currentId: string | null = null;
@@ -276,6 +280,7 @@ export class PlaybackBridge {
     try {
       await this.syncAudioLevel();
       if (gen !== this.routeGen) return;
+      this.pendingStart = directStartMs > 0 ? { ms: directStartMs, until: Infinity } : null;
       await this.engine.playTrack({
         track_id: id,
         storefront: ciderStorefront() ?? undefined,
@@ -285,6 +290,7 @@ export class PlaybackBridge {
         this.engine.stop().catch(() => {});
         return;
       }
+      if (this.pendingStart) this.pendingStart.until = Date.now() + PENDING_START_MS;
       if (!isCiderPlaying()) await this.engine.pause();
       losslessState.lastBridgeError = null;
     } catch (err: any) {
@@ -398,13 +404,23 @@ export class PlaybackBridge {
     const now = Date.now();
     const el = ciderAudioElement();
     const engineMs = this.engineClockMs();
-    const ciderTime = el?.currentTime ?? -1;
+    // What Cider's lyrics and scrubber show, not the raw element: Sing keeps the two apart.
+    const ciderTime = el ? ciderPositionMs() / 1000 : -1;
     // Only steer a Cider clock that is actually running (not loading, stalled or seeking).
     const advancing = ciderTime !== this.lastCiderTime;
     this.lastCiderTime = ciderTime;
     if (!el || engineMs === null || el.paused || el.seeking || el.readyState < 3 || !advancing || appleMusicStore()?.isSeeking) {
       this.setCiderRate(1);
       return;
+    }
+    if (this.pendingStart) {
+      // A track started part-way reports a position near 0 until the engine's own seek lands;
+      // following that would rewind Cider.
+      if (now < this.pendingStart.until && engineMs < this.pendingStart.ms - HARD_SEEK_MS) {
+        this.setCiderRate(1);
+        return;
+      }
+      this.pendingStart = null;
     }
     const drift = ciderTime * 1000 - engineMs;
     if (now < this.holdSyncUntil) {
@@ -445,6 +461,7 @@ export class PlaybackBridge {
     // Only the user's seeks move the engine; Cider's own clock jumps are undone by syncClock.
     if (Date.now() - lastUserSeekTime() > USER_SEEK_WINDOW_MS) return;
     this.lastSeekAt = Date.now();
+    this.pendingStart = null;
     this.engine.seek(ciderPositionMs()).catch(() => {});
   }
 

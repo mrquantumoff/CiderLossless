@@ -5,6 +5,7 @@ import {
   ciderAudioContext,
   ciderAudioFeatures,
   ciderAutomixInfo,
+  ciderElementTrackTimeSec,
   ciderIsCrossfading,
   ciderNextTrackCandidate,
   ciderPlayer,
@@ -15,6 +16,7 @@ import {
 } from "./cider";
 import { CiderNextArmer } from "./ciderNextArm";
 import { EngineClient, PreparedStreamInfo } from "./engineClient";
+import { followSource, knownSource, unfollowSource } from "./sourceGraph";
 import { emptyWebAudioState, losslessState } from "./state";
 
 const SYNC_INTERVAL_MS = 50;
@@ -36,6 +38,8 @@ interface LosslessDeck {
   /** The downstream filter node (`primaryFilterNode` or `nextFilterNode`) so promotion is detected without double-wiring. */
   ownedFilterNode: AudioNode | null;
   connectedAnalyser: AnalyserNode | null;
+  /** The Cider source whose connections `gain` mirrors, when they are known (Cider 4.1). */
+  followedSource: AudioNode | null;
   lastSeekAt: number;
 }
 
@@ -63,16 +67,34 @@ function copyPreservesPitch(from: HTMLAudioElement, to: HTMLAudioElement): void 
  * crossfade ramps: joining further down (occlusion bus, middleware) ignores the volume slider.
  */
 function primaryInput(player: any): AudioNode | null {
-  return unwrapRaw(player?.primaryFilterNode ?? player?.primaryGainNode ?? null);
+  return primarySource(player) ?? unwrapRaw(player?.primaryFilterNode ?? player?.primaryGainNode ?? null);
+}
+
+/**
+ * Cider 4.1's own source nodes, once their connections are known. Mirroring them puts the deck
+ * ahead of everything Cider does to a track, including Sing and Automix's filters. Cider's
+ * source stays connected but silent, because its element is muted.
+ */
+function primarySource(player: any): AudioNode | null {
+  return player?.primaryMediaElementSource ? null : knownSource(asAudioElement(player?.audio));
+}
+
+function nextSource(player: any): AudioNode | null {
+  return player?.nextMediaElementSource ? null : knownSource(asAudioElement(player?.nextAudio));
 }
 
 function nextInput(player: any): AudioNode | null {
-  return unwrapRaw(player?.nextStagingGainNode ?? player?.nextFilterNode ?? player?.nextGainNode ?? null);
+  return nextSource(player) ?? unwrapRaw(player?.nextStagingGainNode ?? player?.nextFilterNode ?? player?.nextGainNode ?? null);
 }
 
 /** The node that becomes `primaryInput` once MKLite promotes the next pipeline. */
 function nextPromotedInput(player: any): AudioNode | null {
-  return unwrapRaw(player?.nextFilterNode ?? player?.nextGainNode ?? null);
+  return nextSource(player) ?? unwrapRaw(player?.nextFilterNode ?? player?.nextGainNode ?? null);
+}
+
+/** Where the primary deck should be: in step with Cider's source if it mirrors it, else with the output. */
+function deckTimeSec(player: any): number {
+  return primarySource(player) ? ciderElementTrackTimeSec(player) : ciderTrackTimeSec(player);
 }
 
 /**
@@ -81,7 +103,7 @@ function nextPromotedInput(player: any): AudioNode | null {
  *
  * Because the lossless streams flow through `primaryFilterNode` / `nextStagingGainNode` ->
  * `primaryGainNode` / `nextGainNode` -> `occlusionBus` -> `middlewareNode` -> `CiderAudio`,
- * Cider's Listening Mode (Gaming / Unwind), AudioLab (CAP, Spatialization, Atmosphere Realizer),
+ * Cider's Listening Mode (Gaming / Unwind), Sing, AudioLab (CAP, Spatialization, Atmosphere Realizer),
  * Equalizer, Volume/Sound Check, Visualizer, Crossfade, Automix (beat/phrase alignment, BPM
  * matching, spectral/filter sweeps, reverb/delay/formant), and Seamless transitions all work
  * natively on the lossless audio.
@@ -252,7 +274,7 @@ export class WebAudioBridge {
     if (gen !== this.activateGen) return;
 
     // Re-read the live clock right after loading so handoffs land on the exact beat.
-    const liveSec = ciderTrackTimeSec(latestPlayer);
+    const liveSec = deckTimeSec(latestPlayer);
     const targetSec = onReadyToSwitch ? liveSec : startMs > 0 ? startMs / 1000 : liveSec;
     if (targetSec > 0.05 && Number.isFinite(targetSec)) {
       try {
@@ -368,6 +390,7 @@ export class WebAudioBridge {
       connectedNode: null,
       ownedFilterNode: null,
       connectedAnalyser: null,
+      followedSource: null,
       lastSeekAt: 0,
     };
   }
@@ -413,6 +436,11 @@ export class WebAudioBridge {
   }
 
   private disconnectDeck(deck: LosslessDeck): void {
+    if (deck.followedSource) {
+      unfollowSource(deck.followedSource, deck.gain);
+      deck.followedSource = null;
+      deck.connectedNode = null;
+    }
     if (deck.connectedNode) {
       try {
         deck.gain.disconnect(deck.connectedNode);
@@ -494,7 +522,12 @@ export class WebAudioBridge {
     this.disconnectDeck(deck);
     try {
       deck.gain.gain.value = 1;
-      deck.gain.connect(filter);
+      if (filter === primarySource(player)) {
+        followSource(filter, deck.gain);
+        deck.followedSource = filter;
+      } else {
+        deck.gain.connect(filter);
+      }
       deck.connectedNode = filter;
       deck.ownedFilterNode = filter;
       if (analyser) {
@@ -529,7 +562,12 @@ export class WebAudioBridge {
       } else {
         deck.gain.gain.value = 1;
       }
-      deck.gain.connect(staging);
+      if (staging === nextSource(player)) {
+        followSource(staging, deck.gain);
+        deck.followedSource = staging;
+      } else {
+        deck.gain.connect(staging);
+      }
       deck.connectedNode = staging;
       deck.ownedFilterNode = filter;
       if (analyser) {
@@ -646,7 +684,7 @@ export class WebAudioBridge {
         catalogIdFromItem(toItem) ??
         (typeof rawTo === "string" && rawTo && !rawTo.startsWith("i.") && !rawTo.startsWith("ra.") ? rawTo : null);
       if (player && toCatId && this.nextDeck?.trackId === toCatId && this.nextDeck.el.readyState >= 2) {
-        this.promoteNextToPrimary(player, ciderTrackTimeSec(player));
+        this.promoteNextToPrimary(player, deckTimeSec(player));
         this.trackStartedAt = Date.now();
         this.maybePreloadNext();
       }
@@ -887,7 +925,7 @@ export class WebAudioBridge {
     if (!ciderEl) return;
     this.muteElement(ciderEl);
 
-    const targetTime = ciderTrackTimeSec(player);
+    const targetTime = deckTimeSec(player);
     const targetRate = Number.isFinite(ciderEl.playbackRate) && ciderEl.playbackRate > 0 ? ciderEl.playbackRate : 1;
     copyPreservesPitch(ciderEl, deck.el);
 

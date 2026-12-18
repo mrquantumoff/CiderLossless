@@ -20,6 +20,7 @@ import { PageDownloads } from "./pageDownloads";
 import { PlaybackBridge } from "./playbackBridge";
 import { QualityBadge } from "./qualityBadge";
 import { setPluginRuntime } from "./runtime";
+import { watchSourceGraph } from "./sourceGraph";
 import { defaultSettings, losslessState } from "./state";
 import { startUpdateChecks } from "./updates";
 import { OutputSync } from "./outputSync";
@@ -69,6 +70,7 @@ const { plugin, setupConfig, customElementName } = definePluginContext({
     // Read-only handle for troubleshooting from Cider's devtools.
     (globalThis as any).__ciderLossless = losslessState;
 
+    watchSourceGraph();
     engine.connectEvents();
     badge.setEnabled(cfg.value.showQualityBadge, cfg.value.showFormatInfo !== false);
     badge.start();
