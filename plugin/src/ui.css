@@ -358,3 +358,9 @@ dialog.clossless-modal::backdrop {
 .cl-ui .cl-dl-more {
   justify-content: center;
 }
+
+/* Cider 4.1's volume menu: room for our settings pill beside "More audio settings…". */
+.volume-quick-menu .vqm-actions:has(> .clossless-qm-pill) {
+  flex-wrap: wrap;
+  gap: 4px;
+}

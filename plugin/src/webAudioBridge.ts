@@ -1,8 +1,11 @@
 import {
+  asAudioElement,
   catalogIdFromItem,
+  ciderArmedNextId,
   ciderAudioContext,
   ciderAudioFeatures,
   ciderAutomixInfo,
+  ciderIsCrossfading,
   ciderNextTrackCandidate,
   ciderPlayer,
   ciderStorefront,
@@ -184,7 +187,7 @@ export class WebAudioBridge {
     // `MKLite:audioPromoted` will promote `nextDeck` cleanly without cutting off the outgoing track.
     if (
       this.active &&
-      (this.transitionActive || player._isCrossfading === true) &&
+      (this.transitionActive || ciderIsCrossfading(player)) &&
       (this.nextDeck?.trackId === trackId || this.transitionTargetTrackId === trackId)
     ) {
       onReadyToSwitch?.();
@@ -259,7 +262,7 @@ export class WebAudioBridge {
       }
     }
 
-    const ciderEl = latestPlayer.audio instanceof HTMLAudioElement ? latestPlayer.audio : null;
+    const ciderEl = asAudioElement(latestPlayer.audio);
     if (ciderEl) {
       copyPreservesPitch(ciderEl, deck.el);
       if (Number.isFinite(ciderEl.playbackRate) && ciderEl.playbackRate > 0) {
@@ -430,15 +433,15 @@ export class WebAudioBridge {
   }
 
   private muteElement(rawEl: unknown): void {
-    const el = unwrapRaw(rawEl);
-    if (el instanceof HTMLAudioElement && !el.muted) {
+    const el = asAudioElement(rawEl);
+    if (el && !el.muted) {
       el.muted = true;
     }
   }
 
   private unmuteElement(rawEl: unknown): void {
-    const el = unwrapRaw(rawEl);
-    if (el instanceof HTMLAudioElement && el.muted) {
+    const el = asAudioElement(rawEl);
+    if (el && el.muted) {
       el.muted = false;
     }
   }
@@ -567,7 +570,7 @@ export class WebAudioBridge {
     const player = ciderPlayer();
     if (!player) return;
 
-    const rawTo = typeof detail?.to === "string" ? detail.to : player.nextItemId ?? null;
+    const rawTo = typeof detail?.to === "string" ? detail.to : ciderArmedNextId(player);
     const mode = detail?.mode === "automix" || detail?.mode === "crossfade" || detail?.mode === "gapless"
       ? detail.mode
       : "crossfade";
@@ -699,7 +702,7 @@ export class WebAudioBridge {
         // ignore
       }
     }
-    const ciderEl = player.audio instanceof HTMLAudioElement ? player.audio : null;
+    const ciderEl = asAudioElement(player.audio);
     if (ciderEl) {
       copyPreservesPitch(ciderEl, deck.el);
       if (Number.isFinite(ciderEl.playbackRate) && ciderEl.playbackRate > 0) {
@@ -711,8 +714,8 @@ export class WebAudioBridge {
   }
 
   private bindMediaElements(rawPrimaryEl: unknown, rawNextEl: unknown): void {
-    const primaryEl = unwrapRaw(rawPrimaryEl) instanceof HTMLAudioElement ? (unwrapRaw(rawPrimaryEl) as HTMLAudioElement) : null;
-    const nextEl = unwrapRaw(rawNextEl) instanceof HTMLAudioElement ? (unwrapRaw(rawNextEl) as HTMLAudioElement) : null;
+    const primaryEl = asAudioElement(rawPrimaryEl);
+    const nextEl = asAudioElement(rawNextEl);
     if (primaryEl !== this.boundPrimaryEl) {
       if (this.boundPrimaryEl) {
         this.boundPrimaryEl.removeEventListener("play", this.onPrimaryElEvent);
@@ -778,8 +781,8 @@ export class WebAudioBridge {
       return;
     }
 
-    // Wait briefly after a fresh track start unless MKLite itself already started preloading `nextItemId`.
-    const mkPreloading = Boolean(player.nextItemId || player.nextAudio);
+    // Wait briefly after a fresh track start unless MKLite itself already armed the next track.
+    const mkPreloading = Boolean(ciderArmedNextId(player) || player.nextAudio);
     if (!mkPreloading && Date.now() - this.trackStartedAt < PRELOAD_DELAY_MS) return;
 
     this.preloadNextTrack(cand.catalogId, cand.item, false);
@@ -814,7 +817,7 @@ export class WebAudioBridge {
         const am = ciderAutomixInfo();
         const player = ciderPlayer();
         const nextStartMs =
-          am && am.nextStartMs !== null && (am.nextItemId === catalogId || am.nextItemId === player?.nextItemId)
+          am && am.nextStartMs !== null && (am.nextItemId === catalogId || am.nextItemId === ciderArmedNextId(player))
             ? am.nextStartMs
             : null;
         if (nextStartMs !== null && nextStartMs > 0 && !this.transitionActive) {
@@ -867,10 +870,7 @@ export class WebAudioBridge {
       this.ensureContext(ctx);
     }
 
-    this.bindMediaElements(
-      player.audio instanceof HTMLAudioElement ? player.audio : null,
-      player.nextAudio instanceof HTMLAudioElement ? player.nextAudio : null
-    );
+    this.bindMediaElements(player.audio, player.nextAudio);
 
     if (this.primaryDeck && this.primaryDeck.trackId) {
       this.attachDeckToPrimary(player, this.primaryDeck);
@@ -883,8 +883,8 @@ export class WebAudioBridge {
   }
 
   private syncPrimaryDeck(player: any, deck: LosslessDeck): void {
-    const ciderEl = unwrapRaw(player.audio);
-    if (!(ciderEl instanceof HTMLAudioElement)) return;
+    const ciderEl = asAudioElement(player.audio);
+    if (!ciderEl) return;
     this.muteElement(ciderEl);
 
     const targetTime = ciderTrackTimeSec(player);
@@ -948,11 +948,11 @@ export class WebAudioBridge {
   private syncNextDeck(player: any): void {
     const deck = this.nextDeck;
     if (!deck || !deck.trackId) return;
-    const nextEl = unwrapRaw(player.nextAudio);
-    if (!(nextEl instanceof HTMLAudioElement)) return;
+    const nextEl = asAudioElement(player.nextAudio);
+    if (!nextEl) return;
 
     if (deck.el.readyState >= 2 && nextInput(player)) {
-      const nextItem = findQueueTrackById(player.nextItemId ?? deck.trackId);
+      const nextItem = findQueueTrackById(ciderArmedNextId(player) ?? deck.trackId);
       if (this.canRouteTrackLossless(nextItem)) {
         this.attachDeckToNext(player, deck);
       }
@@ -966,7 +966,7 @@ export class WebAudioBridge {
 
     // Only play `nextDeck` during an actual crossfade/automix/gapless transition!
     // MKLite may briefly call `nextAudio.play()` during background preload warmup.
-    const inTransition = this.transitionActive || player._isCrossfading === true;
+    const inTransition = this.transitionActive || ciderIsCrossfading(player);
     if (!inTransition || nextEl.paused) {
       if (!deck.el.paused) deck.el.pause();
       return;

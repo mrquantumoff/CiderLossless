@@ -1,5 +1,5 @@
 // The one place that touches Cider internals. Everything here was checked against Cider
-// 4.0.x at runtime; keep host lookups in this file so a Cider update breaks one module.
+// 4.0.x and 4.1.0 at runtime; keep host lookups in this file so a Cider update breaks one module.
 
 import { v3 } from "@ciderapp/pluginkit";
 import type { EnqueueTrackPayload } from "./engineClient";
@@ -90,6 +90,26 @@ export function unwrapRaw<T>(value: T): T {
     cur = next;
   }
   return cur as T;
+}
+
+/**
+ * `value` as an `<audio>` element, or null. Cider 4.1 creates its audio elements inside iframes,
+ * whose `HTMLAudioElement` is not this window's, so `instanceof` can't be used.
+ */
+export function asAudioElement(value: unknown): HTMLAudioElement | null {
+  const el: any = unwrapRaw(value);
+  return el && typeof el === "object" && el.nodeType === 1 && el.tagName === "AUDIO" ? (el as HTMLAudioElement) : null;
+}
+
+/** The track MKLite has queued up next: `armedNextItemId` in Cider 4.1, `nextItemId` before. */
+export function ciderArmedNextId(player: AnyRecord | null | undefined): string | null {
+  const id = player?.armedNextItemId ?? player?.nextItemId;
+  return typeof id === "string" && id ? id : null;
+}
+
+/** Whether MKLite is mid-crossfade: `isCrossfading` in Cider 4.1, `_isCrossfading` before. */
+export function ciderIsCrossfading(player: AnyRecord | null | undefined): boolean {
+  return (player?.isCrossfading ?? player?._isCrossfading) === true;
 }
 
 /** Cider's raw MKLite player instance (owns audio elements, Web Audio graph, crossfade & automix). */
@@ -218,7 +238,12 @@ export function ciderAudioFeatures(): CiderAudioFeatures {
  */
 export function ciderTrackTimeSec(player?: AnyRecord | null): number {
   const p = player ?? ciderPlayer();
-  const el = (p?.audio instanceof HTMLAudioElement ? p.audio : null) ?? ciderAudioElement();
+  // Cider 4.1 does the offset math itself.
+  if (typeof p?.getCurrentTrackTime === "function") {
+    const t = Number(p.getCurrentTrackTime());
+    if (Number.isFinite(t)) return Math.max(0, t);
+  }
+  const el = asAudioElement(p?.audio) ?? ciderAudioElement();
   if (el && Number.isFinite(el.currentTime)) {
     const offset = Number(p?._currentTimestampOffset) || 0;
     if (offset > 1 && el.currentTime < offset - 1) return Math.max(0, el.currentTime);
@@ -246,7 +271,7 @@ export function ciderRemainingSec(): number | null {
 
 /** Whether Cider's player holds a separate next-track element (needed for crossfade and Automix). */
 export function ciderHasNextElement(): boolean {
-  return ciderPlayer()?.nextAudio instanceof HTMLAudioElement;
+  return asAudioElement(ciderPlayer()?.nextAudio) !== null;
 }
 
 /**
@@ -294,8 +319,7 @@ export function lastUserSeekTime(): number {
 }
 
 export function ciderAudioElement(): HTMLAudioElement | null {
-  const el = unwrapRaw(ciderPlayer()?.audio ?? appleMusicStore()?.audioElement ?? null);
-  return el instanceof HTMLAudioElement ? el : null;
+  return asAudioElement(ciderPlayer()?.audio ?? appleMusicStore()?.audioElement);
 }
 
 export function catalogIdFromItem(item: AnyRecord | null | undefined): string | null {
@@ -307,7 +331,7 @@ export function catalogIdFromItem(item: AnyRecord | null | undefined): string | 
 }
 
 export interface NextTrackCandidate {
-  /** Raw ID used by MKLite (`player.nextItemId` or queue item ID). */
+  /** Raw ID used by MKLite (its armed next item or queue item ID). */
   rawId: string;
   /** Catalog song ID for the lossless engine. */
   catalogId: string;
@@ -338,13 +362,13 @@ export function findQueueTrackById(id: string | null | undefined): AnyRecord | n
 
 /**
  * The upcoming track Cider will crossfade/automix/transition into, with its catalog ID
- * and MusicKit item (for Atmos checks). Prefers `player.nextItemId` when present, falling
+ * and MusicKit item (for Atmos checks). Prefers MKLite's armed next item when present, falling
  * back to the next entry in Cider's queue.
  */
 export function ciderNextTrackCandidate(): NextTrackCandidate | null {
   const store = appleMusicStore();
   const player = ciderPlayer();
-  const rawNext: string | null = typeof player?.nextItemId === "string" && player.nextItemId ? player.nextItemId : null;
+  const rawNext = ciderArmedNextId(player);
 
   if (rawNext) {
     const item = findQueueTrackById(rawNext);

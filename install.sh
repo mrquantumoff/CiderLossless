@@ -68,10 +68,12 @@ warn() { printf '%swarning:%s %s\n' "$B$Y" "$N" "$*" >&2; }
 die()  { printf '%serror:%s %s\n' "$B$R" "$N" "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
-# Cider's plugin directories: native install first, then Flatpak.
+# Cider's plugin directories: native install first, then Flatpak. Cider 4.1 keeps its data in
+# "cider"; 4.0 used "sh.cider.genten".
 cider_plugin_dirs() {
     local d
-    for d in "$CONFIG_HOME/sh.cider.genten" "$HOME/.var/app/sh.cider.genten/config/sh.cider.genten"; do
+    for d in "$CONFIG_HOME/cider" "$CONFIG_HOME/sh.cider.genten" \
+        "$HOME/.var/app/sh.cider.genten/config/cider" "$HOME/.var/app/sh.cider.genten/config/sh.cider.genten"; do
         if [ -d "$d" ]; then echo "$d/plugins"; fi
     done
 }
@@ -220,7 +222,7 @@ fi
 if [ "$NO_PLUGIN" = 0 ]; then
     plugin_dirs=$(cider_plugin_dirs)
     if [ -z "$plugin_dirs" ]; then
-        plugin_dirs="$CONFIG_HOME/sh.cider.genten/plugins"
+        plugin_dirs="$CONFIG_HOME/cider/plugins"
         warn "Cider's config directory was not found; installing the plugin to $plugin_dirs anyway."
     fi
     while read -r d; do

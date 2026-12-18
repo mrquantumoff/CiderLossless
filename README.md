@@ -17,7 +17,7 @@ CiderLossless pairs a Cider plugin with a small local engine. The engine decrypt
 
 ## Requirements
 
-- Linux (x86_64) with Cider 4, or Windows 10 1709+ / 11 (x64, preview)
+- Linux (x86_64) with Cider 4.0 or 4.1, or Windows 10 1709+ / 11 (x64, preview)
 - An Apple Music subscription
 - VLC (libvlc), libcurl and OpenSSL 3
 - FFmpeg (recommended): encodes FLAC downloads, and is required for Hi-Res tracks above 96 kHz
@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/mrquantumoff/CiderLossless/main/ins
 
 The installer downloads the latest release, verifies its checksums, installs the engine to `~/.local/share/cider-lossless`, fetches Apple's FairPlay libraries, installs the plugin into Cider (native and Flatpak), and starts the `cider-lossless-engine` systemd user service.
 
-Then restart Cider, open **Cider Lossless…** from the main menu, and sign in with your Apple ID.
+Then restart Cider, open **Cider Lossless…** from the main menu, and sign in with your Apple ID. On Cider 4.1, first turn the plugin on in *Settings → Extensions*.
 
 Run the same command again to update. Your sign-in, settings, downloads and cache are kept.
 
@@ -77,7 +77,7 @@ make fetch-fairplay  # Apple's Android FairPlay libraries (~68 MB, one time)
 make run             # start the engine on http://127.0.0.1:10769
 ```
 
-Copy `plugin/dist/plugin.js` and `plugin/dist/plugin.yml` into `~/.config/sh.cider.genten/plugins/dev.ciderlossless.plugin/` and restart Cider.
+Copy `plugin/dist/plugin.js` and `plugin/dist/plugin.yml` into `~/.config/cider/plugins/dev.ciderlossless.plugin/` (Cider 4.1; `~/.config/sh.cider.genten/plugins/` on Cider 4.0) and restart Cider.
 
 `make test` runs the engine tests. Pushing a `v*` tag builds and publishes a GitHub release.
 
