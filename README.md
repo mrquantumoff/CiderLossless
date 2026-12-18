@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/mrquantumoff/CiderLossless/main/ins
 
 The installer downloads the latest release, verifies its checksums, installs the engine to `~/.local/share/cider-lossless`, fetches Apple's FairPlay libraries, installs the plugin into Cider (native and Flatpak), and starts the `cider-lossless-engine` systemd user service.
 
-Then restart Cider, open **Cider Lossless…** from the main menu, and sign in with your Apple ID. On Cider 4.1, first turn the plugin on in *Settings → Extensions*.
+Then restart Cider, open **Cider Lossless…** from the main menu, and sign in with your Apple ID. On Cider 4.1, first turn the plugin on in *Settings → Plugins*.
 
 Run the same command again to update. Your sign-in, settings, downloads and cache are kept.
 

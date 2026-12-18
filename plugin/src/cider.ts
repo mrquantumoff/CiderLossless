@@ -238,8 +238,8 @@ export function ciderAudioFeatures(): CiderAudioFeatures {
  */
 export function ciderTrackTimeSec(player?: AnyRecord | null): number {
   const p = player ?? ciderPlayer();
-  // Cider 4.1 does the offset math itself.
-  if (typeof p?.getCurrentTrackTime === "function") {
+  // Cider 4.1 drops `_currentTimestampOffset` and does the offset math itself.
+  if (p?._currentTimestampOffset === undefined && typeof p?.getCurrentTrackTime === "function") {
     const t = Number(p.getCurrentTrackTime());
     if (Number.isFinite(t)) return Math.max(0, t);
   }
