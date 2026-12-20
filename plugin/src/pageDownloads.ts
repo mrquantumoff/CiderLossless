@@ -6,7 +6,7 @@ import {
   resolveLibraryCatalogIds,
   type ContainerRef,
 } from "./cider";
-import { downloadContextItem } from "./downloadActions";
+import { downloadContextItem, toggleSyncedPlaylist } from "./downloadActions";
 import { describeFailures, friendlyDownloadError } from "./downloadErrors";
 import { getPluginRuntime } from "./runtime";
 import { losslessState, type DownloadGroupProgress, type DownloadLookupItem, type DownloadSummary } from "./state";
@@ -27,6 +27,7 @@ import { losslessState, type DownloadGroupProgress, type DownloadLookupItem, typ
 
 const STYLE_ID = "clossless-page-downloads-style";
 const HEADER_BTN = "clossless-dl-header";
+const SYNC_HEADER_BTN = "clossless-sync-header";
 const ROW_BTN = "clossless-dl-row";
 const CHIP = "clossless-quality-chip";
 const LOSSLESS_ICON = "/cider-assets/lossless.svg";
@@ -50,6 +51,11 @@ const CSS = `
 .library-song-item .fcol[fcol-type="time"] .fcol-text { display: flex; align-items: center; justify-content: flex-end; }
 
 .${HEADER_BTN} { position: relative; }
+.${SYNC_HEADER_BTN} { position: relative; }
+.${SYNC_HEADER_BTN}[data-sync-state="on"] .clossless-dl-glyph { color: var(--keyColor, #fa586a); }
+.${SYNC_HEADER_BTN}[data-sync-state="syncing"] .clossless-dl-glyph { color: var(--keyColor, #fa586a); }
+.${SYNC_HEADER_BTN}[data-sync-state="syncing"] .clossless-dl-glyph svg { animation: clossless-sync-spin 1.1s linear infinite; }
+@keyframes clossless-sync-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
 .clossless-dl-glyph { display: grid; place-items: center; }
 .clossless-ring {
   position: absolute; inset: 1px; width: calc(100% - 2px); height: calc(100% - 2px);
@@ -77,6 +83,8 @@ const CSS = `
 }
 .meta-chip.${CHIP}.is-hires, .meta-chip.${CHIP}.is-hires > span { color: #ffcf4d !important; }
 `;
+
+const SYNC_GLYPH = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 0 1-13.66 5.66M4 12A8 8 0 0 1 17.66 6.34" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><path d="M20 6v5h-5M4 18v-5h5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
 const GLYPHS: Record<DlState, string> = {
   idle: `<svg class="_svg-icon" fill="currentColor" aria-hidden="true"><use href="#ni-download"></use></svg>`,
@@ -229,6 +237,18 @@ export class PageDownloads {
         }
       }
     );
+    watch(
+      () => [
+        losslessState.playlistSync.syncing,
+        losslessState.playlistSync.last_synced_at_ms,
+        losslessState.playlistSync.playlists.map((p) => `${p.id}:${p.last_error ?? ""}`).join(","),
+      ].join("|"),
+      () => {
+        this.refreshHeaders();
+        this.savedCountSignature.clear();
+        this.requestLookup(true);
+      }
+    );
     this.schedule();
   }
 
@@ -244,15 +264,25 @@ export class PageDownloads {
   // ---- album / playlist header ----
 
   private injectHeaders() {
+    const ref = currentContainer();
+    const isPlaylist = ref?.type === "playlists" || ref?.type === "library-playlists";
     for (const actions of document.querySelectorAll(".album-playback-actions")) {
-      if (actions.querySelector(`:scope > .${HEADER_BTN}`)) continue;
       const template = actions.querySelector(":scope > button.chrome-btn, :scope > button.chrome-button");
       if (!template) continue;
-      actions.appendChild(this.headerButton(template));
+      if (!actions.querySelector(`:scope > .${HEADER_BTN}`)) {
+        actions.appendChild(this.headerButton(template));
+      }
+      if ((actions as HTMLElement).offsetParent) {
+        const existingSync = actions.querySelector(`:scope > .${SYNC_HEADER_BTN}`);
+        if (isPlaylist && !existingSync) {
+          actions.appendChild(this.syncHeaderButton(template));
+        } else if (!isPlaylist && existingSync) {
+          existingSync.remove();
+        }
+      }
     }
     this.refreshHeaders();
     // The chip only belongs to the active tab's album; other tabs keep theirs.
-    const ref = currentContainer();
     if (!ref || (ref.type !== "albums" && ref.type !== "library-albums")) return;
     for (const chips of document.querySelectorAll(".album-details > .meta-chips")) {
       if (!(chips as HTMLElement).offsetParent) continue;
@@ -290,6 +320,28 @@ export class PageDownloads {
       }
       btn.dataset.groupKey = key;
       renderState(btn, state, group?.progress_pct ?? 0, title);
+    }
+    const isPlaylist = ref.type === "playlists" || ref.type === "library-playlists";
+    for (const btn of document.querySelectorAll<HTMLElement>(`.${SYNC_HEADER_BTN}`)) {
+      if (!btn.offsetParent) continue;
+      if (!isPlaylist) {
+        btn.style.display = "none";
+        continue;
+      }
+      btn.style.removeProperty("display");
+      const entry = losslessState.playlistSync.playlists.find((p) => p.id === ref.id);
+      const syncState = entry ? (losslessState.playlistSync.syncing ? "syncing" : "on") : "off";
+      btn.dataset.syncState = syncState;
+      const tip = entry
+        ? entry.last_error
+          ? `Auto-sync enabled (last error: ${entry.last_error}) — click to stop syncing`
+          : losslessState.playlistSync.syncing
+          ? "Auto-syncing playlist… — click to stop syncing"
+          : `Auto-syncing playlist (${entry.track_count} tracks) — downloads added songs and deletes removed ones not in your library. Click to stop syncing.`
+        : "Auto-sync playlist — automatically download added songs and remove deleted ones not in your library";
+      btn.title = tip;
+      btn.setAttribute("aria-label", tip);
+      btn.setAttribute("aria-pressed", entry ? "true" : "false");
     }
   }
 
@@ -351,6 +403,42 @@ export class PageDownloads {
       this.refreshHeaders();
       const queued = await downloadContextItem({ id: ref.id, type: ref.type, attributes: { name } });
       if (!queued) this.pendingGroups.delete(key);
+      this.refreshHeaders();
+    });
+    return btn;
+  }
+
+  private syncHeaderButton(template: Element): HTMLButtonElement {
+    const btn = template.cloneNode(true) as HTMLButtonElement;
+    btn.classList.add(SYNC_HEADER_BTN);
+    btn.removeAttribute("sfc-name");
+    btn.removeAttribute("aria-busy");
+    btn.type = "button";
+    const oldGlyph = btn.querySelector(".busy-glyph, .nucleo-icon, i.q-icon, svg");
+    const scope = template.querySelector(".nucleo-icon") ?? template.querySelector("svg");
+    const size = btn.classList.contains("chrome-btn") ? "1.35em" : "22px";
+    const glyph = document.createElement("div");
+    glyph.className = "nucleo-icon clossless-dl-glyph";
+    copyScope(scope, glyph);
+    glyph.innerHTML = SYNC_GLYPH;
+    const svg = glyph.querySelector("svg");
+    if (svg) svg.setAttribute("style", `width:${size};height:${size}`);
+    if (oldGlyph) oldGlyph.replaceWith(glyph);
+    else (btn.querySelector(".c-btn--slot, .chrome-button-accent") ?? btn).appendChild(glyph);
+    btn.dataset.syncState = "off";
+
+    btn.addEventListener("click", async (ev) => {
+      swallow(ev);
+      const ref = currentContainer();
+      if (!ref || (ref.type !== "playlists" && ref.type !== "library-playlists")) return;
+      let header: Element | null = btn.parentElement;
+      while (header && !header.querySelector(".title-text")) header = header.parentElement;
+      const name = header?.querySelector(".title-text")?.textContent?.trim() || undefined;
+      try {
+        await toggleSyncedPlaylist(ref.id, ref.type === "library-playlists", name);
+      } catch (err: any) {
+        console.warn("[CiderLossless] playlist sync toggle failed", err);
+      }
       this.refreshHeaders();
     });
     return btn;

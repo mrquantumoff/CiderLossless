@@ -15,6 +15,7 @@ mod loudness;
 mod native_out;
 mod output;
 mod playback;
+mod playlist_sync;
 mod server;
 mod settings;
 mod stream;
@@ -41,6 +42,7 @@ use crate::drm::DrmManager;
 use crate::libs::LibFetcher;
 use crate::settings::{EngineSettings, SettingsStore};
 use crate::playback::PlaybackManager;
+use crate::playlist_sync::PlaylistSyncManager;
 use crate::server::{build_router, AppState};
 use crate::stream::StreamManager;
 use crate::vlc::VlcPlayer;
@@ -135,6 +137,15 @@ async fn main() -> anyhow::Result<()> {
     let downloads = DownloadManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm), true);
     playback.set_download_index(downloads.index());
     streams.set_download_index(downloads.index());
+    let playlist_sync = PlaylistSyncManager::new(
+        cfg.config_dir.join("playlist-sync.json"),
+        Arc::clone(&settings),
+        Arc::clone(&catalog),
+        Arc::clone(&drm),
+        Arc::clone(&downloads),
+        Arc::clone(&playback),
+        true,
+    );
 
     let state = AppState {
         config: cfg.clone(),
@@ -146,6 +157,7 @@ async fn main() -> anyhow::Result<()> {
         playback: Arc::clone(&playback),
         streams: Arc::clone(&streams),
         downloads: Arc::clone(&downloads),
+        playlist_sync,
         clients: Arc::new(AtomicUsize::new(0)),
     };
 

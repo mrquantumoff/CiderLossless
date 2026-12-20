@@ -15,6 +15,62 @@ const source = computed(() => {
   return q.value.cached ? "Lossless engine, from cache" : "Lossless engine";
 });
 
+const outputText = computed(() => {
+  if (q.value.source !== "engine") return null;
+  if (state.webAudio.active) {
+    const rate = formatSampleRate(state.webAudio.contextSampleRateHz);
+    const base = `Cider Audio${rate ? ` · ${rate}` : ""}`;
+    return state.webAudio.activeFeatures.length
+      ? `${base} (${state.webAudio.activeFeatures.join(", ")})`
+      : base;
+  }
+  const out = state.playback?.output;
+  if (!out) return "Direct engine";
+  return [out.device, formatSampleRate(out.sample_rate), out.format].filter(Boolean).join(" · ");
+});
+
+const bitPerfect = computed<{ ok: boolean; text: string; reasons: string[] } | null>(() => {
+  if (q.value.source !== "engine") return null;
+  if (state.webAudio.active) {
+    const feat = state.webAudio.activeFeatures;
+    return {
+      ok: false,
+      text: "No",
+      reasons: [
+        feat.length
+          ? `Playing through Cider Audio (${feat.join(", ")})`
+          : "Playing through Cider Audio",
+      ],
+    };
+  }
+  const out = state.playback?.output;
+  if (!out) return null;
+  if (out.bit_perfect) return { ok: true, text: "Yes", reasons: [] };
+  return {
+    ok: false,
+    text: "No",
+    reasons: out.reasons.length ? out.reasons : ["Output is not bit-perfect"],
+  };
+});
+
+const soundCheck = computed(() => {
+  if (q.value.source !== "engine" || state.webAudio.active) return null;
+  const cider = state.ciderLoudness;
+  if (cider?.enabled) {
+    const sign = cider.gainDb > 0 ? "+" : "";
+    return `${cider.targetLufs} LUFS · ${sign}${cider.gainDb.toFixed(1)} dB`;
+  }
+  const norm = state.playback?.normalization;
+  if (norm?.enabled) {
+    const gain =
+      norm.gain_db !== null && norm.gain_db !== undefined
+        ? `${norm.gain_db > 0 ? "+" : ""}${norm.gain_db.toFixed(1)} dB`
+        : "On";
+    return `${norm.target_lufs} LUFS · ${gain}`;
+  }
+  return null;
+});
+
 const rows = computed(() =>
   [
     ["Codec", q.value.codec],
@@ -22,6 +78,8 @@ const rows = computed(() =>
     ["Sample rate", formatSampleRate(q.value.sampleRateHz) || null],
     ["Bitrate", formatBitrate(q.value.bitrateKbps) || null],
     ["Channels", q.value.channels ? (q.value.channels === 2 ? "Stereo" : `${q.value.channels} ch`) : null],
+    ["Sound Check", soundCheck.value],
+    ["Output", outputText.value],
     ["Playing from", source.value],
   ].filter((r): r is [string, string] => Boolean(r[1]))
 );
@@ -81,7 +139,18 @@ async function downloadSong() {
     </header>
 
     <div class="cl-body">
-      <div v-if="rows.length" class="st-group">
+      <div v-if="rows.length || bitPerfect" class="st-group">
+        <div v-if="bitPerfect" class="st-tile clq-row">
+          <div class="st-text">
+            <div class="st-title">Bit-perfect</div>
+            <div v-if="!bitPerfect.ok && bitPerfect.reasons.length" class="st-desc">
+              {{ bitPerfect.reasons.join(" · ") }}
+            </div>
+          </div>
+          <span class="st-badge" :class="bitPerfect.ok ? 'clq-bp-ok' : 'cl-badge--warn'">
+            {{ bitPerfect.ok ? "Bit-perfect" : "Not bit-perfect" }}
+          </span>
+        </div>
         <div v-for="[k, v] in rows" :key="k" class="st-tile clq-row">
           <div class="st-text"><div class="st-title">{{ k }}</div></div>
           <span class="st-value clq-value">{{ v }}</span>
@@ -114,6 +183,11 @@ async function downloadSong() {
 .clq-value {
   color: var(--st-text);
   font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.clq-bp-ok {
+  background: rgba(52, 199, 89, 0.18);
+  color: #34c759;
 }
 .clq-update {
   color: var(--st-accent);

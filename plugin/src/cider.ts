@@ -671,3 +671,33 @@ export async function containerCatalogTrackIds(ref: ContainerRef): Promise<strin
   const tracks = await fetchResourceTracksViaCider(kind, ref.id, isLibrary);
   return tracks.map((t) => t.track_id);
 }
+
+/** Lists the user's Apple Music library playlists via Cider's v3 API. */
+export async function fetchLibraryPlaylistsViaCider(): Promise<Array<{ id: string; name: string }>> {
+  const out: Array<{ id: string; name: string }> = [];
+  const seen = new Set<string>();
+  let offset = 0;
+  const limit = 100;
+  while (true) {
+    const resp: any = await v3<any>("/v1/me/library/playlists", { limit, offset });
+    const body = resp?.data?.data ? resp.data : resp;
+    const items: AnyRecord[] = Array.isArray(body?.data) ? body.data : [];
+    for (const item of items) {
+      const id = String(item?.id ?? "").trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const name = String(item?.attributes?.name ?? id).trim() || id;
+      out.push({ id, name });
+    }
+    if (!body?.next || items.length === 0) break;
+    const nextMatch = typeof body.next === "string" ? /[?&]offset=(\d+)/.exec(body.next) : null;
+    if (nextMatch) {
+      const nextOffset = Number(nextMatch[1]);
+      if (!Number.isFinite(nextOffset) || nextOffset <= offset) break;
+      offset = nextOffset;
+    } else {
+      offset += items.length;
+    }
+  }
+  return out;
+}

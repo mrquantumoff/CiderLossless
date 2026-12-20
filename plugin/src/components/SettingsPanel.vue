@@ -48,6 +48,13 @@ const flacLevels = [
 ];
 
 const cacheSizes = [512, 1024, 2048, 5120, 10240, 20480, 51200];
+const syncIntervals = [
+  { value: 5, label: "Every 5 minutes" },
+  { value: 15, label: "Every 15 minutes" },
+  { value: 30, label: "Every 30 minutes" },
+  { value: 60, label: "Every hour" },
+  { value: 0, label: "Manual only" },
+];
 const atmosModes: { value: AtmosRoutingMode; label: string; desc: string }[] = [
   { value: "auto", label: "Auto", desc: "Atmos tracks play in Cider while its Dolby Atmos is on; everything else is lossless." },
   { value: "always-cider-when-atmos-on", label: "Cider while Atmos is on", desc: "Everything plays in Cider while its Dolby Atmos is on." },
@@ -678,6 +685,21 @@ onMounted(() => {
             :disabled="!state.engineSettings || busy"
             @update:model-value="setDownloadSetting({ download_lyrics: $event })"
           />
+        </div>
+        <div class="st-tile">
+          <div class="st-text">
+            <div class="st-title">Playlist auto-sync</div>
+            <div class="st-desc">How often synced playlists check for added or removed songs.</div>
+          </div>
+          <select
+            class="cl-select"
+            aria-label="Playlist auto-sync interval"
+            :value="state.engineSettings?.playlist_sync_interval_mins ?? 15"
+            :disabled="!state.engineSettings || busy"
+            @change="setDownloadSetting({ playlist_sync_interval_mins: Number(($event.target as HTMLSelectElement).value) })"
+          >
+            <option v-for="opt in syncIntervals" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+          </select>
         </div>
         <div class="st-tile cl-tile--accent">
           <div class="st-text">

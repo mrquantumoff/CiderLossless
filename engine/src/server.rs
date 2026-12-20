@@ -8,7 +8,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use bytes::Bytes;
 use futures_util::stream::{self, Stream};
@@ -30,6 +30,7 @@ use crate::drm::{DrmManager, DrmStatusSnapshot};
 use crate::ffmpeg::FfmpegFetcher;
 use crate::libs::{FetchStatus, LibFetcher};
 use crate::playback::{PlayTrackRequest, PlaybackManager, PlaybackSnapshot};
+use crate::playlist_sync::{AddSyncedPlaylistRequest, PlaylistSyncManager, PlaylistSyncStatus};
 use crate::settings::{EngineSettings, SettingsError, SettingsPatch, SettingsStore};
 use crate::stream::{parse_byte_range, PrepareStreamRequest, StreamManager};
 
@@ -48,6 +49,7 @@ pub struct AppState {
     pub playback: Arc<PlaybackManager>,
     pub streams: Arc<StreamManager>,
     pub downloads: Arc<DownloadManager>,
+    pub playlist_sync: Arc<PlaylistSyncManager>,
     pub clients: Arc<AtomicUsize>,
 }
 
@@ -59,6 +61,7 @@ struct HealthResp {
     playback: PlaybackSnapshot,
     libs_fetch: FetchStatus,
     downloads: DownloadSummary,
+    playlist_sync: PlaylistSyncStatus,
     settings: SettingsView,
 }
 
@@ -124,6 +127,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/downloads/item/{id}/cancel", post(handle_downloads_item_cancel))
         .route("/api/v1/downloads/pick-folder", post(handle_downloads_pick_folder))
         .route("/api/v1/downloads/open-folder", post(handle_downloads_open_folder))
+        .route("/api/v1/downloads/sync", get(handle_sync_status))
+        .route("/api/v1/downloads/sync/playlists", post(handle_sync_add_playlist))
+        .route("/api/v1/downloads/sync/playlists/{id}", delete(handle_sync_remove_playlist))
+        .route("/api/v1/downloads/sync/now", post(handle_sync_now))
+        .route("/api/v1/downloads/sync/library-playlists", get(handle_sync_library_playlists))
         .route("/api/v1/output/devices", get(handle_output_devices))
         .route("/api/v1/events", get(handle_events))
         .layer(cors)
@@ -144,6 +152,7 @@ async fn handle_health(State(state): State<AppState>) -> Json<HealthResp> {
         playback: state.playback.snapshot(),
         libs_fetch: state.libs.status(),
         downloads: state.downloads.summary(),
+        playlist_sync: state.playlist_sync.status(),
         settings: SettingsView::new(state.settings.get(), &state),
     })
 }
@@ -198,6 +207,7 @@ async fn handle_put_settings(State(state): State<AppState>, Json(patch): Json<Se
         Ok(s) => {
             cache::enforce_cache_limit(&state.config.cache_dir, s.max_cache_bytes());
             state.downloads.wake();
+            state.playlist_sync.wake();
             state.playback.apply_output_device();
             Json(SettingsView::new(s, &state)).into_response()
         }
@@ -692,6 +702,41 @@ async fn handle_downloads_open_folder(State(state): State<AppState>) -> Response
     }
 }
 
+async fn handle_sync_status(State(state): State<AppState>) -> Json<PlaylistSyncStatus> {
+    Json(state.playlist_sync.status())
+}
+
+async fn handle_sync_add_playlist(
+    State(state): State<AppState>,
+    Json(req): Json<AddSyncedPlaylistRequest>,
+) -> Response {
+    match state.playlist_sync.add_playlist(req) {
+        Ok(status) => (StatusCode::ACCEPTED, Json(status)).into_response(),
+        Err(err) => download_err_response(err),
+    }
+}
+
+async fn handle_sync_remove_playlist(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Json<PlaylistSyncStatus> {
+    Json(state.playlist_sync.remove_playlist(&id))
+}
+
+async fn handle_sync_now(State(state): State<AppState>) -> Response {
+    match state.playlist_sync.trigger_sync() {
+        Ok(status) => (StatusCode::ACCEPTED, Json(status)).into_response(),
+        Err(err) => download_err_response(err),
+    }
+}
+
+async fn handle_sync_library_playlists(State(state): State<AppState>) -> Response {
+    match state.playlist_sync.list_library_playlists().await {
+        Ok(playlists) => Json(playlists).into_response(),
+        Err(err) => download_err_response(err),
+    }
+}
+
 async fn handle_output_devices() -> Response {
     match tokio::task::spawn_blocking(crate::native_out::list_devices).await {
         Ok(devices) => Json(devices).into_response(),
@@ -705,6 +750,7 @@ struct CombinedEvent {
     playback: PlaybackSnapshot,
     libs_fetch: FetchStatus,
     downloads: DownloadSummary,
+    playlist_sync: PlaylistSyncStatus,
 }
 
 impl CombinedEvent {
@@ -714,6 +760,7 @@ impl CombinedEvent {
             playback: state.playback.snapshot(),
             libs_fetch: state.libs.status(),
             downloads: state.downloads.summary(),
+            playlist_sync: state.playlist_sync.status(),
         }
     }
 
@@ -723,6 +770,7 @@ impl CombinedEvent {
             playback,
             libs_fetch: state.libs.status(),
             downloads: state.downloads.summary(),
+            playlist_sync: state.playlist_sync.status(),
         }
     }
 
@@ -732,6 +780,17 @@ impl CombinedEvent {
             playback: state.playback.snapshot(),
             libs_fetch: state.libs.status(),
             downloads,
+            playlist_sync: state.playlist_sync.status(),
+        }
+    }
+
+    fn with_playlist_sync(state: &AppState, playlist_sync: PlaylistSyncStatus) -> Self {
+        Self {
+            drm: state.drm.status(),
+            playback: state.playback.snapshot(),
+            libs_fetch: state.libs.status(),
+            downloads: state.downloads.summary(),
+            playlist_sync,
         }
     }
 }
@@ -792,6 +851,13 @@ async fn handle_events(
         Some(Ok::<Event, Infallible>(event(&CombinedEvent::with_downloads(&dl_bcast_state, downloads))))
     });
 
+    let sync_rx = state.playlist_sync.subscribe();
+    let sync_bcast_state = state.clone();
+    let sync_broadcast_stream = BroadcastStream::new(sync_rx).filter_map(move |item| {
+        let sync = item.ok()?;
+        Some(Ok::<Event, Infallible>(event(&CombinedEvent::with_playlist_sync(&sync_bcast_state, sync))))
+    });
+
     // Periodic tick so Cider sees live position and DRM / download state changes.
     let tick_state = state.clone();
     let tick_stream = tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(Duration::from_millis(500)))
@@ -799,7 +865,10 @@ async fn handle_events(
 
     let merged = initial_stream
         .chain(futures_util::stream::select(
-            futures_util::stream::select(broadcast_stream, dl_broadcast_stream),
+            futures_util::stream::select(
+                futures_util::stream::select(broadcast_stream, dl_broadcast_stream),
+                sync_broadcast_stream,
+            ),
             tick_stream,
         ))
         .map(move |ev| {
@@ -837,6 +906,15 @@ mod tests {
         let playback = PlaybackManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm), vlc);
         let streams = StreamManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm));
         let downloads = DownloadManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm), false);
+        let playlist_sync = PlaylistSyncManager::new(
+            tmp.join("playlist-sync.json"),
+            Arc::clone(&settings),
+            Arc::clone(&catalog),
+            Arc::clone(&drm),
+            Arc::clone(&downloads),
+            Arc::clone(&playback),
+            false,
+        );
         let libs = LibFetcher::new(cfg.lib64_dir.clone());
 
         let app = build_router(AppState {
@@ -849,6 +927,7 @@ mod tests {
             playback,
             streams: Arc::clone(&streams),
             downloads,
+            playlist_sync,
             clients: Arc::new(AtomicUsize::new(0)),
         });
 
@@ -1007,6 +1086,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+
+        // Playlist sync endpoints: add catalog playlist, verify list, then remove.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/downloads/sync/playlists")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"playlist_id":"pl.test123","is_library":false,"name":"Test Mix"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+        let sync_val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(sync_val["playlists"].as_array().unwrap().len(), 1);
+        assert_eq!(sync_val["playlists"][0]["id"], "pl.test123");
+        assert_eq!(sync_val["playlists"][0]["name"], "Test Mix");
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/downloads/sync/playlists/pl.test123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+        let sync_val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(sync_val["playlists"].as_array().unwrap().is_empty());
 
         // Lossless HTTP stream endpoint: HEAD, full GET, Range 206, and invalid Range 416.
         let sample_wav = tmp.join("sample.wav");

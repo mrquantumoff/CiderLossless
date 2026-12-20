@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -90,7 +90,8 @@ impl AudioLevel {
 
     /// Linear amplitude to apply: Cider's volume times the Sound Check gain.
     fn amplitude(&self) -> f64 {
-        self.volume * self.applied_gain_db().map(loudness::db_to_linear).unwrap_or(1.0)
+        let amp = self.volume * self.applied_gain_db().map(loudness::db_to_linear).unwrap_or(1.0);
+        if (amp - 1.0).abs() < 1e-4 { 1.0 } else { amp }
     }
 
     /// libVLC volume is not linear: VLC maps it to amplitude as `(v/100)^3` (its software
@@ -161,6 +162,7 @@ pub struct PlaybackManager {
     active_job: Mutex<Option<ActiveJob>>,
     snapshot: Mutex<PlaybackSnapshot>,
     output: Mutex<Option<crate::output::OutputInfo>>,
+    probe_wake: (Mutex<bool>, Condvar),
     events_tx: broadcast::Sender<PlaybackSnapshot>,
     download_index: std::sync::OnceLock<Arc<DownloadIndex>>,
 }
@@ -169,6 +171,16 @@ impl PlaybackManager {
     /// Lets playback use downloaded files; set once at startup.
     pub fn set_download_index(&self, index: Arc<DownloadIndex>) {
         let _ = self.download_index.set(index);
+    }
+
+    pub fn current_track_id(&self) -> Option<String> {
+        self.snapshot.lock().unwrap().track_id.clone()
+    }
+
+    fn wake_output_probe(&self) {
+        let (lock, cvar) = &self.probe_wake;
+        *lock.lock().unwrap() = true;
+        cvar.notify_one();
     }
 
     pub fn new(
@@ -199,6 +211,7 @@ impl PlaybackManager {
             active_job: Mutex::new(None),
             snapshot: Mutex::new(PlaybackSnapshot::default()),
             output: Mutex::new(None),
+            probe_wake: (Mutex::new(false), Condvar::new()),
             events_tx,
             download_index: std::sync::OnceLock::new(),
         });
@@ -222,21 +235,45 @@ impl PlaybackManager {
             .expect("spawn clock thread");
     }
 
-    /// Every 2 s while playing, asks the sound server whether the output is bit-perfect.
+    /// Every 2 s while active (and promptly after state/level changes), asks the sound server
+    /// whether the output is bit-perfect.
     fn spawn_output_probe(weak: std::sync::Weak<Self>) {
         std::thread::Builder::new()
             .name("output-probe".into())
             .spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_secs(2));
+                let woken = {
+                    let Some(mgr) = weak.upgrade() else { break };
+                    let (lock, cvar) = &mgr.probe_wake;
+                    let mut flag = lock.lock().unwrap();
+                    if !*flag {
+                        let (guard, _) = cvar
+                            .wait_timeout(flag, std::time::Duration::from_secs(2))
+                            .unwrap();
+                        flag = guard;
+                    }
+                    std::mem::replace(&mut *flag, false)
+                };
+                if woken {
+                    // Let libVLC / PipeWire apply the new stream or volume before probing.
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
                 let Some(mgr) = weak.upgrade() else { break };
-                let playing = mgr.out_status().1 == "playing";
+                let out_state = mgr.out_status().1;
+                let active = matches!(out_state, "playing" | "paused");
                 let format = mgr.snapshot.lock().unwrap().format.clone();
-                let info = match (playing, format) {
+                let info = match (active, format) {
                     (true, Some(_)) if mgr.native.is_active() => mgr.native.output_info(mgr.settings.get().output_mode),
                     (true, Some(_)) if cfg!(windows) => Some(mgr.shared_output_info()),
                     (true, Some(f)) => {
                         let unity = mgr.level.lock().unwrap().vlc_volume() == 100;
-                        crate::output::probe(f.sample_rate, f.bit_depth, unity)
+                        let probed = crate::output::probe(f.sample_rate, f.bit_depth, unity);
+                        // While paused some servers drop the sink-input; keep the last known info
+                        // until playback resumes or stops.
+                        if probed.is_none() && out_state == "paused" {
+                            mgr.output.lock().unwrap().clone()
+                        } else {
+                            probed
+                        }
                     }
                     _ => None,
                 };
@@ -270,6 +307,7 @@ impl PlaybackManager {
         // Device choice is Windows-only; on Linux the sound server routes the stream.
         if cfg!(windows) && !self.native.is_active() {
             self.vlc.set_device(&self.settings.get().output_device);
+            self.wake_output_probe();
         }
     }
 
@@ -299,16 +337,27 @@ impl PlaybackManager {
         if settings.output_mode != OutputMode::System {
             let track = NativeTrack { media, sample_rate, bit_depth, channels, start_ms: start_ms.unwrap_or(0) };
             let media = match self.native.load(track, settings.output_mode, &settings.output_device) {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    self.wake_output_probe();
+                    return Ok(());
+                }
                 Err((e, media)) => {
                     warn!(error = %e, "Exclusive output unavailable; using system output");
                     *self.output_fallback.lock().unwrap() = Some(e);
                     media
                 }
             };
-            return self.start_vlc(media, start_ms);
+            let res = self.start_vlc(media, start_ms);
+            if res.is_ok() {
+                self.wake_output_probe();
+            }
+            return res;
         }
-        self.start_vlc(media, start_ms)
+        let res = self.start_vlc(media, start_ms);
+        if res.is_ok() {
+            self.wake_output_probe();
+        }
+        res
     }
 
     fn start_vlc(&self, media: Media, start_ms: Option<i64>) -> anyhow::Result<()> {
@@ -367,6 +416,7 @@ impl PlaybackManager {
         }
         self.vlc.stop();
         self.native.stop();
+        *self.output.lock().unwrap() = None;
         self.clock.lock().unwrap().restart(req.start_ms.unwrap_or(0), std::time::Instant::now());
 
         let settings = self.settings.get();
@@ -634,6 +684,7 @@ impl PlaybackManager {
     pub fn resume(&self) {
         self.vlc.resume();
         self.native.resume();
+        self.wake_output_probe();
         self.emit();
     }
 
@@ -645,6 +696,7 @@ impl PlaybackManager {
         self.vlc.stop();
         self.native.stop();
         *self.output_fallback.lock().unwrap() = None;
+        *self.output.lock().unwrap() = None;
         {
             let mut snap = self.snapshot.lock().unwrap();
             *snap = PlaybackSnapshot::default();
@@ -684,6 +736,7 @@ impl PlaybackManager {
         };
         self.vlc.set_volume(vol);
         self.native.set_gain(amplitude);
+        self.wake_output_probe();
     }
 
     /// Reads the track's Sound Check gain from its preview (cached per track) and applies it
@@ -725,6 +778,7 @@ impl PlaybackManager {
     pub fn set_mute(&self, muted: bool) {
         self.vlc.set_mute(muted);
         self.native.set_mute(muted);
+        self.wake_output_probe();
         self.emit();
     }
 }

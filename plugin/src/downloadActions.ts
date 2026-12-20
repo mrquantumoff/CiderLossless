@@ -135,6 +135,31 @@ export function downloadGroup(kind: "album" | "playlist", id: string, isLibrary:
   return `${isLibrary ? "library-" : ""}${kind}s:${id}`;
 }
 
+/** Enables or disables automatic download/removal sync for a playlist. Returns the new synced state. */
+export async function toggleSyncedPlaylist(
+  playlistId: string,
+  isLibrary: boolean,
+  name?: string
+): Promise<boolean> {
+  const rt = requireReadyEngine();
+  const isSynced = losslessState.playlistSync.playlists.some((p) => p.id === playlistId);
+  if (isSynced) {
+    await rt.engine.removeSyncedPlaylist(playlistId);
+    notify("Playlist auto-sync off", name || playlistId);
+    return false;
+  }
+  const ok = await ensureDownloadTosAccepted(rt.engine);
+  if (!ok) return false;
+  await rt.engine.addSyncedPlaylist({
+    playlist_id: playlistId,
+    is_library: isLibrary,
+    name: name || undefined,
+    storefront: ciderStorefront() ?? undefined,
+  });
+  notify("Playlist auto-sync enabled", name || playlistId);
+  return true;
+}
+
 /** Queues a song, album or playlist. Resolves to true once the engine accepted it. */
 export async function downloadContextItem(rawItem: unknown): Promise<boolean> {
   const rt = getPluginRuntime();

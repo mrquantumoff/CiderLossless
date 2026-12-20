@@ -329,18 +329,27 @@ export class PlaybackBridge {
 
   /** Mirrors Cider's effective volume and Sound Check settings (incl. its target LUFS). */
   private async syncAudioLevel() {
-    // Prefer Cider's own output gain (volume × its normalization gain) so both paths are
-    // equally loud; the engine's Sound Check estimate is only a fallback.
+    // Only read Cider's primaryGainNode when Sound Check is enabled; when Sound Check is off,
+    // Cider's userVolume already applies its curve/cap, whereas primaryGainNode can carry
+    // fade transients or float32 rounding (< 1.0) that break bit-perfect unity gain.
     const norm = ciderNormalization();
     const userVolume = ciderVolume();
-    const output = this.stableOutputGain(userVolume);
+    let output: number | null = null;
+    if (norm.enabled) {
+      output = this.stableOutputGain(userVolume);
+    } else {
+      this.lastRawGain = null;
+      this.acceptedGain = null;
+    }
     losslessState.ciderLoudness =
-      output !== null && userVolume > 0
-        ? { enabled: norm.enabled, targetLufs: norm.targetLufs, gainDb: 20 * Math.log10(Math.max(output, 1e-6) / userVolume) }
+      norm.enabled && output !== null && userVolume > 0
+        ? { enabled: true, targetLufs: norm.targetLufs, gainDb: 20 * Math.log10(Math.max(output, 1e-6) / userVolume) }
         : null;
-    const volume = output ?? userVolume;
+    let volume = output ?? userVolume;
+    if (Math.abs(volume - 1) < 0.001) volume = 1;
     if (output !== null) norm.enabled = false;
-    if (Math.abs(volume - this.sentVolume) > 0.0005) {
+    const crossedUnity = (volume === 1) !== (this.sentVolume === 1);
+    if (crossedUnity || Math.abs(volume - this.sentVolume) > 0.0005) {
       this.sentVolume = volume;
       await this.engine.setVolume(volume).catch(() => {});
     }

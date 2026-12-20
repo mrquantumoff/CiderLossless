@@ -254,7 +254,7 @@ impl Shared {
             return Some(0.0);
         }
         let g = f64::from_bits(self.gain.load(Ordering::Relaxed));
-        (g != 1.0).then_some(g)
+        ((g - 1.0).abs() > 1e-4).then_some(g)
     }
 
     fn epoch(&self) -> u64 {

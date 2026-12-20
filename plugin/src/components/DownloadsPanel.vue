@@ -1,11 +1,22 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { closeModalOf } from "../modal";
-import { currentTrackInfo } from "../cider";
-import { downloadCurrentAlbum, downloadCurrentTrack, downloadEntireLibrary } from "../downloadActions";
+import { currentTrackInfo, fetchLibraryPlaylistsViaCider } from "../cider";
+import {
+  downloadCurrentAlbum,
+  downloadCurrentTrack,
+  downloadEntireLibrary,
+  toggleSyncedPlaylist,
+} from "../downloadActions";
 import { getPluginRuntime } from "../runtime";
 import { friendlyDownloadError } from "../downloadErrors";
-import { DownloadItemStatus, DownloadJobSnapshot, formatBytes, losslessState } from "../state";
+import {
+  DownloadItemStatus,
+  DownloadJobSnapshot,
+  formatBytes,
+  LibraryPlaylistInfo,
+  losslessState,
+} from "../state";
 
 const state = losslessState;
 const rt = () => getPluginRuntime();
@@ -21,6 +32,9 @@ const totalItems = ref(0);
 const filter = ref<"all" | DownloadItemStatus>("all");
 const limit = ref(100);
 const nowTick = ref(0);
+const showPlaylistPicker = ref(false);
+const loadingPlaylists = ref(false);
+const libraryPlaylists = ref<LibraryPlaylistInfo[]>([]);
 let nowTimer: number | null = null;
 let listSeq = 0;
 
@@ -33,6 +47,24 @@ const trackNow = computed(() => {
 });
 const canUseEngine = computed(() => state.connected && state.drm.fairplay_ready);
 const dl = computed(() => state.downloads);
+const sync = computed(() => state.playlistSync);
+const syncedIdSet = computed(() => new Set(sync.value.playlists.map((p) => p.id)));
+
+const syncSummaryText = computed(() => {
+  if (sync.value.syncing) return sync.value.message || "Syncing playlists…";
+  if (!sync.value.playlists.length) {
+    return "Automatically downloads new songs in opted-in playlists and deletes removed songs not in any other playlist or your library.";
+  }
+  const parts: string[] = [];
+  if (sync.value.last_synced_at_ms) {
+    parts.push(`Last synced ${new Date(sync.value.last_synced_at_ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`);
+  }
+  if (sync.value.last_added > 0) parts.push(`${sync.value.last_added} queued`);
+  if (sync.value.last_removed > 0) parts.push(`${sync.value.last_removed} removed`);
+  return parts.length
+    ? parts.join(" · ")
+    : "Automatically downloads added songs and deletes removed ones not in your library.";
+});
 
 const statusBadge = computed(() => {
   if (!state.connected) return "Engine offline";
@@ -131,6 +163,28 @@ const onClearFinished = () => runAction(() => engine()!.clearFinishedDownloads()
 const onOpenFolder = () => runAction(() => engine()!.openDownloadFolder());
 const onCancelItem = (id: string) => runAction(() => engine()!.cancelDownloadItem(id));
 const onRetryItem = (id: string) => runAction(() => engine()!.retryFailedDownloads(id));
+const onSyncNow = () => runAction(() => engine()!.syncPlaylistsNow());
+const onRemoveSyncedPlaylist = (id: string) => runAction(() => engine()!.removeSyncedPlaylist(id));
+const onToggleLibraryPlaylist = (pl: LibraryPlaylistInfo) =>
+  runAction(() => toggleSyncedPlaylist(pl.id, true, pl.name));
+
+async function onTogglePlaylistPicker() {
+  showPlaylistPicker.value = !showPlaylistPicker.value;
+  if (!showPlaylistPicker.value) return;
+  loadingPlaylists.value = true;
+  error.value = "";
+  try {
+    try {
+      libraryPlaylists.value = (await engine()?.listLibraryPlaylists()) ?? [];
+    } catch {
+      libraryPlaylists.value = await fetchLibraryPlaylistsViaCider();
+    }
+  } catch (e: any) {
+    error.value = e?.message ?? String(e);
+  } finally {
+    loadingPlaylists.value = false;
+  }
+}
 
 function loadMore() {
   limit.value += 100;
@@ -286,6 +340,76 @@ onUnmounted(() => {
               {{ dl.state === "scanning" || scanStatus ? "Scanning…" : "Download Library" }}
             </button>
           </div>
+        </div>
+
+        <div class="st-head">Synced Playlists</div>
+        <div class="st-group">
+          <div class="st-tile">
+            <div class="st-text">
+              <div class="st-title">
+                Auto-Sync Playlists
+                <span
+                  class="st-badge"
+                  :class="sync.syncing ? 'st-badge--accent' : ''"
+                >
+                  {{ sync.syncing ? "Syncing…" : `${sync.playlists.length} synced` }}
+                </span>
+              </div>
+              <div class="st-desc">{{ syncSummaryText }}</div>
+              <div v-if="sync.last_error" class="st-desc cl-error">{{ sync.last_error }}</div>
+            </div>
+            <div class="cl-inline">
+              <button
+                v-if="sync.playlists.length > 0"
+                class="cl-btn"
+                :disabled="busy || sync.syncing"
+                @click="onSyncNow"
+              >
+                {{ sync.syncing ? "Syncing…" : "Sync Now" }}
+              </button>
+              <button class="cl-btn" :disabled="busy" @click="onTogglePlaylistPicker">
+                {{ showPlaylistPicker ? "Done" : "Manage…" }}
+              </button>
+            </div>
+          </div>
+
+          <div v-for="pl in sync.playlists" :key="pl.id" class="st-tile">
+            <div class="st-text">
+              <div class="st-title">
+                {{ pl.name }}
+                <span class="st-badge">{{ pl.initialized ? `${pl.track_count} songs` : "Pending" }}</span>
+              </div>
+              <div v-if="pl.last_error" class="st-desc cl-error">{{ pl.last_error }}</div>
+              <div v-else class="st-desc">
+                {{ pl.is_library ? "Library playlist" : "Apple Music playlist" }}
+              </div>
+            </div>
+            <button class="cl-btn" :disabled="busy" @click="onRemoveSyncedPlaylist(pl.id)">Stop</button>
+          </div>
+
+          <template v-if="showPlaylistPicker">
+            <div v-if="loadingPlaylists" class="st-tile">
+              <div class="st-text"><div class="st-desc">Loading library playlists…</div></div>
+            </div>
+            <div v-else-if="!libraryPlaylists.length" class="st-tile">
+              <div class="st-text">
+                <div class="st-desc">No library playlists found. You can also toggle Sync directly on any playlist page.</div>
+              </div>
+            </div>
+            <div v-for="pl in libraryPlaylists" :key="`pick-${pl.id}`" class="st-tile">
+              <div class="st-text">
+                <div class="st-title">{{ pl.name }}</div>
+              </div>
+              <button
+                class="cl-btn"
+                :class="syncedIdSet.has(pl.id) ? '' : 'cl-btn--primary'"
+                :disabled="busy"
+                @click="onToggleLibraryPlaylist(pl)"
+              >
+                {{ syncedIdSet.has(pl.id) ? "Synced ✓" : "Sync" }}
+              </button>
+            </div>
+          </template>
         </div>
       </template>
 

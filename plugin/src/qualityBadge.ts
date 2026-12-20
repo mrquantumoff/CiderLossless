@@ -1,3 +1,4 @@
+import { watch } from "vue";
 import { losslessState } from "./state";
 
 // Cider renders its now-playing badges (Cider Audio, music video, ...) as `.al-badge`
@@ -33,9 +34,12 @@ const CSS = `
 }
 .${BADGE_CLASS}.is-hires .clossless-format { color: #ffcf4d; opacity: 1; }
 .${BADGE_CLASS} .clossless-bitperfect {
+  display: inline-block; flex: none;
   width: 9px; height: 9px; margin-left: -1px; background-color: currentColor; opacity: 0.85;
   -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M4 12.5l5 5L20 6.5' fill='none' stroke='%23000' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M4 12.5l5 5L20 6.5' fill='none' stroke='%23000' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat;
 }
+.${BADGE_CLASS}.is-hires .clossless-bitperfect { background-color: #ffcf4d; opacity: 1; }
 /* Cider's own quality badge would describe its muted stream; ours replaces it. */
 .badge-container.clossless-owns-quality > .quality-badge,
 .badge-container.clossless-owns-quality > .al-badge.clossless-native-quality { display: none !important; }
@@ -71,6 +75,14 @@ export class QualityBadge {
     // Vue drops foreign nodes when it re-renders the row, so re-attach on DOM changes.
     this.observer = new MutationObserver(() => this.schedule());
     this.observer.observe(document.body, { childList: true, subtree: true });
+    watch(
+      () => [
+        losslessState.webAudio.active,
+        losslessState.playback?.output?.bit_perfect,
+        losslessState.playback?.output?.reasons?.join("|"),
+      ],
+      () => this.render()
+    );
     this.render();
   }
 
@@ -81,7 +93,20 @@ export class QualityBadge {
   }
 
   private isBitPerfect(): boolean {
-    return losslessState.quality.source === "engine" && losslessState.playback?.output?.bit_perfect === true;
+    return (
+      losslessState.quality.source === "engine" &&
+      !losslessState.webAudio.active &&
+      losslessState.playback?.output?.bit_perfect === true
+    );
+  }
+
+  private tooltipSuffix(): string {
+    if (losslessState.quality.source !== "engine") return "";
+    if (losslessState.webAudio.active) return " · Cider Audio";
+    const out = losslessState.playback?.output;
+    if (!out) return "";
+    if (out.bit_perfect) return " · Bit-perfect";
+    return out.reasons.length ? ` · Not bit-perfect (${out.reasons.join(", ")})` : " · Not bit-perfect";
   }
 
   private formatText(): string | null {
@@ -220,8 +245,7 @@ export class QualityBadge {
     const content = document.createElement("span");
     content.className = "c-tooltip__content";
     for (const attr of scope) content.setAttribute(attr, "");
-    content.textContent =
-      (q.detail ? `${q.label} (${q.detail})` : q.label) + (this.isBitPerfect() ? " · Bit-perfect" : "");
+    content.textContent = (q.detail ? `${q.label} (${q.detail})` : q.label) + this.tooltipSuffix();
     tip.appendChild(content);
     document.body.appendChild(tip);
 

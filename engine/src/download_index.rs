@@ -36,6 +36,7 @@ pub struct IndexEntry {
 pub struct DownloadIndex {
     path: PathBuf,
     entries: Mutex<HashMap<String, IndexEntry>>,
+    save_lock: Mutex<()>,
 }
 
 impl DownloadIndex {
@@ -44,7 +45,7 @@ impl DownloadIndex {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        Self { path, entries: Mutex::new(entries) }
+        Self { path, entries: Mutex::new(entries), save_lock: Mutex::new(()) }
     }
 
     /// The entry for a catalog ID or alias, if its file still exists.
@@ -89,7 +90,27 @@ impl DownloadIndex {
         self.entries.lock().unwrap().values().map(|e| e.path.clone()).collect()
     }
 
+    pub fn remove(&self, catalog_id: &str) -> Option<IndexEntry> {
+        let removed = self.entries.lock().unwrap().remove(catalog_id);
+        if removed.is_some() {
+            self.save();
+        }
+        removed
+    }
+
+    /// Other catalog entries (besides `exclude_key`) pointing at the exact same file on disk.
+    pub fn entries_sharing_path(&self, path: &str, exclude_key: &str) -> Vec<(String, IndexEntry)> {
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, e)| k.as_str() != exclude_key && e.path == path)
+            .map(|(k, e)| (k.clone(), e.clone()))
+            .collect()
+    }
+
     fn save(&self) {
+        let _guard = self.save_lock.lock().unwrap();
         let json = {
             let entries = self.entries.lock().unwrap();
             match serde_json::to_vec(&*entries) {

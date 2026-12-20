@@ -11,6 +11,8 @@ use serde_json::Value;
 use std::process::Command;
 
 const PA_VOLUME_NORM: u64 = 65536;
+/// Tolerance for PulseAudio/PipeWire 16-bit volume rounding near 100% (< 0.007 dB).
+const PA_VOLUME_TOLERANCE: u64 = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OutputInfo {
@@ -56,7 +58,7 @@ pub fn evaluate(stream: &StreamState, sink: &SinkState, source_rate: u32, source
     if !engine_unity_gain || !stream.unity_volume || stream.muted {
         reasons.push("Volume or Sound Check is changing the level".to_string());
     }
-    if sink.graph_rate != source_rate {
+    if source_rate > 0 && sink.graph_rate > 0 && sink.graph_rate != source_rate {
         reasons.push(format!(
             "Resampled from {} to {} kHz",
             fmt_khz(source_rate),
@@ -66,7 +68,7 @@ pub fn evaluate(stream: &StreamState, sink: &SinkState, source_rate: u32, source
     if !sink.unity_volume && !sink.hardware_volume {
         reasons.push("System volume is applied in software".to_string());
     }
-    if format_bits(&sink.format) < source_bits {
+    if source_bits > 0 && format_bits(&sink.format) < source_bits {
         reasons.push(format!("Output is {}-bit", format_bits(&sink.format)));
     }
     OutputInfo {
@@ -86,7 +88,14 @@ fn fmt_khz(hz: u32) -> String {
 fn all_channels_unity(volume: &Value) -> bool {
     volume
         .as_object()
-        .map(|chs| !chs.is_empty() && chs.values().all(|c| c["value"].as_u64() == Some(PA_VOLUME_NORM)))
+        .map(|chs| {
+            !chs.is_empty()
+                && chs.values().all(|c| {
+                    c["value"]
+                        .as_u64()
+                        .is_some_and(|v| v.abs_diff(PA_VOLUME_NORM) <= PA_VOLUME_TOLERANCE)
+                })
+        })
         .unwrap_or(false)
 }
 
@@ -98,15 +107,31 @@ fn json_cmd(cmd: &str, args: &[&str]) -> Option<Value> {
     serde_json::from_slice(&out.stdout).ok()
 }
 
+fn matches_pid(prop: &Value, pid_str: &str, pid: u32) -> bool {
+    prop.as_str() == Some(pid_str) || prop.as_u64() == Some(u64::from(pid))
+}
+
 pub fn parse_stream(sink_inputs: &Value, pid: u32) -> Option<StreamState> {
-    let pid = pid.to_string();
-    sink_inputs.as_array()?.iter().find_map(|s| {
-        (s["properties"]["application.process.id"].as_str() == Some(pid.as_str())).then(|| StreamState {
+    let pid_str = pid.to_string();
+    let mut fallback = None;
+    for s in sink_inputs.as_array()? {
+        if !matches_pid(&s["properties"]["application.process.id"], &pid_str, pid) {
+            continue;
+        }
+        let state = StreamState {
             sink_index: s["sink"].as_u64().unwrap_or(u64::MAX),
             unity_volume: all_channels_unity(&s["volume"]),
             muted: s["mute"].as_bool().unwrap_or(false),
-        })
-    })
+        };
+        // Prefer an uncorked (actively playing) stream over a corked leftover.
+        if !s["corked"].as_bool().unwrap_or(false) {
+            return Some(state);
+        }
+        if fallback.is_none() {
+            fallback = Some(state);
+        }
+    }
+    fallback
 }
 
 /// Sink volume/flags from `pactl list sinks`, plus its live graph format from `pw-dump`.
@@ -116,11 +141,27 @@ pub fn parse_sink(sinks: &Value, index: u64, pw_node: Option<&Value>) -> Option<
     let spec = s["sample_specification"].as_str().unwrap_or("");
     let spec_rate = spec.split_whitespace().find_map(|w| w.strip_suffix("Hz")?.parse().ok()).unwrap_or(0);
     let spec_format = spec.split_whitespace().next().unwrap_or("").to_string();
-    let live = pw_node.and_then(|n| n.as_array()?.first()?.pointer("/info/params/Format/0").cloned());
-    let graph_rate = live.as_ref().and_then(|f| f["rate"].as_u64()).map(|r| r as u32).unwrap_or(spec_rate);
+    let pw_entry = pw_node.and_then(|n| {
+        let arr = n.as_array()?;
+        arr.iter()
+            .find(|item| item["type"].as_str() == Some("PipeWire:Interface:Node"))
+            .or_else(|| arr.first())
+    });
+    let formats = pw_entry.and_then(|n| n.pointer("/info/params/Format")?.as_array());
+    let live = formats.and_then(|fs| {
+        fs.iter()
+            .find(|f| f["rate"].as_u64().unwrap_or(0) > 0)
+            .or_else(|| fs.first())
+    });
+    let graph_rate = live
+        .and_then(|f| f["rate"].as_u64())
+        .filter(|&r| r > 0)
+        .map(|r| r as u32)
+        .unwrap_or(spec_rate);
     let format = live
-        .as_ref()
-        .and_then(|f| f["format"].as_str().map(str::to_string))
+        .and_then(|f| f["format"].as_str())
+        .filter(|f| !f.is_empty() && !f.eq_ignore_ascii_case("UNKNOWN"))
+        .map(str::to_string)
         .unwrap_or(spec_format);
     Some(SinkState {
         name: s["name"].as_str().unwrap_or("").to_string(),
@@ -188,5 +229,29 @@ mod tests {
         assert_eq!(evaluate(&stream, &soft, 44100, 24, true).reasons, vec!["System volume is applied in software"]);
         let s16 = SinkState { format: "S16LE".into(), ..sink };
         assert_eq!(evaluate(&stream, &s16, 44100, 24, true).reasons, vec!["Output is 16-bit"]);
+    }
+
+    #[test]
+    fn prefers_uncorked_stream_and_tolerates_volume_rounding() {
+        let inputs = json!([
+            { "sink": 7, "corked": true, "properties": { "application.process.id": "42" }, "volume": vol(10000), "mute": false },
+            { "sink": 9, "corked": false, "properties": { "application.process.id": "42" }, "volume": vol(65535), "mute": false }
+        ]);
+        let stream = parse_stream(&inputs, 42).unwrap();
+        assert_eq!(stream.sink_index, 9);
+        assert!(stream.unity_volume);
+
+        let sinks = json!([{ "index": 9, "name": "alsa_output.dac", "description": "DAC",
+            "sample_specification": "s32le 2ch 96000Hz", "volume": vol(65537), "mute": false,
+            "flags": ["HARDWARE"] }]);
+        let node = json!([
+            { "type": "PipeWire:Interface:Port", "info": {} },
+            { "type": "PipeWire:Interface:Node", "info": { "params": { "Format": [{ "format": "UNKNOWN", "rate": 0 }] } } }
+        ]);
+        let sink = parse_sink(&sinks, 9, Some(&node)).unwrap();
+        assert_eq!(sink.graph_rate, 96000);
+        assert_eq!(sink.format, "s32le");
+        assert!(sink.unity_volume);
+        assert!(evaluate(&stream, &sink, 96000, 24, true).bit_perfect);
     }
 }

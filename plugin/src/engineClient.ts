@@ -7,10 +7,12 @@ import {
   DownloadSummary,
   DrmStatus,
   EngineSettings,
+  LibraryPlaylistInfo,
   OutputDevices,
   LibsFetchStatus,
   losslessState,
   PlaybackSnapshot,
+  PlaylistSyncStatus,
 } from "./state";
 
 export interface PlayTrackPayload {
@@ -67,6 +69,7 @@ interface StateEvent {
   playback?: PlaybackSnapshot;
   libs_fetch?: LibsFetchStatus;
   downloads?: DownloadSummary;
+  playlist_sync?: PlaylistSyncStatus;
 }
 
 export class EngineClient {
@@ -113,6 +116,7 @@ export class EngineClient {
       if (data.playback) losslessState.playback = data.playback;
       if (data.libs_fetch) losslessState.libsFetch = data.libs_fetch;
       if (data.downloads) losslessState.downloads = data.downloads;
+      if (data.playlist_sync) losslessState.playlistSync = data.playlist_sync;
       this.onStateUpdate?.();
     });
 
@@ -164,6 +168,7 @@ export class EngineClient {
       playback: PlaybackSnapshot;
       libs_fetch: LibsFetchStatus;
       downloads?: DownloadSummary;
+      playlist_sync?: PlaylistSyncStatus;
       settings: EngineSettings;
     }>("/api/v1/health");
     losslessState.connected = true;
@@ -172,6 +177,7 @@ export class EngineClient {
     losslessState.playback = res.playback;
     losslessState.libsFetch = res.libs_fetch;
     if (res.downloads) losslessState.downloads = res.downloads;
+    if (res.playlist_sync) losslessState.playlistSync = res.playlist_sync;
     losslessState.engineSettings = res.settings;
   }
 
@@ -385,5 +391,42 @@ export class EngineClient {
 
   async openDownloadFolder(): Promise<void> {
     await this.post("/api/v1/downloads/open-folder");
+  }
+
+  async getPlaylistSync(): Promise<PlaylistSyncStatus> {
+    const status = await this.request<PlaylistSyncStatus>("/api/v1/downloads/sync");
+    losslessState.playlistSync = status;
+    return status;
+  }
+
+  async addSyncedPlaylist(payload: {
+    playlist_id: string;
+    is_library: boolean;
+    name?: string;
+    storefront?: string;
+    acknowledge_tos?: boolean;
+  }): Promise<PlaylistSyncStatus> {
+    const status = await this.post<PlaylistSyncStatus>("/api/v1/downloads/sync/playlists", payload);
+    losslessState.playlistSync = status;
+    return status;
+  }
+
+  async removeSyncedPlaylist(playlistId: string): Promise<PlaylistSyncStatus> {
+    const status = await this.request<PlaylistSyncStatus>(
+      `/api/v1/downloads/sync/playlists/${encodeURIComponent(playlistId)}`,
+      { method: "DELETE" }
+    );
+    losslessState.playlistSync = status;
+    return status;
+  }
+
+  async syncPlaylistsNow(): Promise<PlaylistSyncStatus> {
+    const status = await this.post<PlaylistSyncStatus>("/api/v1/downloads/sync/now");
+    losslessState.playlistSync = status;
+    return status;
+  }
+
+  async listLibraryPlaylists(): Promise<LibraryPlaylistInfo[]> {
+    return this.request<LibraryPlaylistInfo[]>("/api/v1/downloads/sync/library-playlists");
   }
 }

@@ -85,6 +85,8 @@ pub struct EngineSettings {
     pub output_mode: OutputMode,
     /// WASAPI endpoint ID or ASIO driver name; empty for the default device or first driver.
     pub output_device: String,
+    /// How often synced playlists are checked in the background, in minutes (0 = manual only).
+    pub playlist_sync_interval_mins: u32,
 }
 
 pub const MAX_PARALLEL_DOWNLOADS: u8 = 8;
@@ -105,6 +107,7 @@ impl Default for EngineSettings {
             use_ffmpeg_for_flac: true,
             output_mode: OutputMode::System,
             output_device: String::new(),
+            playlist_sync_interval_mins: 15,
         }
     }
 }
@@ -135,6 +138,7 @@ pub struct SettingsPatch {
     pub use_ffmpeg_for_flac: Option<bool>,
     pub output_mode: Option<OutputMode>,
     pub output_device: Option<String>,
+    pub playlist_sync_interval_mins: Option<u32>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -249,6 +253,14 @@ impl SettingsStore {
         }
         if let Some(device) = patch.output_device {
             next.output_device = device.trim().to_string();
+        }
+        if let Some(mins) = patch.playlist_sync_interval_mins {
+            if mins > 1440 {
+                return Err(SettingsError::Invalid(
+                    "Playlist sync interval must be between 0 and 1440 minutes".into(),
+                ));
+            }
+            next.playlist_sync_interval_mins = mins;
         }
 
         if let Some(dir) = self.path.parent() {

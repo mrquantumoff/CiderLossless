@@ -327,6 +327,8 @@ pub struct DownloadManager {
     queue_path: PathBuf,
     /// Job IDs and statuses at the last save; progress ticks do not trigger a write.
     saved_queue_signature: Mutex<u64>,
+    /// Serializes temp-file writes to `downloads-queue.json.tmp`.
+    queue_save_lock: Mutex<()>,
 }
 
 /// On-disk form of the job list (`downloads-queue.json`).
@@ -436,6 +438,7 @@ impl DownloadManager {
             unmatched_paths: Mutex::new(HashSet::new()),
             queue_path,
             saved_queue_signature: Mutex::new(0),
+            queue_save_lock: Mutex::new(()),
         });
 
         if spawn_worker {
@@ -457,6 +460,7 @@ impl DownloadManager {
 
     /// Writes the job list when a job was added, removed or changed status.
     fn save_queue_if_changed(&self) {
+        let _save_guard = self.queue_save_lock.lock().unwrap();
         let json = {
             let st = self.state.lock().unwrap();
             let signature = queue_signature(&st);
@@ -484,7 +488,12 @@ impl DownloadManager {
             }
         };
         let tmp = self.queue_path.with_extension("json.tmp");
-        let result = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &self.queue_path));
+        let result = self
+            .queue_path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|_| std::fs::write(&tmp, json))
+            .and_then(|_| std::fs::rename(&tmp, &self.queue_path));
         if let Err(e) = result {
             warn!(error = %e, path = %self.queue_path.display(), "Could not save download list");
         }
@@ -519,7 +528,7 @@ impl DownloadManager {
         }
     }
 
-    fn ensure_ready_and_tos(&self, acknowledge_tos: bool) -> Result<EngineSettings, DownloadError> {
+    pub(crate) fn ensure_ready_and_tos(&self, acknowledge_tos: bool) -> Result<EngineSettings, DownloadError> {
         if !self.drm.is_ready() {
             return Err(DownloadError::DrmNotReady);
         }
@@ -535,6 +544,92 @@ impl DownloadManager {
             }
         }
         Ok(settings)
+    }
+
+    /// Enqueues missing tracks from a synced playlist. Tracks already in the download index
+    /// or already queued/active are skipped. When `include_previously_failed` is false, tracks
+    /// that already have a failed/skipped job in the current list are not re-queued on every
+    /// background poll.
+    pub(crate) fn enqueue_sync_tracks(
+        &self,
+        tracks: Vec<ResolvedTrack>,
+        storefront: Option<String>,
+        language: Option<String>,
+        group: Option<String>,
+        include_previously_failed: bool,
+    ) -> usize {
+        let mut to_enqueue = Vec::new();
+        {
+            let st = self.state.lock().unwrap();
+            let pending_or_active: HashSet<&str> = st
+                .jobs
+                .iter()
+                .filter(|j| j.snap.status.is_pending_or_active())
+                .flat_map(|j| [j.snap.track_id.as_str(), j.snap.source_id.as_str()])
+                .collect();
+            let finished_bad: HashSet<&str> = if include_previously_failed {
+                HashSet::new()
+            } else {
+                st.jobs
+                    .iter()
+                    .filter(|j| matches!(j.snap.status, DownloadItemStatus::Failed | DownloadItemStatus::Skipped))
+                    .flat_map(|j| [j.snap.track_id.as_str(), j.snap.source_id.as_str()])
+                    .collect()
+            };
+            for t in tracks {
+                if pending_or_active.contains(t.track_id.as_str()) {
+                    continue;
+                }
+                if finished_bad.contains(t.track_id.as_str()) {
+                    continue;
+                }
+                if self.index.get(&t.track_id).is_some() {
+                    continue;
+                }
+                to_enqueue.push(t);
+            }
+        }
+        let count = to_enqueue.len();
+        if count > 0 {
+            self.enqueue_resolved(to_enqueue, storefront, language, None, false, group);
+        }
+        count
+    }
+
+    /// Cancels any active/queued download and removes finished entries for a track whose
+    /// downloaded file was removed by playlist sync.
+    pub(crate) fn purge_track(&self, catalog_id: &str, aliases: &[String]) {
+        let mut keys: HashSet<&str> = HashSet::with_capacity(1 + aliases.len());
+        keys.insert(catalog_id);
+        for a in aliases {
+            keys.insert(a.as_str());
+        }
+        let mut changed = false;
+        {
+            let mut st = self.state.lock().unwrap();
+            let DownloadState { jobs, active, .. } = &mut *st;
+            for job in jobs.iter() {
+                let matches = keys.contains(job.snap.track_id.as_str())
+                    || keys.contains(job.snap.source_id.as_str());
+                if matches {
+                    if let Some(cancel) = active.get(&job.snap.id) {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            let before = jobs.len();
+            jobs.retain(|j| {
+                let matches = keys.contains(j.snap.track_id.as_str())
+                    || keys.contains(j.snap.source_id.as_str());
+                !matches || active.contains_key(&j.snap.id)
+            });
+            if jobs.len() != before {
+                changed = true;
+            }
+        }
+        if changed {
+            self.emit();
+        }
     }
 
     pub fn enqueue(&self, req: EnqueueRequest) -> Result<DownloadSummary, DownloadError> {

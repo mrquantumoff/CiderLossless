@@ -58,7 +58,9 @@ function statusLines(): string[] {
 
   const out = s.playback?.output;
   if (!out) return [[fmt, "direct"].filter(Boolean).join(" · ")];
-  const lines = [[fmt, out.bit_perfect ? "Bit-perfect" : "", out.device].filter(Boolean).join(" · ")];
+  const lines = [
+    [fmt, out.bit_perfect ? "Bit-perfect" : "Not bit-perfect", out.device].filter(Boolean).join(" · "),
+  ];
   if (!out.bit_perfect && out.reasons.length) lines.push(out.reasons.join(", "));
   const n = s.ciderLoudness;
   if (n?.enabled) lines.push(`Sound Check ${n.gainDb > 0 ? "+" : ""}${n.gainDb.toFixed(1)} dB`);
@@ -191,7 +193,10 @@ export class AudioMenuSection {
       lead.appendChild(icon);
     }
     const text = el("span", "qm-row-text", scope);
-    text.append(el("span", "", scope, title), el("span", "qm-row-sub", scope, lines[0] ?? ""));
+    text.append(el("span", "", scope, title));
+    for (const line of lines) {
+      if (line) text.append(el("span", "qm-row-sub", scope, line));
+    }
     const value = el("span", "qm-row-value", scope, mode.label);
     row.title = [...lines, "", `Pipeline: ${mode.label}. ${mode.title}.`, "Click to switch."].join("\n");
     row.replaceChildren(lead, text, value);

@@ -87,6 +87,8 @@ export interface EngineSettings {
   use_ffmpeg_for_flac: boolean;
   output_mode: EngineOutputMode;
   output_device: string;
+  /** Minutes between background checks of synced playlists (0 = manual only). */
+  playlist_sync_interval_mins?: number;
   /** Reported by the engine: whether `ffmpeg` is on its PATH. */
   ffmpeg_available?: boolean;
   /** Reported by the engine: it can download FFmpeg itself (Windows). */
@@ -169,6 +171,41 @@ export interface DownloadsPage {
   items: DownloadJobSnapshot[];
   total_items: number;
 }
+
+export interface SyncedPlaylistView {
+  id: string;
+  is_library: boolean;
+  name: string;
+  track_count: number;
+  initialized: boolean;
+  last_synced_at_ms: number | null;
+  last_error: string | null;
+}
+
+export interface PlaylistSyncStatus {
+  syncing: boolean;
+  message: string | null;
+  last_synced_at_ms: number | null;
+  last_added: number;
+  last_removed: number;
+  last_error: string | null;
+  playlists: SyncedPlaylistView[];
+}
+
+export interface LibraryPlaylistInfo {
+  id: string;
+  name: string;
+}
+
+export const emptyPlaylistSyncStatus: PlaylistSyncStatus = {
+  syncing: false,
+  message: null,
+  last_synced_at_ms: null,
+  last_added: 0,
+  last_removed: 0,
+  last_error: null,
+  playlists: [],
+};
 
 export const emptyDownloadSummary: DownloadSummary = {
   state: "idle",
@@ -324,6 +361,7 @@ export const losslessState = reactive({
   engineSettings: null as EngineSettings | null,
   playback: null as PlaybackSnapshot | null,
   downloads: { ...emptyDownloadSummary } as DownloadSummary,
+  playlistSync: { ...emptyPlaylistSyncStatus } as PlaylistSyncStatus,
   routing: { route: "cider", reason: "Idle" } as RoutingDecision,
   webAudio: { ...emptyWebAudioState } as WebAudioState,
   quality: { ...emptyQuality } as DisplayQuality,
