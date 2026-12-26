@@ -14,6 +14,8 @@ pub struct LyricLine {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackLyrics {
     pub synced: bool,
+    /// The words are timed one by one, not only the lines.
+    pub word_synced: bool,
     /// BCP 47 tag of the language they are in.
     pub language: Option<String>,
     pub lines: Vec<LyricLine>,
@@ -168,6 +170,7 @@ pub fn parse_ttml(ttml: &str) -> Option<TrackLyrics> {
     let mut span_skip_stack: Vec<bool> = Vec::new();
     let mut force_unsynced = false;
     let mut language = None;
+    let mut timed_words = false;
 
     loop {
         match reader.read_event() {
@@ -211,6 +214,7 @@ pub fn parse_ttml(ttml: &str) -> Option<TrackLyrics> {
                         let parent_skip = span_skip_stack.last().copied().unwrap_or(false);
                         let mut is_ignored_role = false;
                         for attr in e.attributes().flatten() {
+                            timed_words |= attr.key.local_name().as_ref() == b"begin";
                             if attr.key.local_name().as_ref() == b"role" {
                                 if let Ok(v) = attr.unescape_value() {
                                     if v == "x-translation" || v == "x-roman" {
@@ -282,7 +286,7 @@ pub fn parse_ttml(ttml: &str) -> Option<TrackLyrics> {
     }
 
     let synced = !force_unsynced && lines.iter().any(|l| l.begin_ms.is_some());
-    Some(TrackLyrics { synced, language, lines })
+    Some(TrackLyrics { synced, word_synced: synced && timed_words, language, lines })
 }
 
 fn normalize_line_whitespace(s: &str) -> String {
@@ -370,7 +374,7 @@ mod tests {
 </tt>"#;
 
         let parsed = parse_ttml(ttml).unwrap();
-        assert!(parsed.synced);
+        assert!(parsed.synced && parsed.word_synced);
         assert_eq!(parsed.lines.len(), 2);
         assert_eq!(parsed.lines[0].begin_ms, Some(12_340));
         assert_eq!(parsed.lines[0].text, "Hello world & sky");
@@ -391,7 +395,7 @@ mod tests {
     fn parses_line_synced_and_unsynced_ttml() {
         let line_synced = r#"<tt><body><div><p begin="1.250" end="4.0">First line</p><p begin="01:05.090" end="01:08.0">Second line</p></div></body></tt>"#;
         let parsed = parse_ttml(line_synced).unwrap();
-        assert!(parsed.synced);
+        assert!(parsed.synced && !parsed.word_synced);
         let lrc = parsed.to_lrc("T", "A", "B", 70_000);
         assert!(lrc.contains("[00:01.25]First line\n"));
         assert!(lrc.contains("[01:05.09]Second line\n"));

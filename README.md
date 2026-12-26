@@ -14,7 +14,7 @@ CiderLossless pairs a Cider plugin with a small local engine. The engine decrypt
   - Download buttons sit on album and playlist headers and on every song row; albums also get a Lossless or Hi-Res chip.
   - Progress rings and a downloads card show what is running, several tracks download at once, and failed downloads say why.
   - Songs you already have are never downloaded twice, the queue survives restarts, and Cider plays your downloaded files instead of streaming them.
-- **Synced lyrics for songs without them.** If [Soloveyko](https://github.com/mrquantumoff/soloveyko) is installed, it can time lyrics that Apple Music only has as plain text. See [Sync lyrics with Soloveyko](#sync-lyrics-with-soloveyko).
+- **Word-by-word lyrics for songs without them.** If [Soloveyko](https://github.com/mrquantumoff/soloveyko) is installed, it can time lyrics that Apple Music only has as plain text or line by line. See [Sync lyrics with Soloveyko](#sync-lyrics-with-soloveyko).
 - **Settings inside Cider.** Apple ID sign-in, Hi-Res, Atmos routing, download folder, format, FLAC level, parallel downloads, lyrics and cache size.
 
 ## Requirements
@@ -86,12 +86,13 @@ The quality badge shows Bit-perfect while Cider's volume is at 100% and Sound Ch
 
 ## Sync lyrics with Soloveyko
 
-Some songs only have plain-text lyrics. [Soloveyko](https://github.com/mrquantumoff/soloveyko) listens to the song on your computer and times each word. Install it, open it once and download the models it recommends. Then:
+Some songs only have plain-text lyrics, or lyrics that are timed line by line. [Soloveyko](https://github.com/mrquantumoff/soloveyko) listens to the song on your computer and times each word. Install it, open it once and download the models it recommends. Then:
 
-- **For the song that is playing**, choose *Sync lyrics* on the volume menu's Lossless page (Cider 4.0: in the quality badge's dialog). The timed lyrics replace the plain ones in Cider when they are ready.
+- **For the song that is playing**, choose *Sync lyrics* on the volume menu's Lossless page (Cider 4.0: in the quality badge's dialog). The word-by-word lyrics replace the others in Cider when they are ready.
+- **In Cider's lyrics editor**, choose *Sync with Soloveyko* next to *Open a TTML file*. It times the words in the editor, or the song's Apple Music lyrics if the editor is empty, and opens the result there. Nothing is saved or submitted until you do it.
 - **For your downloads**, choose *Settings → Downloads → Sync downloads*. Every downloaded song that only has a `.txt` lyrics file gets an `.lrc` file. The `.txt` files and the lyrics inside the audio files stay as they are.
 
-A song takes a few seconds on a recent GPU and longer on a CPU. Cider keeps using synced lyrics from Apple Music or the community when a song has them. The results are yours only and are not uploaded anywhere.
+A song takes a few seconds on a recent GPU and longer on a CPU. Cider keeps using word-by-word lyrics from Apple Music or the community when a song has them. The results are yours only and are never uploaded or submitted for you. `.lrc` files only have line times, so songs that Apple Music timed line by line keep Apple's times in them.
 
 The engine looks for `soloveyko` or `soloveyko-cli` on its `PATH`, and in the default install folder on Windows. For an AppImage, set `SOLOVEYKO_BIN` to its path in the engine's environment (`systemctl --user edit cider-lossless-engine`).
 

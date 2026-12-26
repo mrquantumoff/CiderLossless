@@ -31,7 +31,9 @@ use crate::download::{
 use crate::drm::{DrmManager, DrmStatusSnapshot};
 use crate::ffmpeg::FfmpegFetcher;
 use crate::libs::{FetchStatus, LibFetcher};
-use crate::lyric_sync::{find_soloveyko, LyricSyncError, LyricSyncManager, LyricSyncStatus, SyncSongRequest};
+use crate::lyric_sync::{
+    find_soloveyko, LyricSyncError, LyricSyncManager, LyricSyncStatus, SyncDraftRequest, SyncSongRequest,
+};
 use crate::playback::{PlayTrackRequest, PlaybackManager, PlaybackSnapshot};
 use crate::playlist_sync::{AddSyncedPlaylistRequest, PlaylistSyncManager, PlaylistSyncStatus};
 use crate::settings::{EngineSettings, SettingsError, SettingsPatch, SettingsStore};
@@ -138,6 +140,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/downloads/sync/now", post(handle_sync_now))
         .route("/api/v1/downloads/sync/library-playlists", get(handle_sync_library_playlists))
         .route("/api/v1/lyrics/sync", post(handle_lyrics_sync))
+        .route("/api/v1/lyrics/draft", post(handle_lyrics_draft))
         .route("/api/v1/lyrics/cancel", post(handle_lyrics_cancel))
         .route("/api/v1/lyrics/downloads", get(handle_lyrics_downloads))
         .route("/api/v1/lyrics/downloads/sync", post(handle_lyrics_sync_downloads))
@@ -735,15 +738,16 @@ async fn handle_sync_library_playlists(State(state): State<AppState>) -> Respons
     }
 }
 
-fn lyric_sync_response(result: Result<LyricSyncStatus, LyricSyncError>) -> Response {
+fn lyric_sync_response<T: Serialize>(result: Result<T, LyricSyncError>) -> Response {
     match result {
-        Ok(status) => (StatusCode::ACCEPTED, Json(status)).into_response(),
+        Ok(body) => (StatusCode::ACCEPTED, Json(body)).into_response(),
         Err(e) => {
             let status = match e {
                 LyricSyncError::NotInstalled => StatusCode::NOT_IMPLEMENTED,
                 LyricSyncError::InvalidTrack => StatusCode::BAD_REQUEST,
                 LyricSyncError::AlreadySynced => StatusCode::CONFLICT,
                 LyricSyncError::NoLyrics => StatusCode::NOT_FOUND,
+                LyricSyncError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };
             err_json(status, e.to_string())
         }
@@ -752,6 +756,10 @@ fn lyric_sync_response(result: Result<LyricSyncStatus, LyricSyncError>) -> Respo
 
 async fn handle_lyrics_sync(State(state): State<AppState>, Json(req): Json<SyncSongRequest>) -> Response {
     lyric_sync_response(state.lyric_sync.sync_song(req).await)
+}
+
+async fn handle_lyrics_draft(State(state): State<AppState>, Json(req): Json<SyncDraftRequest>) -> Response {
+    lyric_sync_response(state.lyric_sync.sync_draft(req).await.map(|ttml| LyricsSongResp { ttml: Some(ttml) }))
 }
 
 async fn handle_lyrics_sync_downloads(State(state): State<AppState>) -> Response {

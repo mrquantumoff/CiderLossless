@@ -74,8 +74,8 @@ it("reads words, syllables, untimed words, backing vocals and breaks", () => {
   expect(parseTimedLyrics("<tt><p>")).toBeNull();
 });
 
-it("replaces untimed lyrics once Cider settles on them", async () => {
-  store.addLyrics(lyrics("1", "None"), { pref: "Apple Music", retryable: [] });
+it.each(["None", "Line"])("replaces lyrics with %s timing once Cider settles on them", async (timing) => {
+  store.addLyrics(lyrics("1", timing), { pref: "Apple Music", retryable: [] });
   await settle();
   expect(store.decisions["1"]).toMatchObject({ timingType: "Word", contributorName: "Soloveyko", pref: "Apple Music" });
   expect(store.refreshTrackId).toBe("1");
@@ -88,8 +88,8 @@ it("fills in lyrics Cider could not find", async () => {
   expect(store.decisions["1"].timingType).toBe("Word");
 });
 
-it("leaves timed lyrics, hand-picked sources and songs it has nothing for alone", async () => {
-  store.addLyrics(lyrics("1", "Line"), { pref: "auto", retryable: [] });
+it("leaves word-by-word lyrics, hand-picked sources and songs it has nothing for alone", async () => {
+  store.addLyrics(lyrics("1", "Word"), { pref: "auto", retryable: [] });
   store.addLyrics(lyrics("1", "None"), { pref: "auto", pick: true, retryable: [] });
   store.addLyrics(lyrics("2", "None"), { pref: "auto", retryable: [] });
   await settle();

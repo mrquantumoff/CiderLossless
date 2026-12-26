@@ -736,12 +736,12 @@ function lyricStore(): AnyRecord | null {
 }
 
 /** What Cider settled on for a song's lyrics, or null if it hasn't looked or found nothing. */
-export function ciderLyrics(songId: string): { timed: boolean; preference: string; text: string } | null {
+export function ciderLyrics(songId: string): { wordTimed: boolean; preference: string; text: string } | null {
   const decision = lyricStore()?.decisions?.[songId];
   if (!decision) return null;
   const lines: AnyRecord[] = lyricStore()?.getLyrics?.(songId)?.lyrics ?? [];
   return {
-    timed: decision.timingType !== "None",
+    wordTimed: decision.timingType === "Word",
     preference: String(decision.pref),
     text: lines
       .filter((l) => !l.isCredit && l.text)
@@ -751,13 +751,13 @@ export function ciderLyrics(songId: string): { timed: boolean; preference: strin
 }
 
 /**
- * Calls `listener` whenever Cider's search for a song's lyrics ends without timed ones, unless the
+ * Calls `listener` whenever Cider's search for a song's lyrics ends without word-by-word ones, unless the
  * user picked that source by hand. `preference` is the source Cider was set to use.
  */
-export function onCiderLyricsUntimed(listener: (songId: string, preference: string) => void) {
+export function onCiderLyricsNotWordTimed(listener: (songId: string, preference: string) => void) {
   const attach = (store: AnyRecord) => {
     store.$onAction(({ name, args }: { name: string; args: any[] }) => {
-      if (name === "addLyrics" && args[0]?.info?.timingType === "None" && !args[1]?.pick) {
+      if (name === "addLyrics" && args[0]?.info?.timingType !== "Word" && !args[1]?.pick) {
         listener(String(args[0].songId), String(args[1]?.pref ?? "auto"));
       } else if (name === "recordMiss" && !args[2]?.pick) {
         listener(String(args[0]), String(args[2]?.pref ?? "auto"));
@@ -770,7 +770,7 @@ export function onCiderLyricsUntimed(listener: (songId: string, preference: stri
   else ciderApp()?.store?.use?.(({ store }: { store: AnyRecord }) => void (store.$id === "lyric-store" && attach(store)));
 }
 
-/** Puts timed lyrics in place of a song's untimed ones and has open lyric views reload. */
+/** Puts word-by-word lyrics in place of a song's other ones and has open lyric views reload. */
 export function showTimedLyrics(
   songId: string,
   preference: string,
@@ -804,4 +804,16 @@ export function currentAudioLocale(songId: string): string | null {
   if (currentTrackInfo()?.trackId !== songId) return null;
   const locale = appleMusicStore()?.nowPlayingItem?.attributes?.audioLocale;
   return typeof locale === "string" && locale ? locale : null;
+}
+
+/** The Apple Music song with this exact title and artist, on `album` if several match. */
+export async function findCatalogSong(title: string, artist: string, album?: string): Promise<EnqueueTrackPayload | null> {
+  const sf = ciderStorefront() || "us";
+  const resp: any = await v3<any>(`/v1/catalog/${sf}/search`, { term: `${title} ${artist}`, types: "songs", limit: 25 });
+  const results = resp?.data?.results ?? resp?.results;
+  const songs = ((results?.songs?.data ?? []) as AnyRecord[]).filter(
+    (s) => s.attributes?.name === title && s.attributes?.artistName === artist
+  );
+  const song = songs.find((s) => s.attributes?.albumName === album) ?? songs[0];
+  return song ? extractCatalogTrack(song) : null;
 }

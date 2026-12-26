@@ -54,7 +54,7 @@ export interface SyncLyricsPayload {
   artist: string;
   album: string;
   storefront?: string;
-  /** The untimed lyrics Cider shows, used if Apple Music has none. */
+  /** The lyrics Cider shows, used if Apple Music has none. */
   lyrics?: string;
 }
 
@@ -410,6 +410,11 @@ export class EngineClient {
 
   async syncLyrics(payload: SyncLyricsPayload): Promise<void> {
     losslessState.lyricSync = await this.post<LyricSyncStatus>("/api/v1/lyrics/sync", payload);
+  }
+
+  /** Times a draft from Cider's lyrics editor. Resolves to its TTML when Soloveyko is done. */
+  async syncDraftLyrics(payload: SyncLyricsPayload & { ttml: string }): Promise<string> {
+    return (await this.post<{ ttml: string }>("/api/v1/lyrics/draft", payload)).ttml;
   }
 
   async syncDownloadedLyrics(): Promise<void> {

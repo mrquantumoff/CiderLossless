@@ -4,7 +4,7 @@ import {
   currentAudioLocale,
   ciderStorefront,
   currentTrackInfo,
-  onCiderLyricsUntimed,
+  onCiderLyricsNotWordTimed,
   showTimedLyrics,
   type CiderLyricLine,
   type CiderLyricWord,
@@ -13,8 +13,9 @@ import type { EngineClient } from "./engineClient";
 import { getPluginRuntime } from "./runtime";
 import { losslessState } from "./state";
 
-// Soloveyko times lyrics that only exist as plain text; the engine runs it and keeps the TTML.
-// Here that TTML replaces untimed lyrics in Cider. Timed lyrics Cider found are left alone.
+// Soloveyko times lyrics word by word that only exist as plain text or line by line; the engine runs
+// it and keeps the TTML. Here that TTML replaces such lyrics in Cider. Word-by-word lyrics Cider
+// found are left alone.
 
 /** Cider marks instrumental breaks of at least this long with a line of their own. */
 const BREAK_SEC = 5;
@@ -103,13 +104,19 @@ export function parseTimedLyrics(ttml: string): { lines: CiderLyricLine[]; langu
   return { lines, language: language && language !== "und" ? language : null };
 }
 
+/** What Soloveyko is doing right now, such as "timing words 40%". */
+export function lyricStageText(): string | null {
+  const { current } = losslessState.lyricSync;
+  if (!current) return null;
+  const progress = current.progress ? ` ${Math.round(current.progress * 100)}%` : "";
+  return (STAGES[current.stage] ?? current.stage) + progress;
+}
+
 /** One line on what Soloveyko is doing, or null when it is idle and has nothing to report. */
 export function lyricSyncText(): string | null {
   const { current, remaining, synced, failed, failures } = losslessState.lyricSync;
   if (remaining) {
-    const stage = current && (STAGES[current.stage] ?? current.stage);
-    const progress = current?.progress ? ` ${Math.round(current.progress * 100)}%` : "";
-    const song = current ? `Syncing lyrics of ${current.title || "a song"}: ${stage}${progress}` : "Syncing lyrics…";
+    const song = current ? `Syncing lyrics of ${current.title || "a song"}: ${lyricStageText()}` : "Syncing lyrics…";
     return remaining > 1 ? `${song} (${remaining} songs left)` : song;
   }
   if (!synced && !failed) return null;
@@ -124,7 +131,7 @@ export async function syncCurrentLyrics(): Promise<void> {
   const track = currentTrackInfo();
   if (!engine || !track) throw new Error("No Apple Music catalog song is playing");
   const shown = ciderLyrics(track.trackId);
-  if (shown?.timed) throw new Error("Cider already has synced lyrics for this song");
+  if (shown?.wordTimed) throw new Error("Cider already has word-by-word lyrics for this song");
   await engine.syncLyrics({
     track_id: track.trackId,
     title: track.title,
@@ -139,13 +146,13 @@ export class LyricSync {
   constructor(private readonly engine: EngineClient) {}
 
   start() {
-    onCiderLyricsUntimed((songId, preference) => this.show(songId, preference));
+    onCiderLyricsNotWordTimed((songId, preference) => this.show(songId, preference));
     watch(
       () => losslessState.lyricSync.last_synced,
       (songId) => {
         const shown = songId ? ciderLyrics(songId) : null;
         // Lyrics Cider hasn't looked up yet are handled when it does.
-        if (songId && !shown?.timed) this.show(songId, shown?.preference ?? "auto");
+        if (songId && !shown?.wordTimed) this.show(songId, shown?.preference ?? "auto");
       }
     );
   }

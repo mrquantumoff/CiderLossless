@@ -17,6 +17,7 @@ import { downloadContextItem } from "./downloadActions";
 import { EngineClient } from "./engineClient";
 import { DownloadsDock } from "./downloadsDock";
 import { LyricSync } from "./lyricSync";
+import { watchLyricsEditor } from "./lyricsEditor";
 import { PageDownloads } from "./pageDownloads";
 import { PlaybackBridge } from "./playbackBridge";
 import { QualityBadge } from "./qualityBadge";
@@ -84,6 +85,7 @@ const { plugin, setupConfig, customElementName } = definePluginContext({
     new PageDownloads().start();
     new DownloadsDock().start();
     new LyricSync(engine).start();
+    watchLyricsEditor(engine);
     startUpdateChecks(() => cfg.value.checkForUpdates);
   },
 });
