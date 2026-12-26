@@ -4,8 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::uri::Authority;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -81,8 +83,8 @@ fn err_json_code(status: StatusCode, code: &'static str, msg: impl Into<String>)
 }
 
 pub fn build_router(state: AppState) -> Router {
-    // Cider's UI is served from a loopback port; refusing other origins keeps web pages from
-    // driving the engine (signing out, changing settings) from the user's browser.
+    // Lets Cider's UI, which is served from another loopback port, read responses.
+    // `reject_foreign_requests` is what keeps other web pages out.
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _| is_loopback_origin(origin)))
         .allow_methods(Any)
@@ -136,7 +138,32 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/output/devices", get(handle_output_devices))
         .route("/api/v1/events", get(handle_events))
         .layer(cors)
+        .layer(axum::middleware::from_fn(reject_foreign_requests))
         .with_state(state)
+}
+
+/// Refuses requests that a web page outside Cider makes from the user's browser. CORS alone only
+/// hides the response: a "simple" cross-origin POST (sign out, clear the cache) would still run.
+/// A `Host` that is a domain name means DNS rebinding, where the page's own origin points here.
+/// Clients that send no `Origin`, such as curl and media elements, are let through.
+async fn reject_foreign_requests(req: Request, next: Next) -> Response {
+    let headers = req.headers();
+    let origin_ok = headers.get(header::ORIGIN).is_none_or(is_loopback_origin);
+    let host_ok = headers.get(header::HOST).is_none_or(is_direct_host);
+    if origin_ok && host_ok {
+        next.run(req).await
+    } else {
+        err_json(StatusCode::FORBIDDEN, "Only Cider may control the engine")
+    }
+}
+
+/// Whether `Host` names this machine by IP address or as `localhost`.
+fn is_direct_host(host: &HeaderValue) -> bool {
+    let Ok(host) = host.to_str() else { return false };
+    let Ok(authority) = host.parse::<Authority>() else { return false };
+    let name = authority.host();
+    name.eq_ignore_ascii_case("localhost")
+        || name.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok()
 }
 
 fn is_loopback_origin(origin: &HeaderValue) -> bool {
@@ -967,6 +994,34 @@ mod tests {
         };
         assert!(cors("http://127.0.0.1:10767").await.is_some());
         assert!(cors("https://evil.example").await.is_none());
+
+        // A page elsewhere can't run commands either, even ones that need no CORS preflight.
+        let cached = tmp.join("cache/111.m4a");
+        std::fs::create_dir_all(tmp.join("cache")).unwrap();
+        std::fs::write(&cached, b"audio").unwrap();
+        let clear_cache = |name: &'static str, value: &'static str| {
+            let app = app.clone();
+            async move {
+                let req = Request::builder().method("POST").uri("/api/v1/cache/clear").header(name, value);
+                app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap().status()
+            }
+        };
+        for (name, value) in [
+            ("origin", "https://evil.example"),
+            ("origin", "null"),
+            ("origin", "http://127.0.0.1.evil.example"),
+            ("host", "rebind.evil.example:10769"),
+        ] {
+            assert_eq!(clear_cache(name, value).await, StatusCode::FORBIDDEN, "{name}: {value}");
+            assert!(cached.exists(), "{name}: {value} must not clear the cache");
+        }
+        for host in ["127.0.0.1:10769", "localhost:10769", "[::1]:10769"] {
+            let req = Request::builder().uri("/api/v1/health").header("host", host);
+            let resp = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{host}");
+        }
+        assert_eq!(clear_cache("origin", "http://127.0.0.1:10767").await, StatusCode::OK);
+        assert!(!cached.exists());
 
         let resp = app
             .clone()
