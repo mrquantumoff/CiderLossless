@@ -359,8 +359,31 @@ dialog.clossless-modal::backdrop {
   justify-content: center;
 }
 
-/* Cider 4.1's volume menu: room for our settings pill beside "More audio settings…". */
-.volume-quick-menu .vqm-actions:has(> .clossless-qm-pill) {
+/* The Lossless page in Cider 4.1's volume menu covers Cider's own page while it is open. */
+.volume-quick-menu .qm-body:has(> .clossless-qm-page) > .qm-page:not(.clossless-qm-page) {
+  display: none;
+}
+.clossless-qm-page .clossless-qm-info {
+  min-height: 28px;
+  padding-block: 4px;
+}
+.clossless-qm-page .clossless-qm-info .qm-row-value {
+  max-width: 70%;
+  white-space: normal;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.clossless-qm-page .clossless-qm-note {
+  padding-left: 10px;
+}
+.clossless-qm-page .clossless-qm-ok {
+  color: #34c759;
+}
+.clossless-qm-page .vqm-actions {
   flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 4px;
+}
+.clossless-qm-page .vqm-actions .vqm-pill {
+  margin-left: 0;
 }

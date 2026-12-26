@@ -49,7 +49,10 @@ const { plugin, setupConfig, customElementName } = definePluginContext({
     this.SettingsElement = customElementName("settings");
 
     const openSettings = () => openModal(customElementName("settings"));
-    const openDetails = () => openModal(customElementName("quality-popover"));
+    const audioMenu = new AudioMenuSection();
+    const openDetails = () => {
+      if (!audioMenu.open()) openModal(customElementName("quality-popover"));
+    };
     const openDownloads = () => openModal(customElementName("downloads"));
 
     const badge = new QualityBadge(openDetails);
@@ -76,7 +79,7 @@ const { plugin, setupConfig, customElementName } = definePluginContext({
     badge.start();
     bridge.start();
     outputSync.start(() => bridge.reevaluate());
-    new AudioMenuSection().start();
+    audioMenu.start();
     new PageDownloads().start();
     new DownloadsDock().start();
     startUpdateChecks(() => cfg.value.checkForUpdates);

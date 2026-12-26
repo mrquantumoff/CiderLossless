@@ -1,4 +1,5 @@
-import { watch } from "vue";
+import { type App, createApp, watch } from "vue";
+import LosslessMenuPage from "./components/LosslessMenuPage.vue";
 import { AudioPipelineMode, formatSampleRate, losslessState } from "./state";
 import { applyPluginSettings, getPluginRuntime, usePluginConfig } from "./runtime";
 
@@ -6,15 +7,15 @@ import { applyPluginSettings, getPluginRuntime, usePluginConfig } from "./runtim
 // teleported to <body> while open. Lossless controls join it right after Output, built from the
 // menu's own classes; their `data-v-*` scope is copied from the live DOM because it changes with
 // every Cider build. Cider 4.0 lays the menu out in `.vqm-section`s; Cider 4.1 shows a page of
-// `.qm-row`s, each opening a sub-page, so there the controls are one row that cycles the mode.
+// `.qm-row`s, each opening a sub-page, so there Lossless is a row with a sub-page of its own.
 
 const MENU = ".volume-quick-menu";
 const SECTION_CLASS = "clossless-vqm";
 const ROW_CLASS = "clossless-qm-row";
-const PILL_CLASS = "clossless-qm-pill";
-const MODES: { value: AudioPipelineMode; label: string; title: string }[] = [
+const PAGE_CLASS = "clossless-qm-page";
+export const MODES: { value: AudioPipelineMode; label: string; title: string }[] = [
   { value: "auto", label: "Auto", title: "Cider Audio when Cider's effects or transitions are on, otherwise direct" },
-  { value: "cider-audio", label: "Cider", title: "Always through Cider's audio pipeline" },
+  { value: "cider-audio", label: "Cider Audio", title: "Always through Cider's audio pipeline" },
   { value: "direct", label: "Direct", title: "Always direct from the engine: native Hi-Res and bit-perfect" },
 ];
 
@@ -36,7 +37,7 @@ function formatLine(): string {
 }
 
 /** One or two short lines describing where the current track's audio goes. */
-function statusLines(): string[] {
+function statusLines(withDevice: boolean): string[] {
   const s = losslessState;
   if (!s.connected) return ["Engine not running."];
   if (!s.drm.fairplay_ready) return ["Sign in from Cider Lossless settings to play lossless."];
@@ -59,7 +60,7 @@ function statusLines(): string[] {
   const out = s.playback?.output;
   if (!out) return [[fmt, "direct"].filter(Boolean).join(" · ")];
   const lines = [
-    [fmt, out.bit_perfect ? "Bit-perfect" : "Not bit-perfect", out.device].filter(Boolean).join(" · "),
+    [fmt, out.bit_perfect ? "Bit-perfect" : "Not bit-perfect", withDevice && out.device].filter(Boolean).join(" · "),
   ];
   if (!out.bit_perfect && out.reasons.length) lines.push(out.reasons.join(", "));
   const n = s.ciderLoudness;
@@ -67,15 +68,48 @@ function statusLines(): string[] {
   return lines;
 }
 
-function openSettingsFromMenu() {
-  // Cider closes the menu on Escape.
+/** Cider closes the menu on Escape. */
+function closeMenu() {
   window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+}
+
+function openSettingsFromMenu() {
+  closeMenu();
   getPluginRuntime()?.openSettings();
+}
+
+export function setPipelineMode(mode: AudioPipelineMode) {
+  const cfg = usePluginConfig();
+  if (cfg.audioPipeline === mode) return;
+  cfg.audioPipeline = mode;
+  applyPluginSettings();
 }
 
 export class AudioMenuSection {
   private observer: MutationObserver | null = null;
   private scheduled = false;
+  private page: { app: App; host: HTMLElement } | null = null;
+  private openPageOnAttach = false;
+
+  /**
+   * Opens Cider's volume menu on the Lossless page. Returns false if there is no volume control
+   * to open it from, or the menu has no pages (Cider 4.0).
+   */
+  open(): boolean {
+    const clientVersion = Number(/clientVersion:(\d+)/.exec(navigator.userAgent)?.[1] ?? 0);
+    if (clientVersion < 410) return false;
+    const menu = document.querySelector<HTMLElement>(MENU);
+    if (menu) {
+      this.openPage(menu);
+      return true;
+    }
+    const icon = [...document.querySelectorAll(".volume-icon-wrapper")].find((e) => e.getClientRects().length);
+    if (!icon) return false;
+    const { x, y } = icon.getBoundingClientRect();
+    this.openPageOnAttach = true;
+    icon.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: x, clientY: y }));
+    return true;
+  }
 
   start() {
     this.observer = new MutationObserver(() => this.schedule());
@@ -108,42 +142,64 @@ export class AudioMenuSection {
   }
 
   private attach() {
+    if (this.page && !this.page.host.isConnected) this.closePage();
     for (const menu of document.querySelectorAll<HTMLElement>(MENU)) {
       if (menu.querySelector(":scope > .qm-body")) this.attachPaged(menu);
       else this.attachSections(menu);
     }
   }
 
-  /** Cider 4.1: a row after Output on the menu's main page, and a pill beside "More audio settings…". */
+  /** Cider 4.1: a row after Output on the menu's main page. */
   private attachPaged(menu: HTMLElement) {
     const output = menu.querySelector<HTMLElement>('.qm-page > .qm-row[data-page="output"]');
     const row = menu.querySelector<HTMLElement>(`.${ROW_CLASS}`);
     // Sub-pages reuse the page element, so a row left behind there must go.
     if (row && row.previousElementSibling !== output) row.remove();
-    if (output && !menu.querySelector(`.${ROW_CLASS}`)) {
+    if (!output) return;
+    if (!menu.querySelector(`.${ROW_CLASS}`)) {
       const scope = scopeAttrs(output);
       const next = el("button", `qm-row ${ROW_CLASS}`, scope) as HTMLButtonElement;
       next.type = "button";
       next.addEventListener("click", (e) => {
         e.stopPropagation();
-        const mode = usePluginConfig().audioPipeline ?? "auto";
-        const i = MODES.findIndex((m) => m.value === mode);
-        this.setMode(MODES[(i + 1) % MODES.length].value);
+        this.openPage(menu);
       });
       output.after(next);
       this.renderRow(next, scope, output);
     }
-
-    const actions = menu.querySelector<HTMLElement>(".vqm-actions");
-    const pill = actions?.querySelector<HTMLElement>(".vqm-pill");
-    if (actions && pill && !actions.querySelector(`.${PILL_CLASS}`)) {
-      const btn = pill.cloneNode(true) as HTMLElement;
-      btn.classList.add(PILL_CLASS);
-      const label = btn.querySelector("span");
-      if (label) label.textContent = "Lossless settings…";
-      btn.addEventListener("click", openSettingsFromMenu);
-      actions.appendChild(btn);
+    if (this.openPageOnAttach) {
+      this.openPageOnAttach = false;
+      this.openPage(menu);
     }
+  }
+
+  private openPage(menu: HTMLElement) {
+    const body = menu.querySelector<HTMLElement>(":scope > .qm-body");
+    const row = menu.querySelector<HTMLElement>(`.${ROW_CLASS}`);
+    if (!body || !row || this.page?.host.isConnected) return;
+    this.closePage();
+    const host = el("div", `qm-page ${PAGE_CLASS}`, scopeAttrs(body));
+    // Vue replaces clicked nodes; Cider would then take the click for one outside the menu.
+    host.addEventListener("click", (e) => e.stopPropagation());
+    const app = createApp(LosslessMenuPage, {
+      scope: Object.fromEntries(scopeAttrs(row).map((name) => [name, ""])),
+      onBack: () => {
+        this.closePage();
+        row.focus({ preventScroll: true });
+      },
+      onLeave: closeMenu,
+    });
+    app.mount(host);
+    body.append(host);
+    body.scrollTop = 0;
+    host.querySelector<HTMLElement>(".qm-back")?.focus({ preventScroll: true });
+    this.page = { app, host };
+  }
+
+  private closePage() {
+    this.page?.app.unmount();
+    this.page?.host.remove();
+    this.page = null;
   }
 
   /** Cider 4.0: a section of its own between Output and the rest. */
@@ -175,12 +231,12 @@ export class AudioMenuSection {
     }
   }
 
-  /** Fills the 4.1 row: icon, title, status underneath, and the mode as its value. */
+  /** Fills the 4.1 row: icon, title, status underneath, the mode as its value, and Output's chevron. */
   private renderRow(row: HTMLElement, scope: string[], output: HTMLElement | null) {
     const q = losslessState.quality;
     const mode = MODES.find((m) => m.value === (usePluginConfig().audioPipeline ?? "auto")) ?? MODES[0];
     const title = q.source === "engine" && q.label ? q.label : "Lossless";
-    const lines = statusLines();
+    const lines = statusLines(false);
     const key = [mode.value, title, ...lines].join("|");
     if (row.dataset.key === key) return;
     row.dataset.key = key;
@@ -198,15 +254,15 @@ export class AudioMenuSection {
       if (line) text.append(el("span", "qm-row-sub", scope, line));
     }
     const value = el("span", "qm-row-value", scope, mode.label);
-    row.title = [...lines, "", `Pipeline: ${mode.label}. ${mode.title}.`, "Click to switch."].join("\n");
-    row.replaceChildren(lead, text, value);
+    const chevron = output?.querySelector(".qm-row-trail")?.cloneNode(true);
+    row.replaceChildren(lead, text, value, ...(chevron ? [chevron] : []));
   }
 
   private render(section: HTMLElement, scope: string[]) {
     const q = losslessState.quality;
     const mode = usePluginConfig().audioPipeline ?? "auto";
     const title = q.source === "engine" && q.label ? q.label : "Lossless";
-    const lines = statusLines();
+    const lines = statusLines(true);
     // Rebuilding on every state tick would swallow clicks and flicker tooltips.
     const key = [mode, title, ...lines].join("|");
     if (section.dataset.key === key) return;
@@ -217,18 +273,10 @@ export class AudioMenuSection {
     for (const m of MODES) {
       const b = el("button", `vqm-seg${m.value === mode ? " active" : ""}`, scope, m.label) as HTMLButtonElement;
       b.title = m.title;
-      b.addEventListener("click", () => this.setMode(m.value));
+      b.addEventListener("click", () => setPipelineMode(m.value));
       seg.appendChild(b);
     }
     const notes = lines.map((line) => el("div", "vqm-passthrough-note", scope, line));
     section.replaceChildren(head, seg, ...notes);
-  }
-
-  private setMode(mode: AudioPipelineMode) {
-    const cfg = usePluginConfig();
-    if (cfg.audioPipeline === mode) return;
-    cfg.audioPipeline = mode;
-    applyPluginSettings();
-    this.renderAll();
   }
 }
