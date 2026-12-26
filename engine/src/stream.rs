@@ -21,7 +21,7 @@ use tracing::{debug, info, warn};
 
 use crate::apple::catalog::CatalogClient;
 use crate::apple::hls::{CbcsMediaPlaylist, MasterPlaylist};
-use crate::cache::{enforce_cache_limit, ProgressiveStream};
+use crate::cache::{cached_file, enforce_cache_limit, ProgressiveStream};
 use crate::config::EngineConfig;
 use crate::download_index::DownloadIndex;
 use crate::drm::DrmManager;
@@ -47,6 +47,9 @@ const CACHED_FINISH_WAIT: Duration = Duration::from_millis(600);
 
 /// Maximum time `prepare` waits for the ALAC header + first PCM bytes when streaming fresh.
 const HEADER_READY_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Maximum time `lossless_file` waits for a song to arrive in the cache.
+const LOSSLESS_FILE_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Deserialize)]
 pub struct PrepareStreamRequest {
@@ -598,6 +601,39 @@ impl StreamManager {
         };
         for entry in old {
             entry.source.abort();
+        }
+    }
+
+    /// A complete lossless file of a song: its download or the playback cache, or else fetched
+    /// into the cache now.
+    pub async fn lossless_file(self: &Arc<Self>, track_id: &str, storefront: Option<&str>) -> anyhow::Result<PathBuf> {
+        if let Some((_, entry)) = self.download_index.get().and_then(|idx| idx.get(track_id)) {
+            return Ok(PathBuf::from(entry.path));
+        }
+        if let Some(path) = cached_file(&self.config.cache_dir, track_id) {
+            return Ok(path);
+        }
+        let info = self
+            .prepare_track(PrepareStreamRequest {
+                track_id: track_id.to_string(),
+                storefront: storefront.map(str::to_string),
+                language: None,
+                hi_res: None,
+                developer_token: None,
+            })
+            .await?;
+        let deadline = Instant::now() + LOSSLESS_FILE_TIMEOUT;
+        loop {
+            if let Some(path) = cached_file(&self.config.cache_dir, track_id) {
+                return Ok(path);
+            }
+            if self.get_source(&info.stream_id).is_none_or(|s| s.is_failed()) {
+                anyhow::bail!("the download was interrupted");
+            }
+            if Instant::now() >= deadline {
+                anyhow::bail!("the download took too long");
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 

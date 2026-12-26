@@ -17,6 +17,7 @@ use crate::apple::hls::{CbcsMediaPlaylist, HlsError, MasterPlaylist};
 use crate::apple::library::resolve_library_song;
 use crate::apple::lyrics::fetch_track_lyrics;
 use crate::drm::{DrmError, DrmManager, FairPlayKeySession};
+use crate::lyric_sync::prefer_synced;
 use crate::settings::DownloadFormat;
 use crate::transcode::{transcode_m4a_to_output, FlacOptions, TrackMetadata};
 
@@ -252,7 +253,7 @@ impl DownloadManager {
             )
             .await
             {
-                Ok(Some(l)) => (Some(l), LyricsStatus::Downloaded),
+                Ok(Some(l)) => (Some(prefer_synced(&self.config, &track_id, l)), LyricsStatus::Downloaded),
                 Ok(None) => (None, LyricsStatus::None),
                 Err(e) => {
                     warn!(track = %track_id, error = %e, "Failed to fetch track lyrics");
@@ -462,6 +463,7 @@ impl DownloadManager {
         };
         match fetch_track_lyrics(&self.catalog, storefront, track_id, language, Some(mut_tok), dev_token).await {
             Ok(Some(l)) => {
+                let l = prefer_synced(&self.config, track_id, l);
                 let sidecar_path = out_paths.lyrics_path(l.sidecar_extension());
                 let sidecar_part = out_paths.lyrics_part_path(l.sidecar_extension());
                 let content = if l.synced {

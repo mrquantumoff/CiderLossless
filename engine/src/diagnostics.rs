@@ -103,6 +103,7 @@ pub fn report(state: &AppState) -> String {
     line("FairPlay", format!("{:?}, ready: {}, libraries: {}", drm.state, drm.fairplay_ready, drm.libs_present));
     line("FairPlay error", drm.last_error.unwrap_or_else(|| "none".into()));
     line("FFmpeg", format!("{}", crate::transcode::find_ffmpeg().is_some()));
+    line("Soloveyko", format!("{}", crate::lyric_sync::find_soloveyko().is_some()));
     line("Settings", serde_json::to_string(&state.settings.get()).unwrap_or_default());
     line("Playback", format!("{} at volume {}, format: {:?}", playback.state, playback.volume, playback.format));
     line("Playback error", playback.error.unwrap_or_else(|| "none".into()));

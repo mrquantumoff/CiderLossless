@@ -11,6 +11,7 @@ mod summary;
 
 pub use folder::{open_folder, pick_folder, FolderPickerError};
 pub use model::*;
+pub(crate) use paths::write_atomic;
 
 use artwork::ArtworkCache;
 use queue::load_saved_queue;

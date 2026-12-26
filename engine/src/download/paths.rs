@@ -104,7 +104,7 @@ impl Drop for TempFileGuard {
     }
 }
 
-pub(super) fn write_atomic(part_path: &Path, final_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(part_path: &Path, final_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let guard = TempFileGuard::new(part_path.to_path_buf());
     std::fs::write(part_path, bytes)?;
     std::fs::rename(part_path, final_path)?;

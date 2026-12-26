@@ -14,6 +14,8 @@ pub struct LyricLine {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackLyrics {
     pub synced: bool,
+    /// BCP 47 tag of the language they are in.
+    pub language: Option<String>,
     pub lines: Vec<LyricLine>,
 }
 
@@ -165,6 +167,7 @@ pub fn parse_ttml(ttml: &str) -> Option<TrackLyrics> {
     let mut current_p: Option<PendingParagraph> = None;
     let mut span_skip_stack: Vec<bool> = Vec::new();
     let mut force_unsynced = false;
+    let mut language = None;
 
     loop {
         match reader.read_event() {
@@ -173,12 +176,11 @@ pub fn parse_ttml(ttml: &str) -> Option<TrackLyrics> {
                 match name.as_ref() {
                     b"tt" => {
                         for attr in e.attributes().flatten() {
-                            if attr.key.local_name().as_ref() == b"timing" {
-                                if let Ok(v) = attr.unescape_value() {
-                                    if v.eq_ignore_ascii_case("none") {
-                                        force_unsynced = true;
-                                    }
-                                }
+                            let Ok(v) = attr.unescape_value() else { continue };
+                            match attr.key.local_name().as_ref() {
+                                b"timing" if v.eq_ignore_ascii_case("none") => force_unsynced = true,
+                                b"lang" if !v.is_empty() => language = Some(v.into_owned()),
+                                _ => {}
                             }
                         }
                     }
@@ -280,7 +282,7 @@ pub fn parse_ttml(ttml: &str) -> Option<TrackLyrics> {
     }
 
     let synced = !force_unsynced && lines.iter().any(|l| l.begin_ms.is_some());
-    Some(TrackLyrics { synced, lines })
+    Some(TrackLyrics { synced, language, lines })
 }
 
 fn normalize_line_whitespace(s: &str) -> String {
@@ -394,9 +396,10 @@ mod tests {
         assert!(lrc.contains("[00:01.25]First line\n"));
         assert!(lrc.contains("[01:05.09]Second line\n"));
 
-        let unsynced = r#"<tt xmlns:itunes="http://music.apple.com/lyric-ttml-internal" itunes:timing="None"><body><div><p>Plain line one</p><p>Plain line two</p></div></body></tt>"#;
+        let unsynced = r#"<tt xmlns:itunes="http://music.apple.com/lyric-ttml-internal" itunes:timing="None" xml:lang="uk"><body><div><p>Plain line one</p><p>Plain line two</p></div></body></tt>"#;
         let parsed = parse_ttml(unsynced).unwrap();
         assert!(!parsed.synced);
+        assert_eq!(parsed.language.as_deref(), Some("uk"));
         assert_eq!(parsed.sidecar_extension(), "txt");
         assert_eq!(parsed.to_plain_text(), "Plain line one\nPlain line two\n");
     }

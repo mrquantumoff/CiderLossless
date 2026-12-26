@@ -84,6 +84,11 @@ impl DownloadIndex {
         self.save();
     }
 
+    /// Every song with its catalog ID, whether or not its file still exists.
+    pub fn entries(&self) -> Vec<(String, IndexEntry)> {
+        self.entries.lock().unwrap().iter().map(|(id, e)| (id.clone(), e.clone())).collect()
+    }
+
     pub fn known_paths(&self) -> HashSet<String> {
         self.entries.lock().unwrap().values().map(|e| e.path.clone()).collect()
     }

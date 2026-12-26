@@ -173,6 +173,16 @@ fn cached_tracks(cache_dir: &Path) -> Vec<(PathBuf, u64)> {
         .collect()
 }
 
+/// A song's decrypted file in the playback cache, at any quality.
+pub fn cached_file(cache_dir: &Path, track_id: &str) -> Option<PathBuf> {
+    let prefix = format!("{track_id}-alac-");
+    std::fs::read_dir(cache_dir)
+        .ok()?
+        .flatten()
+        .find(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".m4a")))
+        .map(|e| e.path())
+}
+
 /// Number of completed tracks in the cache and their total size in bytes.
 pub fn cache_usage(cache_dir: &Path) -> (usize, u64) {
     let files = cached_tracks(cache_dir);

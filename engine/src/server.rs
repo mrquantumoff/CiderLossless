@@ -31,6 +31,7 @@ use crate::download::{
 use crate::drm::{DrmManager, DrmStatusSnapshot};
 use crate::ffmpeg::FfmpegFetcher;
 use crate::libs::{FetchStatus, LibFetcher};
+use crate::lyric_sync::{find_soloveyko, LyricSyncError, LyricSyncManager, LyricSyncStatus, SyncSongRequest};
 use crate::playback::{PlayTrackRequest, PlaybackManager, PlaybackSnapshot};
 use crate::playlist_sync::{AddSyncedPlaylistRequest, PlaylistSyncManager, PlaylistSyncStatus};
 use crate::settings::{EngineSettings, SettingsError, SettingsPatch, SettingsStore};
@@ -52,6 +53,7 @@ pub struct AppState {
     pub streams: Arc<StreamManager>,
     pub downloads: Arc<DownloadManager>,
     pub playlist_sync: Arc<PlaylistSyncManager>,
+    pub lyric_sync: Arc<LyricSyncManager>,
     pub clients: Arc<AtomicUsize>,
 }
 
@@ -135,6 +137,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/downloads/sync/playlists/{id}", delete(handle_sync_remove_playlist))
         .route("/api/v1/downloads/sync/now", post(handle_sync_now))
         .route("/api/v1/downloads/sync/library-playlists", get(handle_sync_library_playlists))
+        .route("/api/v1/lyrics/sync", post(handle_lyrics_sync))
+        .route("/api/v1/lyrics/cancel", post(handle_lyrics_cancel))
+        .route("/api/v1/lyrics/downloads", get(handle_lyrics_downloads))
+        .route("/api/v1/lyrics/downloads/sync", post(handle_lyrics_sync_downloads))
+        .route("/api/v1/lyrics/song/{id}", get(handle_lyrics_song))
         .route("/api/v1/diagnostics", get(handle_diagnostics))
         .route("/api/v1/output/devices", get(handle_output_devices))
         .route("/api/v1/events", get(handle_events))
@@ -214,6 +221,8 @@ struct SettingsView {
     /// The engine can download FFmpeg itself (Windows).
     ffmpeg_downloadable: bool,
     ffmpeg_fetch: FetchStatus,
+    /// Soloveyko is installed, so untimed lyrics can be synced.
+    soloveyko_available: bool,
 }
 
 impl SettingsView {
@@ -223,6 +232,7 @@ impl SettingsView {
             ffmpeg_available: crate::transcode::find_ffmpeg().is_some(),
             ffmpeg_downloadable: crate::ffmpeg::DOWNLOADABLE,
             ffmpeg_fetch: state.ffmpeg.status(),
+            soloveyko_available: find_soloveyko().is_some(),
         }
     }
 }
@@ -725,6 +735,52 @@ async fn handle_sync_library_playlists(State(state): State<AppState>) -> Respons
     }
 }
 
+fn lyric_sync_response(result: Result<LyricSyncStatus, LyricSyncError>) -> Response {
+    match result {
+        Ok(status) => (StatusCode::ACCEPTED, Json(status)).into_response(),
+        Err(e) => {
+            let status = match e {
+                LyricSyncError::NotInstalled => StatusCode::NOT_IMPLEMENTED,
+                LyricSyncError::InvalidTrack => StatusCode::BAD_REQUEST,
+                LyricSyncError::AlreadySynced => StatusCode::CONFLICT,
+                LyricSyncError::NoLyrics => StatusCode::NOT_FOUND,
+            };
+            err_json(status, e.to_string())
+        }
+    }
+}
+
+async fn handle_lyrics_sync(State(state): State<AppState>, Json(req): Json<SyncSongRequest>) -> Response {
+    lyric_sync_response(state.lyric_sync.sync_song(req).await)
+}
+
+async fn handle_lyrics_sync_downloads(State(state): State<AppState>) -> Response {
+    lyric_sync_response(state.lyric_sync.sync_downloads())
+}
+
+async fn handle_lyrics_cancel(State(state): State<AppState>) -> Json<LyricSyncStatus> {
+    Json(state.lyric_sync.cancel())
+}
+
+#[derive(Serialize)]
+struct LyricsDownloadsResp {
+    unsynced: usize,
+}
+
+async fn handle_lyrics_downloads(State(state): State<AppState>) -> Json<LyricsDownloadsResp> {
+    Json(LyricsDownloadsResp { unsynced: state.lyric_sync.count_unsynced_downloads() })
+}
+
+#[derive(Serialize)]
+struct LyricsSongResp {
+    /// Null when Soloveyko hasn't synced this song.
+    ttml: Option<String>,
+}
+
+async fn handle_lyrics_song(State(state): State<AppState>, Path(id): Path<String>) -> Json<LyricsSongResp> {
+    Json(LyricsSongResp { ttml: state.lyric_sync.saved_ttml(&id) })
+}
+
 #[derive(Serialize)]
 struct DiagnosticsResp {
     report: String,
@@ -746,6 +802,7 @@ async fn handle_output_devices() -> Response {
 
 #[derive(Serialize)]
 struct CombinedEvent {
+    lyric_sync: LyricSyncStatus,
     drm: DrmStatusSnapshot,
     playback: PlaybackSnapshot,
     libs_fetch: FetchStatus,
@@ -761,6 +818,7 @@ impl CombinedEvent {
             libs_fetch: state.libs.status(),
             downloads: state.downloads.summary(),
             playlist_sync: state.playlist_sync.status(),
+            lyric_sync: state.lyric_sync.status(),
         }
     }
 
@@ -771,6 +829,7 @@ impl CombinedEvent {
             libs_fetch: state.libs.status(),
             downloads: state.downloads.summary(),
             playlist_sync: state.playlist_sync.status(),
+            lyric_sync: state.lyric_sync.status(),
         }
     }
 
@@ -781,6 +840,7 @@ impl CombinedEvent {
             libs_fetch: state.libs.status(),
             downloads,
             playlist_sync: state.playlist_sync.status(),
+            lyric_sync: state.lyric_sync.status(),
         }
     }
 
@@ -791,6 +851,7 @@ impl CombinedEvent {
             libs_fetch: state.libs.status(),
             downloads: state.downloads.summary(),
             playlist_sync,
+            lyric_sync: state.lyric_sync.status(),
         }
     }
 }
@@ -915,6 +976,14 @@ mod tests {
             Arc::clone(&playback),
             false,
         );
+        let lyric_sync = LyricSyncManager::new(
+            cfg.clone(),
+            Arc::clone(&settings),
+            Arc::clone(&catalog),
+            Arc::clone(&drm),
+            Arc::clone(&streams),
+            downloads.index(),
+        );
         let libs = LibFetcher::new(cfg.lib64_dir.clone());
 
         let app = build_router(AppState {
@@ -928,6 +997,7 @@ mod tests {
             streams: Arc::clone(&streams),
             downloads,
             playlist_sync,
+            lyric_sync,
             clients: Arc::new(AtomicUsize::new(0)),
         });
 

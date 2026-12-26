@@ -14,6 +14,7 @@ mod ffmpeg;
 mod gapless;
 mod libs;
 mod loudness;
+mod lyric_sync;
 mod native_out;
 mod output;
 mod pcm;
@@ -42,6 +43,7 @@ use crate::config::EngineConfig;
 use crate::download::DownloadManager;
 use crate::drm::DrmManager;
 use crate::libs::LibFetcher;
+use crate::lyric_sync::LyricSyncManager;
 use crate::playback::PlaybackManager;
 use crate::playlist_sync::PlaylistSyncManager;
 use crate::server::{build_router, AppState};
@@ -137,6 +139,15 @@ async fn main() -> anyhow::Result<()> {
         true,
     );
 
+    let lyric_sync = LyricSyncManager::new(
+        cfg.clone(),
+        Arc::clone(&settings),
+        Arc::clone(&catalog),
+        Arc::clone(&drm),
+        Arc::clone(&streams),
+        downloads.index(),
+    );
+
     let state = AppState {
         config: cfg.clone(),
         settings,
@@ -148,6 +159,7 @@ async fn main() -> anyhow::Result<()> {
         streams: Arc::clone(&streams),
         downloads: Arc::clone(&downloads),
         playlist_sync,
+        lyric_sync: Arc::clone(&lyric_sync),
         clients: Arc::new(AtomicUsize::new(0)),
     };
 
@@ -161,6 +173,7 @@ async fn main() -> anyhow::Result<()> {
             let _ = tokio::signal::ctrl_c().await;
             info!("Shutting down Cider Lossless Engine...");
             downloads.cancel_all();
+            lyric_sync.cancel();
             playback.stop();
             streams.clear();
         })
