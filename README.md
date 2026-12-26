@@ -92,6 +92,8 @@ Some songs only have plain-text lyrics, or lyrics that are timed line by line. [
 - **In Cider's lyrics editor**, choose *Sync with Soloveyko* next to *Open a TTML file*. It times the words in the editor, or the song's Apple Music lyrics if the editor is empty, and opens the result there. Nothing is saved or submitted until you do it.
 - **For your downloads**, choose *Settings → Downloads → Sync downloads*. Every downloaded song that only has a `.txt` lyrics file gets an `.lrc` file. The `.txt` files and the lyrics inside the audio files stay as they are.
 
+If the lyrics have a time for each line, Soloveyko 0.7 or newer uses them to place the words more accurately.
+
 A song takes a few seconds on a recent GPU and longer on a CPU. Cider keeps using word-by-word lyrics from Apple Music or the community when a song has them. The results are yours only and are never uploaded or submitted for you. `.lrc` files only have line times, so songs that Apple Music timed line by line keep Apple's times in them.
 
 The engine looks for `soloveyko` or `soloveyko-cli` on its `PATH`, and in the default install folder on Windows. For an AppImage, set `SOLOVEYKO_BIN` to its path in the engine's environment (`systemctl --user edit cider-lossless-engine`).

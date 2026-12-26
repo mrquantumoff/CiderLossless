@@ -735,18 +735,32 @@ function lyricStore(): AnyRecord | null {
   return piniaStore("lyric-store");
 }
 
+function lrcTime(seconds: number): string {
+  const cs = Math.round(seconds * 100);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(Math.floor(cs / 6000))}:${pad(Math.floor(cs / 100) % 60)}.${pad(cs % 100)}`;
+}
+
 /** What Cider settled on for a song's lyrics, or null if it hasn't looked or found nothing. */
-export function ciderLyrics(songId: string): { wordTimed: boolean; preference: string; text: string } | null {
+export function ciderLyrics(songId: string): {
+  wordTimed: boolean;
+  preference: string;
+  text: string;
+  /** The lines with their times as LRC, if Cider has them. */
+  lrc: string | null;
+} | null {
   const decision = lyricStore()?.decisions?.[songId];
   if (!decision) return null;
-  const lines: AnyRecord[] = lyricStore()?.getLyrics?.(songId)?.lyrics ?? [];
+  const lines = ((lyricStore()?.getLyrics?.(songId)?.lyrics ?? []) as AnyRecord[])
+    .filter((l) => !l.isCredit && l.text)
+    .map((l) => ({ text: String(l.text).trim(), start: Number(l.start) }));
+  // LRC readers sort lines by their time, so times that are missing or out of order would jumble them.
+  const inOrder = lines.every((l, i) => l.start >= (lines[i - 1]?.start ?? 0));
   return {
     wordTimed: decision.timingType === "Word",
     preference: String(decision.pref),
-    text: lines
-      .filter((l) => !l.isCredit && l.text)
-      .map((l) => String(l.text).trim())
-      .join("\n"),
+    text: lines.map((l) => l.text).join("\n"),
+    lrc: decision.timingType !== "None" && inOrder ? lines.map((l) => `[${lrcTime(l.start)}]${l.text}`).join("\n") : null,
   };
 }
 

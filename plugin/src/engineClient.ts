@@ -56,6 +56,8 @@ export interface SyncLyricsPayload {
   storefront?: string;
   /** The lyrics Cider shows, used if Apple Music has none. */
   lyrics?: string;
+  /** The same lyrics as LRC, if Cider has a time for each line. */
+  lrc?: string;
 }
 
 export interface PickFolderResult {

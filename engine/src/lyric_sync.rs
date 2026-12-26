@@ -46,6 +46,34 @@ pub struct SyncSongRequest {
     pub storefront: Option<String>,
     /// The lyrics Cider shows, for songs whose lyrics Apple Music doesn't have.
     pub lyrics: Option<String>,
+    /// The same lyrics as LRC, if Cider has a time for each line.
+    #[serde(default)]
+    pub lrc: Option<String>,
+}
+
+/// Lyrics as Soloveyko gets them. It places words better when it knows when each line starts.
+#[derive(Debug, Clone, PartialEq)]
+enum LyricsInput {
+    Plain(String),
+    Lrc(String),
+}
+
+impl LyricsInput {
+    fn new(lyrics: &TrackLyrics) -> Option<Self> {
+        lyrics.to_line_times().map(Self::Lrc).or_else(|| Self::plain(lyrics.to_plain_text()))
+    }
+
+    fn plain(text: String) -> Option<Self> {
+        (!text.trim().is_empty()).then_some(Self::Plain(text))
+    }
+
+    /// The text, and the file extension that tells Soloveyko its format.
+    fn file(&self) -> (&str, &'static str) {
+        match self {
+            Self::Plain(text) => (text, "txt"),
+            Self::Lrc(text) => (text, "lrc"),
+        }
+    }
 }
 
 /// A draft in Cider's lyrics editor.
@@ -67,15 +95,15 @@ struct SyncJob {
     album: String,
     storefront: Option<String>,
     language: String,
-    text: String,
+    lyrics: LyricsInput,
     /// Apple timed the lines. An `.lrc` file only has line times, so Apple's stay in it.
-    has_line_times: bool,
+    keep_lrc: bool,
     /// Takes the TTML of a draft. Without it the result is kept as the song's lyrics.
     draft: Option<mpsc::UnboundedSender<Result<String, String>>>,
 }
 
 impl SyncJob {
-    fn new(song: SyncSongRequest, text: String, language: Option<String>) -> Self {
+    fn new(song: SyncSongRequest, lyrics: LyricsInput, language: Option<String>) -> Self {
         Self {
             track_id: song.track_id,
             title: song.title,
@@ -83,8 +111,8 @@ impl SyncJob {
             album: song.album,
             storefront: song.storefront,
             language: language.unwrap_or_else(|| UNKNOWN_LANGUAGE.into()),
-            text,
-            has_line_times: false,
+            lyrics,
+            keep_lrc: false,
             draft: None,
         }
     }
@@ -220,15 +248,18 @@ impl LyricSyncManager {
         if !is_catalog_id(&req.track_id) {
             return Err(LyricSyncError::InvalidTrack);
         }
-        let (text, language, has_line_times) = match self.apple_lyrics(&req).await {
-            Some(l) if l.word_synced => return Err(LyricSyncError::AlreadySynced),
-            Some(l) => (l.to_plain_text(), l.language, l.synced),
-            None => (req.lyrics.clone().unwrap_or_default(), None, false),
-        };
-        if text.trim().is_empty() {
-            return Err(LyricSyncError::NoLyrics);
+        let apple = self.apple_lyrics(&req).await;
+        if apple.as_ref().is_some_and(|l| l.word_synced) {
+            return Err(LyricSyncError::AlreadySynced);
         }
-        self.enqueue(vec![SyncJob { has_line_times, ..SyncJob::new(req, text, language) }], true);
+        let keep_lrc = apple.as_ref().is_some_and(|l| l.synced);
+        let ciders_lrc = req.lrc.clone().filter(|t| !keep_lrc && !t.trim().is_empty()).map(LyricsInput::Lrc);
+        let lyrics = ciders_lrc
+            .or_else(|| LyricsInput::new(apple.as_ref()?))
+            .or_else(|| LyricsInput::plain(req.lyrics.clone()?))
+            .ok_or(LyricSyncError::NoLyrics)?;
+        let language = apple.and_then(|l| l.language);
+        self.enqueue(vec![SyncJob { keep_lrc, ..SyncJob::new(req, lyrics, language) }], true);
         Ok(self.status())
     }
 
@@ -240,18 +271,17 @@ impl LyricSyncManager {
         if !is_catalog_id(&req.song.track_id) {
             return Err(LyricSyncError::InvalidTrack);
         }
-        let has_words = |text: &String| !text.trim().is_empty();
         // The editor calls every new draft English, so its language says nothing.
-        let written = parse_ttml(&req.ttml).map(|l| l.to_plain_text()).filter(has_words);
-        let (text, language) = match written {
-            Some(text) => (text, None),
+        let written = parse_ttml(&req.ttml).and_then(|l| LyricsInput::new(&l));
+        let (lyrics, language) = match written {
+            Some(lyrics) => (lyrics, None),
             None => {
-                let lyrics = self.apple_lyrics(&req.song).await.ok_or(LyricSyncError::NoLyrics)?;
-                (Some(lyrics.to_plain_text()).filter(has_words).ok_or(LyricSyncError::NoLyrics)?, lyrics.language)
+                let apple = self.apple_lyrics(&req.song).await.ok_or(LyricSyncError::NoLyrics)?;
+                (LyricsInput::new(&apple).ok_or(LyricSyncError::NoLyrics)?, apple.language)
             }
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
-        self.enqueue(vec![SyncJob { draft: Some(tx), ..SyncJob::new(req.song, text, language) }], true);
+        self.enqueue(vec![SyncJob { draft: Some(tx), ..SyncJob::new(req.song, lyrics, language) }], true);
         // The sender goes away without an answer when the queue is cancelled.
         let result = rx.recv().await.unwrap_or_else(|| Err("Lyrics sync was stopped".into()));
         result.map_err(LyricSyncError::Failed)
@@ -292,12 +322,11 @@ impl LyricSyncManager {
                     album: entry.album.unwrap_or_default(),
                     storefront: None,
                     language: UNKNOWN_LANGUAGE.into(),
-                    text,
-                    has_line_times: false,
+                    lyrics: LyricsInput::plain(text)?,
+                    keep_lrc: false,
                     draft: None,
                 })
             })
-            .filter(|job| !job.text.trim().is_empty())
             .collect();
         self.enqueue(jobs, false);
         Ok(self.status())
@@ -391,8 +420,9 @@ impl LyricSyncManager {
             self.set_current(run, job, "preparing", 0.0);
             match self.streams.lossless_file(&job.track_id, job.storefront.as_deref()).await {
                 Ok(audio) => {
-                    let lyrics = dir.0.join(format!("{}.txt", job.key()));
-                    std::fs::write(&lyrics, &job.text)?;
+                    let (text, extension) = job.lyrics.file();
+                    let lyrics = dir.0.join(format!("{}.{extension}", job.key()));
+                    std::fs::write(&lyrics, text)?;
                     manifest.push(ManifestItem {
                         audio,
                         lyrics,
@@ -494,7 +524,7 @@ impl LyricSyncManager {
         std::fs::create_dir_all(path.parent().expect("lyrics directory"))?;
         write_atomic(&path.with_extension("ttml.part"), &path, ttml.as_bytes())?;
 
-        if job.has_line_times || !self.settings.get().download_lyrics {
+        if job.keep_lrc || !self.settings.get().download_lyrics {
             return Ok(());
         }
         if let Some((_, entry)) = self.index.get(&job.track_id) {
@@ -655,7 +685,7 @@ for id in $(grep -o '"output":"[^"]*"' "$5" | sed 's/.*\/\([^/]*\)\.ttml"/\1/');
     2) echo "{\"event\":\"song-finished\",\"index\":$i,\"result\":{\"status\":\"failed\",\"error\":\"no vocals\"}}" ;;
     4) echo "error: out of memory" >&2; exit 1 ;;
     5|7-draft) exec sleep 60 ;;
-    *) [ "$id" = 3 ] || echo "<tt><body><div><p begin=\"1.5\" end=\"2\"><span begin=\"1.5\" end=\"2\">$(cat "$dir/$id.txt")</span></p></div></body></tt>" > "$dir/$id.ttml"
+    *) [ "$id" = 3 ] || echo "<tt><body><div><p begin=\"1.5\" end=\"2\"><span begin=\"1.5\" end=\"2\">$(cat "$dir/$id".[tl][xr][tc])</span></p></div></body></tt>" > "$dir/$id.ttml"
        echo "{\"event\":\"song-finished\",\"index\":$i,\"result\":{\"status\":\"synced\"}}" ;;
   esac
   i=$((i+1))
@@ -771,6 +801,7 @@ done
                 album: String::new(),
                 storefront: None,
                 lyrics: None,
+                lrc: None,
             },
             ttml: "<tt><body><div><p>my own words</p></div></body></tt>".into(),
         };
@@ -778,6 +809,10 @@ done
         assert!(!mgr.saved_ttml("1").unwrap().contains("my own words"));
         assert_eq!(std::fs::read_to_string(good.with_extension("lrc")).unwrap(), lrc);
         assert_eq!(mgr.status().last_synced, None);
+        // Its line times go along.
+        let mut timed = draft("1");
+        timed.ttml = timed.ttml.replace("<p>", r#"<p begin="1.5" end="2">"#);
+        assert!(mgr.sync_draft(timed).await.unwrap().contains("[00:01.50]my own words"));
         assert!(matches!(mgr.sync_draft(draft("i.1")).await, Err(LyricSyncError::InvalidTrack)));
 
         // Stopping the queue answers the editor too.

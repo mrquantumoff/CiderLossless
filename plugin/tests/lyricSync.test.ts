@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { nextTick } from "vue";
+import { ciderLyrics } from "../src/cider";
 import type { EngineClient } from "../src/engineClient";
 import { LyricSync, parseTimedLyrics } from "../src/lyricSync";
 import { emptyLyricSyncStatus, losslessState } from "../src/state";
@@ -106,4 +107,16 @@ it("shows a song's lyrics when Soloveyko finishes it", async () => {
   await nextTick();
   await settle();
   expect(store.decisions["1"].timingType).toBe("Word");
+});
+
+it("reads line times from Cider as LRC, unless that would jumble the lines", () => {
+  const read = (timingType: string, starts: (number | undefined)[]) => {
+    const lines = starts.map((start, i) => ({ text: `line ${i + 1}`, start }));
+    store.addLyrics({ ...lyrics("2", timingType), lyrics: lines }, { pref: "auto", pick: true });
+    return ciderLyrics("2")!;
+  };
+  expect(read("Line", [1.5, 65.999])).toMatchObject({ text: "line 1\nline 2", lrc: "[00:01.50]line 1\n[01:06.00]line 2" });
+  expect(read("Line", [9, 3]).lrc).toBeNull();
+  expect(read("Line", [1, undefined]).lrc).toBeNull();
+  expect(read("None", [0, 0]).lrc).toBeNull();
 });

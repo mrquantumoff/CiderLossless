@@ -60,6 +60,13 @@ impl TrackLyrics {
         out
     }
 
+    /// The lines as LRC without any tags, or `None` when that would lose lines or change their order:
+    /// readers skip lines without a time and sort the others by it.
+    pub fn to_line_times(&self) -> Option<String> {
+        let begins: Vec<u64> = self.lines.iter().map(|l| l.begin_ms).collect::<Option<_>>()?;
+        (self.synced && begins.is_sorted()).then(|| self.to_lrc("", "", "", 0))
+    }
+
     pub fn to_plain_text(&self) -> String {
         let mut out = String::new();
         for (i, line) in self.lines.iter().enumerate() {
@@ -396,6 +403,10 @@ mod tests {
         let line_synced = r#"<tt><body><div><p begin="1.250" end="4.0">First line</p><p begin="01:05.090" end="01:08.0">Second line</p></div></body></tt>"#;
         let parsed = parse_ttml(line_synced).unwrap();
         assert!(parsed.synced && !parsed.word_synced);
+        assert_eq!(parsed.to_line_times().unwrap(), "[00:01.25]First line\n[01:05.09]Second line\n");
+        for incomplete in [line_synced.replace("begin=\"1.250\"", ""), line_synced.replace("1.250", "2:00")] {
+            assert_eq!(parse_ttml(&incomplete).unwrap().to_line_times(), None);
+        }
         let lrc = parsed.to_lrc("T", "A", "B", 70_000);
         assert!(lrc.contains("[00:01.25]First line\n"));
         assert!(lrc.contains("[01:05.09]Second line\n"));

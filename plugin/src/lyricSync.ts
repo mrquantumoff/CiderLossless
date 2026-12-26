@@ -139,6 +139,7 @@ export async function syncCurrentLyrics(): Promise<void> {
     album: track.album,
     storefront: ciderStorefront() ?? undefined,
     lyrics: shown?.text || undefined,
+    lrc: shown?.lrc || undefined,
   });
 }
 
