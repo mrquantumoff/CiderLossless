@@ -10,6 +10,7 @@ import {
   LibraryPlaylistInfo,
   OutputDevices,
   LibsFetchStatus,
+  LyricSyncStatus,
   losslessState,
   PlaybackSnapshot,
   PlaylistSyncStatus,
@@ -47,6 +48,16 @@ export interface EnqueueTrackPayload {
   album?: string;
 }
 
+export interface SyncLyricsPayload {
+  track_id: string;
+  title: string;
+  artist: string;
+  album: string;
+  storefront?: string;
+  /** The untimed lyrics Cider shows, used if Apple Music has none. */
+  lyrics?: string;
+}
+
 export interface PickFolderResult {
   cancelled: boolean;
   path: string | null;
@@ -70,6 +81,7 @@ interface StateEvent {
   libs_fetch?: LibsFetchStatus;
   downloads?: DownloadSummary;
   playlist_sync?: PlaylistSyncStatus;
+  lyric_sync?: LyricSyncStatus;
 }
 
 export class EngineClient {
@@ -117,6 +129,7 @@ export class EngineClient {
       if (data.libs_fetch) losslessState.libsFetch = data.libs_fetch;
       if (data.downloads) losslessState.downloads = data.downloads;
       if (data.playlist_sync) losslessState.playlistSync = data.playlist_sync;
+      if (data.lyric_sync) losslessState.lyricSync = data.lyric_sync;
       this.onStateUpdate?.();
     });
 
@@ -393,6 +406,28 @@ export class EngineClient {
     );
     losslessState.downloads = summary;
     return summary;
+  }
+
+  async syncLyrics(payload: SyncLyricsPayload): Promise<void> {
+    losslessState.lyricSync = await this.post<LyricSyncStatus>("/api/v1/lyrics/sync", payload);
+  }
+
+  async syncDownloadedLyrics(): Promise<void> {
+    losslessState.lyricSync = await this.post<LyricSyncStatus>("/api/v1/lyrics/downloads/sync");
+  }
+
+  async cancelLyricSync(): Promise<void> {
+    losslessState.lyricSync = await this.post<LyricSyncStatus>("/api/v1/lyrics/cancel");
+  }
+
+  /** How many downloaded songs only have untimed lyrics. */
+  async unsyncedDownloads(): Promise<number> {
+    return (await this.request<{ unsynced: number }>("/api/v1/lyrics/downloads")).unsynced;
+  }
+
+  /** The TTML Soloveyko made for a song, if it has. */
+  async syncedLyrics(songId: string): Promise<string | null> {
+    return (await this.request<{ ttml: string | null }>(`/api/v1/lyrics/song/${encodeURIComponent(songId)}`)).ttml;
   }
 
   async pickDownloadFolder(): Promise<PickFolderResult> {

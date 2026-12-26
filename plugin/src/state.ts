@@ -97,6 +97,8 @@ export interface EngineSettings {
   /** Reported by the engine: it can download FFmpeg itself (Windows). */
   ffmpeg_downloadable?: boolean;
   ffmpeg_fetch?: LibsFetchStatus;
+  /** Reported by the engine: Soloveyko is installed. */
+  soloveyko_available?: boolean;
 }
 
 export const MAX_PARALLEL_DOWNLOADS = 8;
@@ -226,6 +228,26 @@ export const emptyDownloadSummary: DownloadSummary = {
   active_items: [],
   max_parallel: 1,
   groups: [],
+  failures: [],
+};
+
+/** What Soloveyko is doing, counted since its queue was last empty. */
+export interface LyricSyncStatus {
+  current: { track_id: string; title: string; stage: string; progress: number } | null;
+  /** Songs still to do, including the current one. */
+  remaining: number;
+  synced: number;
+  failed: number;
+  last_synced: string | null;
+  failures: FailureNote[];
+}
+
+export const emptyLyricSyncStatus: LyricSyncStatus = {
+  current: null,
+  remaining: 0,
+  synced: 0,
+  failed: 0,
+  last_synced: null,
   failures: [],
 };
 
@@ -370,6 +392,7 @@ export const losslessState = reactive({
   playback: null as PlaybackSnapshot | null,
   downloads: { ...emptyDownloadSummary } as DownloadSummary,
   playlistSync: { ...emptyPlaylistSyncStatus } as PlaylistSyncStatus,
+  lyricSync: { ...emptyLyricSyncStatus } as LyricSyncStatus,
   routing: { route: "cider", reason: "Idle" } as RoutingDecision,
   webAudio: { ...emptyWebAudioState } as WebAudioState,
   quality: { ...emptyQuality } as DisplayQuality,

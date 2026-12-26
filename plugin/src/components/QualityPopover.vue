@@ -4,7 +4,11 @@ import { closeModalOf } from "../modal";
 import { getPluginRuntime } from "../runtime";
 import { useTrackDetails } from "../trackDetails";
 
-const { state, q, rows, bitPerfect, canDownloadSong, downloadSong, dlBusy, dlStatus, dlError } = useTrackDetails();
+const {
+  state, q, rows, bitPerfect,
+  canDownloadSong, downloadSong, dlBusy, dlStatus, dlError,
+  canSyncLyrics, syncLyrics, lyricStatus,
+} = useTrackDetails();
 
 const root = ref<HTMLElement | null>(null);
 const inModal = ref(false);
@@ -59,10 +63,19 @@ function openDownloads() {
       <p v-if="state.update" class="st-foot clq-update">Cider Lossless {{ state.update.version }} is available.</p>
       <p v-if="dlError" class="st-foot cl-error">{{ dlError }}</p>
       <p v-else-if="dlStatus" class="st-foot">{{ dlStatus }}</p>
+      <p v-if="lyricStatus" class="st-foot">{{ lyricStatus }}</p>
 
       <div class="clq-actions">
         <button class="cl-btn" :disabled="!canDownloadSong || dlBusy" @click="downloadSong">
           {{ dlBusy ? "Queueing…" : "Download Song" }}
+        </button>
+        <button
+          v-if="canSyncLyrics"
+          class="cl-btn"
+          title="Time this song's lyrics to its vocals with Soloveyko"
+          @click="syncLyrics"
+        >
+          Sync Lyrics
         </button>
         <button class="cl-btn" @click="openDownloads">Downloads…</button>
         <button class="cl-btn" @click="openSettings">Settings…</button>

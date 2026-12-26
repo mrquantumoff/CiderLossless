@@ -16,6 +16,7 @@ import {
 import { applyPluginSettings, getPluginRuntime, usePluginConfig } from "../runtime";
 import { ciderAudioFeatures, ciderOutput, ciderNormalization, ciderStorefront, openExternal } from "../cider";
 import { downloadEntireLibrary } from "../downloadActions";
+import { lyricSyncText } from "../lyricSync";
 import { EngineError } from "../engineClient";
 import { diagnosticsReport } from "../diagnostics";
 import { checkForUpdate, INSTALL_COMMAND, IS_WINDOWS } from "../updates";
@@ -240,6 +241,31 @@ const clearCache = () =>
     cache.value = (await engine()?.clearCache()) ?? null;
   }, "Cache cleared.");
 
+const unsyncedDownloads = ref(0);
+async function refreshUnsynced() {
+  unsyncedDownloads.value = (await engine()?.unsyncedDownloads().catch(() => 0)) ?? 0;
+}
+watch(() => [state.connected, state.lyricSync.remaining], refreshUnsynced);
+const syncingLyrics = computed(() => state.lyricSync.remaining > 0);
+const lyricSyncDesc = computed(() => {
+  if (!state.engineSettings?.soloveyko_available) {
+    return "Install Soloveyko to time lyrics that Apple Music only has as plain text. It listens to the song on this computer.";
+  }
+  const n = unsyncedDownloads.value;
+  return [
+    lyricSyncText(),
+    syncingLyrics.value
+      ? null
+      : n
+        ? `${n} downloaded ${n === 1 ? "song has" : "songs have"} only plain-text lyrics. Soloveyko can time them to the vocals and save .lrc files.`
+        : "Every downloaded song that has lyrics has synced ones. For other songs, play one and choose Sync lyrics in the volume menu's Lossless page.",
+  ]
+    .filter(Boolean)
+    .join(" ");
+});
+const syncDownloadedLyrics = () => run(async () => engine()?.syncDownloadedLyrics());
+const cancelLyricSync = () => run(async () => engine()?.cancelLyricSync());
+
 const downloadDirDirty = computed(
   () =>
     !!state.engineSettings &&
@@ -340,6 +366,7 @@ onMounted(() => {
   inModal.value = !!root.value?.closest("dialog");
   engine()?.refreshInfo().catch(() => {});
   refreshCache();
+  refreshUnsynced();
   if (cfg.checkForUpdates) checkForUpdate();
   loadOutputDevices();
   // Cider's own output setting can change while this panel is open.
@@ -707,6 +734,24 @@ onMounted(() => {
             :disabled="!state.engineSettings || busy"
             @update:model-value="setDownloadSetting({ download_lyrics: $event })"
           />
+        </div>
+        <div class="st-tile">
+          <div class="st-text">
+            <div class="st-title">Sync lyrics with Soloveyko</div>
+            <div class="st-desc">{{ lyricSyncDesc }}</div>
+          </div>
+          <button
+            v-if="!state.engineSettings?.soloveyko_available"
+            class="cl-btn"
+            :disabled="!state.engineSettings"
+            @click="openExternal('https://github.com/mrquantumoff/soloveyko')"
+          >
+            Get Soloveyko
+          </button>
+          <button v-else-if="syncingLyrics" class="cl-btn" :disabled="busy" @click="cancelLyricSync">Stop</button>
+          <button v-else class="cl-btn" :disabled="busy || !unsyncedDownloads" @click="syncDownloadedLyrics">
+            Sync downloads
+          </button>
         </div>
         <div class="st-tile">
           <div class="st-text">

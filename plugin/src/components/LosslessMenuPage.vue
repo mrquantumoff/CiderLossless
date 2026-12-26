@@ -8,7 +8,11 @@ import { useTrackDetails } from "../trackDetails";
 defineProps<{ scope: Record<string, string> }>();
 const emit = defineEmits<{ back: []; leave: [] }>();
 
-const { state, q, rows, bitPerfect, canDownloadSong, downloadSong, dlBusy, dlStatus, dlError } = useTrackDetails();
+const {
+  state, q, rows, bitPerfect,
+  canDownloadSong, downloadSong, dlBusy, dlStatus, dlError,
+  canSyncLyrics, syncLyrics, lyricStatus,
+} = useTrackDetails();
 const mode = computed(() => usePluginConfig().audioPipeline ?? "auto");
 
 const notice = computed(() => {
@@ -77,9 +81,20 @@ function openSettings() {
   <div class="qm-sep"></div>
   <div v-if="state.update" class="qm-note clossless-qm-note">Cider Lossless {{ state.update.version }} is available.</div>
   <div v-if="dlError || dlStatus" class="qm-note clossless-qm-note">{{ dlError || dlStatus }}</div>
+  <div v-if="lyricStatus" class="qm-note clossless-qm-note">{{ lyricStatus }}</div>
   <div class="vqm-actions" v-bind="scope">
     <button type="button" class="vqm-pill" v-bind="scope" :disabled="!canDownloadSong || dlBusy" @click="downloadSong">
       {{ dlBusy ? "Queueing…" : "Download" }}
+    </button>
+    <button
+      v-if="canSyncLyrics"
+      type="button"
+      class="vqm-pill"
+      v-bind="scope"
+      title="Time this song's lyrics to its vocals with Soloveyko"
+      @click="syncLyrics"
+    >
+      Sync lyrics
     </button>
     <button type="button" class="vqm-pill" v-bind="scope" @click="openDownloads">Downloads…</button>
     <button type="button" class="vqm-pill" v-bind="scope" @click="openSettings">Settings…</button>

@@ -1,6 +1,7 @@
 import { computed, ref } from "vue";
 import { currentTrackInfo } from "./cider";
 import { downloadCurrentTrack } from "./downloadActions";
+import { lyricSyncText, syncCurrentLyrics } from "./lyricSync";
 import { formatBitrate, formatSampleRate, losslessState } from "./state";
 
 /** What the volume menu's Lossless page and the details dialog show about the current track. */
@@ -108,5 +109,18 @@ export function useTrackDetails() {
     }
   }
 
-  return { state, q, rows, bitPerfect, canDownloadSong, downloadSong, dlBusy, dlStatus, dlError };
+  const lyricError = ref("");
+  const canSyncLyrics = computed(() => canDownloadSong.value && state.engineSettings?.soloveyko_available === true);
+  const lyricStatus = computed(() => lyricError.value || lyricSyncText());
+
+  async function syncLyrics() {
+    lyricError.value = "";
+    try {
+      await syncCurrentLyrics();
+    } catch (e: any) {
+      lyricError.value = e?.message ?? String(e);
+    }
+  }
+
+  return { state, q, rows, bitPerfect, canDownloadSong, downloadSong, dlBusy, dlStatus, dlError, canSyncLyrics, syncLyrics, lyricStatus };
 }

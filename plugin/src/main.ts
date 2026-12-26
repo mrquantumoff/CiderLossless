@@ -16,6 +16,7 @@ import SettingsPanel from "./components/SettingsPanel.vue";
 import { downloadContextItem } from "./downloadActions";
 import { EngineClient } from "./engineClient";
 import { DownloadsDock } from "./downloadsDock";
+import { LyricSync } from "./lyricSync";
 import { PageDownloads } from "./pageDownloads";
 import { PlaybackBridge } from "./playbackBridge";
 import { QualityBadge } from "./qualityBadge";
@@ -82,6 +83,7 @@ const { plugin, setupConfig, customElementName } = definePluginContext({
     audioMenu.start();
     new PageDownloads().start();
     new DownloadsDock().start();
+    new LyricSync(engine).start();
     startUpdateChecks(() => cfg.value.checkForUpdates);
   },
 });
