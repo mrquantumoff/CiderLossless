@@ -230,8 +230,15 @@ export class EngineClient {
     return this.post<CacheUsage>("/api/v1/cache/clear");
   }
 
-  async playTrack(payload: PlayTrackPayload): Promise<void> {
-    losslessState.playback = await this.post<PlaybackSnapshot>("/api/v1/playback/play", payload);
+  async playTrack(payload: PlayTrackPayload): Promise<PlaybackSnapshot> {
+    const snapshot = await this.post<PlaybackSnapshot>("/api/v1/playback/play", payload);
+    losslessState.playback = snapshot;
+    return snapshot;
+  }
+
+  /** Has the engine prepare `track` and join it to the current one without a gap; null for none. */
+  async setNextTrack(track: PlayTrackPayload | null): Promise<void> {
+    await this.request("/api/v1/playback/next", { method: "PUT", body: JSON.stringify({ track }) });
   }
 
   async prepareStream(payload: PrepareStreamPayload): Promise<PreparedStreamInfo> {

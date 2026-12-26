@@ -4,6 +4,7 @@ import {
   appleMusicStore,
   ciderAudioElement,
   ciderAudioFeatures,
+  ciderNextTrackCandidate,
   ciderNormalization,
   ciderOutputGain,
   isCiderAtmosEnabled,
@@ -52,6 +53,10 @@ const USER_SEEK_WINDOW_MS = 3000;
 const PENDING_START_MS = 4000;
 /** How far behind the ended engine Cider must be to count as playing the song again. */
 const REPLAY_BEHIND_MS = 3000;
+/** Skipping through songs shouldn't download the one after each, so wait this long into a song. */
+const QUEUE_NEXT_DELAY_MS = 2000;
+/** How long Cider must sit paused and ready before an engine that plays on is paused too. */
+const MISSED_PAUSE_MS = 1000;
 const NATIVE_RATE = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "playbackRate")!;
 
 /**
@@ -104,6 +109,11 @@ export class PlaybackBridge {
   private currentId: string | null = null;
   private engineWasReady = false;
   private replaying = false;
+  private trackStartedAt = 0;
+  private pausedSince = 0;
+  /** `current>next` as last seen in Cider's queue, and as last sent to the engine. */
+  private seenNext = "";
+  private sentNext = "";
   private readonly webAudio: WebAudioBridge;
 
   private readonly onPlay = () => this.ciderTransport("play");
@@ -186,6 +196,8 @@ export class PlaybackBridge {
         this.muteCider();
         this.syncAudioLevel();
         this.syncClock();
+        this.followMissedPause();
+        this.queueNext();
       }
     }
     if (engineReady && !this.engineWasReady) losslessState.lastBridgeError = null;
@@ -199,6 +211,8 @@ export class PlaybackBridge {
     const prevWebAudio = this.useWebAudio;
     const wasLossless = this.routeLossless;
     this.currentId = id;
+    this.trackStartedAt = Date.now();
+    this.sentNext = "";
     // A different song than before: Cider's clock may still hold the previous song's position
     // for a moment, so never take the start position from it.
     const newSong = prevId !== null && prevId !== id;
@@ -289,7 +303,7 @@ export class PlaybackBridge {
       await this.syncAudioLevel();
       if (gen !== this.routeGen) return;
       this.pendingStart = directStartMs > 0 ? { ms: directStartMs, until: Infinity } : null;
-      await this.engine.playTrack({
+      const started = await this.engine.playTrack({
         track_id: id,
         storefront: ciderStorefront() ?? undefined,
         start_ms: directStartMs,
@@ -299,7 +313,8 @@ export class PlaybackBridge {
         return;
       }
       if (this.pendingStart) this.pendingStart.until = Date.now() + PENDING_START_MS;
-      if (!isCiderPlaying()) await this.engine.pause();
+      // Cider may still be loading a song the engine has already flowed into; that isn't a pause.
+      if (!started.continued && !isCiderPlaying()) await this.engine.pause();
       losslessState.lastBridgeError = null;
     } catch (err: any) {
       if (gen !== this.routeGen) return;
@@ -309,6 +324,27 @@ export class PlaybackBridge {
       losslessState.routing = { route: "cider", reason: `Engine error: ${losslessState.lastBridgeError}` };
       this.useCider();
     }
+  }
+
+  /** Tells the engine which song follows, so it can join it to the current one without a gap. */
+  private queueNext() {
+    const pb = losslessState.playback;
+    if (!pb || pb.track_id !== this.currentId || !["playing", "paused"].includes(pb.state)) return;
+    if (Date.now() - this.trackStartedAt < QUEUE_NEXT_DELAY_MS) return;
+    const item = ciderNextTrackCandidate()?.item;
+    const id = catalogId(item);
+    // Repeat One restarts the song through Cider; see ciderIsReplaying.
+    const next = id !== this.currentId && decidePlaybackRoute(item, this.getSettings().atmosMode).route === "lossless" ? id : null;
+    const key = `${this.currentId}>${next}`;
+    // Cider's queue passes through half-updated states; act on what holds for two ticks.
+    const settled = key === this.seenNext;
+    this.seenNext = key;
+    if (!settled || key === this.sentNext) return;
+    this.sentNext = key;
+    if ((pb.next_track_id ?? null) === next) return;
+    this.engine
+      .setNextTrack(next ? { track_id: next, storefront: ciderStorefront() ?? undefined } : null)
+      .catch((e) => console.warn("[CiderLossless] could not queue the next song; it will start with a gap", e));
   }
 
   private useCider() {
@@ -481,9 +517,34 @@ export class PlaybackBridge {
     if (kind === "play") {
       this.muteCider();
       this.engine.resume().catch(() => {});
-    } else {
+    } else if (!this.isSongChangePause()) {
       this.engine.pause().catch(() => {});
     }
+  }
+
+  /**
+   * Cider's element also pauses when its song ends, or when Cider switches to another element
+   * for the next song. The engine plays on through both.
+   */
+  private isSongChangePause(): boolean {
+    return this.boundEl?.ended === true || this.boundEl !== ciderAudioElement();
+  }
+
+  /**
+   * Pauses the engine if Cider was paused without a pause event reaching us: while its element
+   * for the next song was still loading, there was nothing playing to pause.
+   */
+  private followMissedPause() {
+    const el = ciderAudioElement();
+    const paused = !!el && el.paused && !el.ended && el.readyState >= 3 && !isCiderPlaying();
+    if (!paused || losslessState.playback?.state !== "playing") {
+      this.pausedSince = 0;
+      return;
+    }
+    this.pausedSince ||= Date.now();
+    if (Date.now() - this.pausedSince < MISSED_PAUSE_MS) return;
+    this.pausedSince = 0;
+    this.engine.pause().catch(() => {});
   }
 
   private ciderSeeked() {

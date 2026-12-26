@@ -262,6 +262,10 @@ export interface PlaybackSnapshot {
   normalization: { enabled: boolean; target_lufs: number; gain_db: number | null };
   output?: OutputInfo | null;
   sampled_at_ms: number;
+  /** The track that will follow without a gap, once the engine has it ready. */
+  next_track_id?: string | null;
+  /** In a play reply: the engine had already joined the track to the last one and kept playing. */
+  continued?: boolean;
   /** Exclusive output was asked for, but another app holds the device exclusively. */
   output_busy?: boolean;
 }
