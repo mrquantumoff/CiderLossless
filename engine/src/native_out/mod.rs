@@ -734,6 +734,39 @@ mod tests {
     }
 
     #[test]
+    fn queued_track_reaches_the_device_without_a_gap() {
+        use crate::gapless::QueuedTrack;
+        use crate::pcm::Media;
+        let dir = std::env::temp_dir().join(format!("cider-lossless-native-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let track = |first: i32| {
+            let path = dir.join(format!("{first}.wav"));
+            let spec = hound::WavSpec { channels: 2, sample_rate: 44100, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+            let mut w = hound::WavWriter::create(&path, spec).unwrap();
+            (first..first + 10_000).for_each(|s| w.write_sample(s).unwrap());
+            w.finalize().unwrap();
+            Arc::new(QueuedTrack::open(first.to_string(), Media::File { path, bit_depth: 16 }, Default::default()).unwrap())
+        };
+        let queue = PcmQueue::new(track(1), 16);
+        queue.set_next(Some(track(10_001)));
+        let shared = Shared::new(44100, 2, 16);
+        let worker = {
+            let (shared, reader) = (Arc::clone(&shared), queue.reader());
+            std::thread::spawn(move || decode_loop(reader, &shared, &(Mutex::new(None), Condvar::new()), 0))
+        };
+        while shared.eof.load(Ordering::Acquire) == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut out = Vec::new();
+        shared.pull(10_000, &mut out);
+        assert_eq!(out, (1..20_001).collect::<Vec<i32>>());
+        assert!(shared.ended());
+        shared.stop();
+        worker.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn ring_tracks_position_and_silence() {
         let shared = Shared::new(44100, 2, 16);
         let epoch = shared.epoch();
