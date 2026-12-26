@@ -135,6 +135,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/downloads/sync/playlists/{id}", delete(handle_sync_remove_playlist))
         .route("/api/v1/downloads/sync/now", post(handle_sync_now))
         .route("/api/v1/downloads/sync/library-playlists", get(handle_sync_library_playlists))
+        .route("/api/v1/diagnostics", get(handle_diagnostics))
         .route("/api/v1/output/devices", get(handle_output_devices))
         .route("/api/v1/events", get(handle_events))
         .layer(cors)
@@ -721,6 +722,18 @@ async fn handle_sync_library_playlists(State(state): State<AppState>) -> Respons
     match state.playlist_sync.list_library_playlists().await {
         Ok(playlists) => Json(playlists).into_response(),
         Err(err) => download_err_response(err),
+    }
+}
+
+#[derive(Serialize)]
+struct DiagnosticsResp {
+    report: String,
+}
+
+async fn handle_diagnostics(State(state): State<AppState>) -> Response {
+    match tokio::task::spawn_blocking(move || crate::diagnostics::report(&state)).await {
+        Ok(report) => Json(DiagnosticsResp { report }).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 

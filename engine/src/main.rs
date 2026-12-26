@@ -6,6 +6,7 @@ mod apple;
 mod cache;
 mod clock;
 mod config;
+mod diagnostics;
 mod download;
 mod download_index;
 mod drm;
@@ -35,7 +36,6 @@ use std::sync::Arc;
 
 use clap::Parser;
 use tracing::{info, warn};
-use tracing_subscriber::EnvFilter;
 
 use crate::apple::catalog::CatalogClient;
 use crate::config::EngineConfig;
@@ -81,12 +81,7 @@ struct Cli {
 async fn main() -> anyhow::Result<()> {
     #[cfg(windows)]
     let _ = winlog::redirect_output(&winlog::log_path());
-    tracing_subscriber::fmt()
-        .with_ansi(cfg!(not(windows)))
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,cider_lossless_engine=debug")),
-        )
-        .init();
+    diagnostics::init_logging();
 
     let cli = Cli::parse();
     let cfg = EngineConfig::resolve(cli.bind, cli.port, cli.linker_dir, cli.lib64_dir);

@@ -17,6 +17,7 @@ import { applyPluginSettings, getPluginRuntime, usePluginConfig } from "../runti
 import { ciderAudioFeatures, ciderOutput, ciderNormalization, ciderStorefront, openExternal } from "../cider";
 import { downloadEntireLibrary } from "../downloadActions";
 import { EngineError } from "../engineClient";
+import { diagnosticsReport } from "../diagnostics";
 import { checkForUpdate, INSTALL_COMMAND, IS_WINDOWS } from "../updates";
 
 const cfg = usePluginConfig();
@@ -296,6 +297,14 @@ watch(
   },
   { immediate: true }
 );
+
+const copiedReport = ref(false);
+const copyReport = () =>
+  run(async () => {
+    await navigator.clipboard.writeText(await diagnosticsReport(engine(), cfg));
+    copiedReport.value = true;
+    setTimeout(() => (copiedReport.value = false), 1500);
+  });
 
 async function copyInstallCommand() {
   await navigator.clipboard.writeText(INSTALL_COMMAND);
@@ -774,6 +783,16 @@ onMounted(() => {
           <div class="st-text"><div class="st-title">Engine address</div></div>
           <input v-model.lazy="cfg.engineUrl" class="cl-input" type="url" spellcheck="false" />
         </label>
+        <div class="st-tile">
+          <div class="st-text">
+            <div class="st-title">Diagnostics</div>
+            <div class="st-desc">
+              Copies versions, settings, audio devices and recent log lines to paste into a bug report. Your Apple ID and sign-in
+              tokens are left out; the IDs of recently played songs are included.
+            </div>
+          </div>
+          <button class="cl-btn" :disabled="busy" @click="copyReport">{{ copiedReport ? "Copied" : "Copy" }}</button>
+        </div>
         <div class="st-tile">
           <div class="st-text">
             <div class="st-title">Update notifications</div>

@@ -218,6 +218,11 @@ export class EngineClient {
     return s;
   }
 
+  /** The engine's own part of a bug report, with account details already removed. */
+  async diagnostics(): Promise<string> {
+    return (await this.request<{ report: string }>("/api/v1/diagnostics")).report;
+  }
+
   outputDevices(): Promise<OutputDevices> {
     return this.request<OutputDevices>("/api/v1/output/devices");
   }

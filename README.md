@@ -83,6 +83,10 @@ The quality badge shows Bit-perfect while Cider's volume is at 100% and Sound Ch
 
 `scripts/build-windows.sh` cross-builds the installer on Linux.
 
+## Reporting a problem
+
+Open **Cider Lossless…** and choose *Advanced → Diagnostics → Copy*, then paste the report into your issue. It has versions, settings, audio devices and recent log lines. Your Apple ID, home folder name and sign-in tokens are removed.
+
 ## Build from source
 
 ```sh
