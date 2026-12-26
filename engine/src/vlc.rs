@@ -83,13 +83,13 @@ struct LibVlcAudioOutputDevice {
 #[derive(Debug, Error)]
 pub enum VlcError {
     #[error("libvlc_new failed — ensure libvlc is installed")]
-    InitFailed,
+    Init,
     #[error("libvlc_media_player_new failed")]
-    PlayerFailed,
+    Player,
     #[error("libvlc_media_new_callbacks failed")]
-    MediaFailed,
+    Media,
     #[error("libvlc_media_player_play failed (code={0})")]
-    PlayFailed(i32),
+    Play(i32),
 }
 
 /// How far libVLC reads ahead of its decoder.
@@ -175,7 +175,7 @@ impl VlcPlayer {
 
         let inst = unsafe { libvlc_new(argv.len() as c_int, argv.as_ptr()) };
         if inst.is_null() {
-            return Err(VlcError::InitFailed);
+            return Err(VlcError::Init);
         }
 
         let name = CString::new("Cider Lossless").unwrap();
@@ -191,7 +191,7 @@ impl VlcPlayer {
         let mp = unsafe { libvlc_media_player_new(inst) };
         if mp.is_null() {
             unsafe { libvlc_release(inst) };
-            return Err(VlcError::PlayerFailed);
+            return Err(VlcError::Player);
         }
 
         Ok(Self { inner: Mutex::new(VlcInner { inst, mp, current_cb: None, volume: 100, muted: false }) })
@@ -216,7 +216,7 @@ impl VlcPlayer {
             )
         };
         if media.is_null() {
-            return Err(VlcError::MediaFailed);
+            return Err(VlcError::Media);
         }
         let format = queue.format();
         for option in [
@@ -244,7 +244,7 @@ impl VlcPlayer {
         let ret = unsafe { libvlc_media_player_play(inner.mp) };
         if ret != 0 {
             Self::detach_locked(&mut inner);
-            return Err(VlcError::PlayFailed(ret));
+            return Err(VlcError::Play(ret));
         }
 
         if start_ms > 0 {

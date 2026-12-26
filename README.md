@@ -95,7 +95,7 @@ make run             # start the engine on http://127.0.0.1:10769
 
 Copy `plugin/dist/plugin.js` and `plugin/dist/plugin.yml` into `~/.config/cider/plugins/dev.ciderlossless.plugin/` (Cider 4.1; `~/.config/sh.cider.genten/plugins/` on Cider 4.0) and restart Cider.
 
-`make test` runs the engine tests. Pushing a `v*` tag builds and publishes a GitHub release.
+`make test` runs the engine and plugin tests. CI also checks formatting (`cargo fmt`) and lints (`cargo clippy`) for Linux and Windows. Pushing a `v*` tag runs all of these, then builds and publishes a GitHub release.
 
 ## Files
 

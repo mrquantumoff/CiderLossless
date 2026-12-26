@@ -578,6 +578,7 @@ impl PlaylistSyncManager {
     /// 1) all synced playlists (catalog or library),
     /// 2) all Apple Music Library Songs, and
     /// 3) all Apple Music Library Playlists.
+    ///
     /// Fails closed (returns Err) if any required fetch fails so no song is deleted on partial data.
     async fn collect_all_library_and_playlist_track_ids(
         &self,

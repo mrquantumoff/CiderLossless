@@ -297,7 +297,10 @@ fn transform_stsd(payload: &mut Vec<u8>) -> Result<Option<TencInfo>, Mp4Error> {
     Ok(tenc_out)
 }
 
-fn parse_sinf(payload: &[u8]) -> Result<(Option<[u8; 4]>, Option<[u8; 4]>, Option<TencInfo>), Mp4Error> {
+/// The original format, the encryption scheme and the track encryption box of a `sinf`.
+type SinfInfo = (Option<[u8; 4]>, Option<[u8; 4]>, Option<TencInfo>);
+
+fn parse_sinf(payload: &[u8]) -> Result<SinfInfo, Mp4Error> {
     let children = parse_children(payload)?;
     let mut frma = None;
     let mut scheme = None;

@@ -8,6 +8,9 @@ permissions:
   contents: write
 
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
   windows:
     # The Windows loader and DRM DLLs must be built with a UCRT MinGW, which Arch ships and
     # Ubuntu does not. The stage is packed into the installer by the build job, where NSIS is.
@@ -37,7 +40,7 @@ jobs:
           if-no-files-found: error
 
   build:
-    needs: windows
+    needs: [checks, windows]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

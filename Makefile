@@ -16,7 +16,7 @@ fetch-fairplay: drm
 
 test: drm
 	cd engine && cargo test
-	cd plugin && npm run typecheck
+	cd plugin && npm run typecheck && npm test
 
 run: drm
 	cd engine && cargo run --release

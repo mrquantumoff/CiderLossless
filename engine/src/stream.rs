@@ -719,7 +719,7 @@ impl StreamManager {
             ProgressiveStream::open_cached(&self.config.cache_dir, &cache_key)
         {
             let kbps =
-                if song.duration_ms > 0 { ((file_len * 8) / song.duration_ms) as u32 } else { variant.bitrate_kbps() };
+                (file_len * 8).checked_div(song.duration_ms).map_or_else(|| variant.bitrate_kbps(), |kbps| kbps as u32);
             let wav = ProgressiveWav::new(wav_path, Some(Arc::clone(&cached_stream)));
             (cached_stream, wav, true, kbps)
         } else {

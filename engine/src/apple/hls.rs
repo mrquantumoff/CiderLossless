@@ -126,7 +126,7 @@ impl MasterPlaylist {
             }
 
             // Find the next non-empty, non-comment URI line.
-            while let Some(next_line) = lines.next() {
+            for next_line in lines.by_ref() {
                 let uri = next_line.trim();
                 if uri.is_empty() || uri.starts_with('#') {
                     continue;

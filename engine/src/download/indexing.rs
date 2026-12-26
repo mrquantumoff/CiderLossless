@@ -17,7 +17,6 @@ impl DownloadManager {
         Arc::clone(&self.index)
     }
 
-    #[allow(clippy::too_many_arguments)]
     /// Lets lookups by a retired song ID find the file saved under its current ID.
     pub(super) fn alias_in_index(&self, catalog_id: &str, alias: &str) {
         if let Some((key, entry)) = self.index.get(catalog_id) {
@@ -25,6 +24,7 @@ impl DownloadManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn record_in_index(
         &self,
         job: &DownloadJob,
