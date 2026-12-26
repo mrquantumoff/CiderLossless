@@ -623,8 +623,9 @@ struct SongResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::download_index::IndexEntry;
-    use crate::settings::EngineSettings;
+    #[cfg(unix)]
+    use crate::{download_index::IndexEntry, settings::EngineSettings};
+    #[cfg(unix)]
     use std::time::Duration;
 
     #[test]
