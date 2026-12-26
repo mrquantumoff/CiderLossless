@@ -14,18 +14,9 @@ pub struct EngineConfig {
 }
 
 impl EngineConfig {
-    pub fn resolve(
-        bind_addr: String,
-        port: u16,
-        linker_dir: Option<PathBuf>,
-        lib64_dir: Option<PathBuf>,
-    ) -> Self {
-        let config_dir = dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("cider-lossless");
-        let cache_dir = dirs::cache_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("cider-lossless");
+    pub fn resolve(bind_addr: String, port: u16, linker_dir: Option<PathBuf>, lib64_dir: Option<PathBuf>) -> Self {
+        let config_dir = dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("cider-lossless");
+        let cache_dir = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("cider-lossless");
 
         let drm_base_dir = config_dir.join("drm");
         let lib64_dir = lib64_dir.unwrap_or_else(|| drm_base_dir.join("rootfs").join("system").join("lib64"));
@@ -54,15 +45,7 @@ impl EngineConfig {
             drm_base_dir.join("hybris-linker")
         });
 
-        Self {
-            bind_addr,
-            port,
-            config_dir,
-            cache_dir,
-            drm_base_dir,
-            lib64_dir,
-            linker_dir,
-        }
+        Self { bind_addr, port, config_dir, cache_dir, drm_base_dir, lib64_dir, linker_dir }
     }
 
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
@@ -77,7 +60,6 @@ impl EngineConfig {
     }
 
     pub fn fairplay_libs_present(&self) -> bool {
-        self.lib64_dir.join("libandroidappmusic.so").exists()
-            && self.lib64_dir.join("libstoreservicescore.so").exists()
+        self.lib64_dir.join("libandroidappmusic.so").exists() && self.lib64_dir.join("libstoreservicescore.so").exists()
     }
 }

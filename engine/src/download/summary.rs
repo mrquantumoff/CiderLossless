@@ -30,17 +30,11 @@ pub(super) fn summarize_locked(st: &DownloadState, max_parallel: usize) -> Downl
             DownloadItemStatus::Skipped => skipped += 1,
             DownloadItemStatus::Failed => failed += 1,
             DownloadItemStatus::Cancelled => cancelled += 1,
-            DownloadItemStatus::Downloading
-            | DownloadItemStatus::Encoding
-            | DownloadItemStatus::Tagging => {}
+            DownloadItemStatus::Downloading | DownloadItemStatus::Encoding | DownloadItemStatus::Tagging => {}
         }
     }
-    let active_items: Vec<DownloadJobSnapshot> = st
-        .jobs
-        .iter()
-        .filter(|j| st.active.contains_key(&j.snap.id))
-        .map(|j| j.snap.clone())
-        .collect();
+    let active_items: Vec<DownloadJobSnapshot> =
+        st.jobs.iter().filter(|j| st.active.contains_key(&j.snap.id)).map(|j| j.snap.clone()).collect();
     let active = active_items.first().cloned();
     let groups = group_progress(&st.jobs);
     let failures = st.jobs.iter().rev().filter_map(failure_note).take(MAX_FAILURE_NOTES).collect();

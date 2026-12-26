@@ -134,12 +134,7 @@ impl<R: Read> AlacPcmDecoder<R> {
     }
 
     /// Reads up to `max_frames` interleaved frames into `out`, returning the number of frames appended.
-    pub fn read_frames(
-        &mut self,
-        max_frames: usize,
-        out: &mut Vec<i32>,
-        cancel: &AtomicBool,
-    ) -> anyhow::Result<usize> {
+    pub fn read_frames(&mut self, max_frames: usize, out: &mut Vec<i32>, cancel: &AtomicBool) -> anyhow::Result<usize> {
         let ch = self.channels as usize;
         let max_samples = max_frames * ch;
         let mut collected = 0usize;
@@ -225,10 +220,7 @@ pub(crate) fn extract_right_aligned_samples(
                 }
             }
         }
-        other => anyhow::bail!(
-            "unsupported decoded sample format ({} ch)",
-            other.spec().channels.count()
-        ),
+        other => anyhow::bail!("unsupported decoded sample format ({} ch)", other.spec().channels.count()),
     }
     Ok(())
 }
@@ -352,12 +344,7 @@ trait SamplePuller {
     fn channels(&self) -> usize;
     fn bits_per_sample(&self) -> usize;
     fn sample_rate(&self) -> usize;
-    fn pull_frames(
-        &mut self,
-        max_frames: usize,
-        out: &mut Vec<i32>,
-        cancel: &AtomicBool,
-    ) -> anyhow::Result<usize>;
+    fn pull_frames(&mut self, max_frames: usize, out: &mut Vec<i32>, cancel: &AtomicBool) -> anyhow::Result<usize>;
 }
 
 impl<R: Read> SamplePuller for AlacPcmDecoder<R> {
@@ -370,12 +357,7 @@ impl<R: Read> SamplePuller for AlacPcmDecoder<R> {
     fn sample_rate(&self) -> usize {
         self.sample_rate as usize
     }
-    fn pull_frames(
-        &mut self,
-        max_frames: usize,
-        out: &mut Vec<i32>,
-        cancel: &AtomicBool,
-    ) -> anyhow::Result<usize> {
+    fn pull_frames(&mut self, max_frames: usize, out: &mut Vec<i32>, cancel: &AtomicBool) -> anyhow::Result<usize> {
         self.read_frames(max_frames, out, cancel)
     }
 }
@@ -400,11 +382,7 @@ impl<S: SamplePuller> Source for StreamingFlacSource<'_, S> {
         self.puller.sample_rate()
     }
 
-    fn read_samples<F: Fill>(
-        &mut self,
-        block_size: usize,
-        dest: &mut F,
-    ) -> Result<usize, SourceError> {
+    fn read_samples<F: Fill>(&mut self, block_size: usize, dest: &mut F) -> Result<usize, SourceError> {
         if self.cancel.load(Ordering::SeqCst) {
             return Err(SourceError::from_io_error(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
@@ -553,17 +531,14 @@ fn encode_stream_to_flac_ffmpeg<S: SamplePuller>(
 
 /// Encoder config that only allows verbatim (and constant) subframes without stereo
 /// decorrelation, so a frame's size is bounded by its raw PCM size.
-fn verbatim_fallback_config(
-    compression_level: u8,
-) -> anyhow::Result<flacenc::error::Verified<FlacEncoderConfig>> {
+fn verbatim_fallback_config(compression_level: u8) -> anyhow::Result<flacenc::error::Verified<FlacEncoderConfig>> {
     let mut cfg = flac_config_for_level(compression_level);
     cfg.stereo_coding.use_leftside = false;
     cfg.stereo_coding.use_rightside = false;
     cfg.stereo_coding.use_midside = false;
     cfg.subframe_coding.use_fixed = false;
     cfg.subframe_coding.use_lpc = false;
-    cfg.into_verified()
-        .map_err(|(_, e)| anyhow::anyhow!("invalid FLAC fallback configuration: {e}"))
+    cfg.into_verified().map_err(|(_, e)| anyhow::anyhow!("invalid FLAC fallback configuration: {e}"))
 }
 
 /// Upper bound in bits for a frame whose subframes are all verbatim: samples plus
@@ -584,8 +559,7 @@ fn encode_frames_bounded<T: Source>(
 ) -> Result<flacenc::component::Stream, flacenc::error::EncodeError> {
     let channels = src.channels();
     let bits_per_sample = src.bits_per_sample();
-    let mut stream =
-        flacenc::component::Stream::new(src.sample_rate(), channels, bits_per_sample)?;
+    let mut stream = flacenc::component::Stream::new(src.sample_rate(), channels, bits_per_sample)?;
     let mut buf = (
         flacenc::source::FrameBuf::with_size(channels, block_size)?,
         flacenc::source::Context::new(bits_per_sample, channels),
@@ -596,30 +570,17 @@ fn encode_frames_bounded<T: Source>(
         if read == 0 {
             break;
         }
-        let frame_number = buf
-            .1
-            .current_frame_number()
-            .expect("context has a frame after a non-empty read");
-        let mut frame =
-            flacenc::encode_fixed_size_frame(config, &buf.0, frame_number, stream.stream_info())?;
+        let frame_number = buf.1.current_frame_number().expect("context has a frame after a non-empty read");
+        let mut frame = flacenc::encode_fixed_size_frame(config, &buf.0, frame_number, stream.stream_info())?;
         if frame.count_bits() > verbatim_frame_bits_bound(read, channels, bits_per_sample) {
-            frame = flacenc::encode_fixed_size_frame(
-                verbatim,
-                &buf.0,
-                frame_number,
-                stream.stream_info(),
-            )?;
+            frame = flacenc::encode_fixed_size_frame(verbatim, &buf.0, frame_number, stream.stream_info())?;
         }
         stream.add_frame(frame);
     }
 
     let (_, context) = buf;
-    stream
-        .stream_info_mut()
-        .set_md5_digest(&context.md5_digest());
-    stream
-        .stream_info_mut()
-        .set_total_samples(context.total_samples());
+    stream.stream_info_mut().set_md5_digest(&context.md5_digest());
+    stream.stream_info_mut().set_total_samples(context.total_samples());
     Ok(stream)
 }
 
@@ -636,12 +597,7 @@ fn encode_stream_to_flac<S: SamplePuller>(
     let verbatim = verbatim_fallback_config(compression_level)?;
 
     let frames_read = Arc::new(AtomicU64::new(0));
-    let mut source = StreamingFlacSource {
-        puller,
-        cancel,
-        frames_read: Arc::clone(&frames_read),
-        scratch: Vec::new(),
-    };
+    let mut source = StreamingFlacSource { puller, cancel, frames_read: Arc::clone(&frames_read), scratch: Vec::new() };
 
     let mut stream = encode_frames_bounded(&verified, &verbatim, &mut source, verified.block_size)
         .map_err(|e| anyhow::anyhow!("FLAC encoding failed: {e}"))?;
@@ -660,14 +616,11 @@ fn encode_stream_to_flac<S: SamplePuller>(
     // Include a PADDING metadata block (type 1) so STREAMINFO is not marked last and
     // lofty writes VorbisComments + Pictures before PADDING cleanly.
     stream.add_metadata_block(
-        MetadataBlockData::new_unknown(1, &[0u8; 64])
-            .map_err(|e| anyhow::anyhow!("FLAC padding block error: {e}"))?,
+        MetadataBlockData::new_unknown(1, &[0u8; 64]).map_err(|e| anyhow::anyhow!("FLAC padding block error: {e}"))?,
     );
 
     let mut sink = ByteSink::new();
-    stream
-        .write(&mut sink)
-        .map_err(|e| anyhow::anyhow!("FLAC serialization failed: {e}"))?;
+    stream.write(&mut sink).map_err(|e| anyhow::anyhow!("FLAC serialization failed: {e}"))?;
 
     let mut file = BufWriter::new(File::create(out_path)?);
     file.write_all(sink.as_slice())?;
@@ -676,11 +629,7 @@ fn encode_stream_to_flac<S: SamplePuller>(
     Ok(frames_read.load(Ordering::Relaxed))
 }
 
-fn encode_stream_to_wav<S: SamplePuller>(
-    puller: &mut S,
-    out_path: &Path,
-    cancel: &AtomicBool,
-) -> anyhow::Result<u64> {
+fn encode_stream_to_wav<S: SamplePuller>(puller: &mut S, out_path: &Path, cancel: &AtomicBool) -> anyhow::Result<u64> {
     let channels = puller.channels();
     let bit_depth = puller.bits_per_sample();
     let sample_rate = puller.sample_rate();
@@ -713,9 +662,7 @@ fn encode_stream_to_wav<S: SamplePuller>(
         }
         total_frames += frames as u64;
         if total_frames.saturating_mul(bytes_per_frame) > WAV_SAFE_DATA_LIMIT {
-            anyhow::bail!(
-                "Audio exceeds the 4 GB WAV file size limit; switch download format to FLAC in settings"
-            );
+            anyhow::bail!("Audio exceeds the 4 GB WAV file size limit; switch download format to FLAC in settings");
         }
         for &sample in &buf {
             writer.write_sample(sample)?;
@@ -744,14 +691,10 @@ pub fn apply_tags(path: &Path, format: DownloadFormat, meta: &TrackMetadata) -> 
         DownloadFormat::Wav => FileType::Wav,
     };
 
-    let mut tagged_file = Probe::open(path)?
-        .guess_file_type()
-        .map_err(|e| anyhow::anyhow!("could not inspect output file: {e}"))?;
+    let mut tagged_file =
+        Probe::open(path)?.guess_file_type().map_err(|e| anyhow::anyhow!("could not inspect output file: {e}"))?;
     if tagged_file.file_type().is_none() {
-        tagged_file = Probe::with_file_type(
-            BufReader::new(File::open(path)?),
-            expected_type,
-        );
+        tagged_file = Probe::with_file_type(BufReader::new(File::open(path)?), expected_type);
     }
     let mut tagged = tagged_file.read().context("failed to read file for tagging")?;
 
@@ -792,9 +735,7 @@ pub fn apply_tags(path: &Path, format: DownloadFormat, meta: &TrackMetadata) -> 
         }
     }
 
-    tagged
-        .save_to_path(path, WriteOptions::default())
-        .context("failed to save audio metadata tags")?;
+    tagged.save_to_path(path, WriteOptions::default()).context("failed to save audio metadata tags")?;
     Ok(())
 }
 
@@ -917,13 +858,7 @@ pub fn transcode_m4a_to_output(
     apply_tags(out_part_path, format, meta)?;
 
     let output_bytes = std::fs::metadata(out_part_path)?.len();
-    Ok(TranscodeResult {
-        sample_rate,
-        bit_depth,
-        channels,
-        total_frames,
-        output_bytes,
-    })
+    Ok(TranscodeResult { sample_rate, bit_depth, channels, total_frames, output_bytes })
 }
 
 #[cfg(test)]
@@ -973,15 +908,13 @@ mod tests {
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
         let mut hint = Hint::new();
         hint.with_extension(ext);
-        let probed = symphonia::default::get_probe()
-            .format(&hint, mss, &Default::default(), &Default::default())
-            .unwrap();
+        let probed =
+            symphonia::default::get_probe().format(&hint, mss, &Default::default(), &Default::default()).unwrap();
         let mut format = probed.format;
         let track = format.default_track().unwrap();
         let track_id = track.id;
-        let mut decoder = symphonia::default::get_codecs()
-            .make(&track.codec_params, &DecoderOptions::default())
-            .unwrap();
+        let mut decoder =
+            symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).unwrap();
         let mut decoded = Vec::new();
         while let Ok(packet) = format.next_packet() {
             if packet.track_id() != track_id {
@@ -1045,12 +978,8 @@ mod tests {
     fn flac_frames_never_exceed_raw_pcm_size() {
         let path = std::env::var("CL_FLAC_OVERFLOW_BLOCK").expect("CL_FLAC_OVERFLOW_BLOCK");
         let raw = std::fs::read(path).unwrap();
-        let samples: Vec<i32> = raw
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .map(|c| i32::from_le_bytes([0, c[0], c[1], c[2]]) >> 8)
-            .collect();
+        let samples: Vec<i32> =
+            raw.as_chunks::<3>().0.iter().map(|c| i32::from_le_bytes([0, c[0], c[1], c[2]]) >> 8).collect();
         let dir = temp_dir("overflow");
         for level in 0u8..=8 {
             let mut puller = SlicePuller {
@@ -1116,12 +1045,7 @@ mod tests {
                 assert_eq!(tag.pictures().len(), 1);
             }
 
-            assert!(
-                sizes[2] <= sizes[0],
-                "expected level 8 ({}) <= level 0 ({}) for {sr}/{bd}",
-                sizes[2],
-                sizes[0]
-            );
+            assert!(sizes[2] <= sizes[0], "expected level 8 ({}) <= level 0 ({}) for {sr}/{bd}", sizes[2], sizes[0]);
         }
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1141,13 +1065,8 @@ mod tests {
         for (sr, bd, use_ffmpeg) in [(44100usize, 16usize, true), (48000, 24, true), (192000, 24, false)] {
             let pcm = synthetic_wave(10_000, 2, bd as u32);
             let path = dir.join(format!("ff_{sr}_{bd}.part.flac"));
-            let mut puller = SlicePuller {
-                samples: pcm.clone(),
-                channels: 2,
-                bits_per_sample: bd,
-                sample_rate: sr,
-                pos_frames: 0,
-            };
+            let mut puller =
+                SlicePuller { samples: pcm.clone(), channels: 2, bits_per_sample: bd, sample_rate: sr, pos_frames: 0 };
             let frames = encode_flac(&mut puller, &path, FlacOptions { level: 5, use_ffmpeg }, &cancel).unwrap();
             assert_eq!(frames, 10_000);
             apply_tags(&path, DownloadFormat::Flac, &meta).unwrap();
@@ -1173,13 +1092,8 @@ mod tests {
         for (sr, bd) in [(44100usize, 16usize), (96000usize, 24usize)] {
             let pcm = synthetic_wave(8_192, 2, bd as u32);
             let path = dir.join(format!("test_{sr}_{bd}.part.wav"));
-            let mut puller = SlicePuller {
-                samples: pcm.clone(),
-                channels: 2,
-                bits_per_sample: bd,
-                sample_rate: sr,
-                pos_frames: 0,
-            };
+            let mut puller =
+                SlicePuller { samples: pcm.clone(), channels: 2, bits_per_sample: bd, sample_rate: sr, pos_frames: 0 };
             encode_stream_to_wav(&mut puller, &path, &cancel).unwrap();
             apply_tags(&path, DownloadFormat::Wav, &meta).unwrap();
 
@@ -1209,10 +1123,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let meta = sample_meta();
 
-        for (sr, bd, codec_pcm) in [
-            (44100u32, 16u32, "pcm_s16le"),
-            (96000u32, 24u32, "pcm_s24le"),
-        ] {
+        for (sr, bd, codec_pcm) in [(44100u32, 16u32, "pcm_s16le"), (96000u32, 24u32, "pcm_s24le")] {
             let ref_wav = dir.join(format!("ref_{sr}_{bd}.wav"));
             let ref_pcm = dir.join(format!("ref_{sr}_{bd}.pcm"));
             let frag_m4a = dir.join(format!("frag_{sr}_{bd}.m4a"));
@@ -1293,13 +1204,23 @@ mod tests {
                 );
 
                 let probe = Command::new("ffprobe")
-                    .args(["-v", "error", "-show_entries", "format_tags=title,artist,album,lyrics", "-of", "default=nw=1"])
+                    .args([
+                        "-v",
+                        "error",
+                        "-show_entries",
+                        "format_tags=title,artist,album,lyrics",
+                        "-of",
+                        "default=nw=1",
+                    ])
                     .arg(&out_flac)
                     .output()
                     .expect("ffprobe present");
                 assert!(probe.status.success());
                 let probe_txt = String::from_utf8_lossy(&probe.stdout);
-                assert!(probe_txt.contains("TAG:TITLE=Test Track") || probe_txt.contains("TAG:title=Test Track"), "{probe_txt}");
+                assert!(
+                    probe_txt.contains("TAG:TITLE=Test Track") || probe_txt.contains("TAG:title=Test Track"),
+                    "{probe_txt}"
+                );
 
                 let dec_pcm_path = dir.join(format!("dec_flac_{sr}_{bd}_lvl{lvl}.pcm"));
                 let dec = Command::new("ffmpeg")
@@ -1351,11 +1272,7 @@ mod tests {
                 .output()
                 .unwrap();
             assert!(dec.status.success());
-            assert_eq!(
-                std::fs::read(&dec_wav_pcm).unwrap(),
-                expected_pcm,
-                "WAV bit-exact PCM mismatch at {sr}/{bd}"
-            );
+            assert_eq!(std::fs::read(&dec_wav_pcm).unwrap(), expected_pcm, "WAV bit-exact PCM mismatch at {sr}/{bd}");
         }
 
         let _ = std::fs::remove_dir_all(&dir);

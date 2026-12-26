@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -14,15 +14,15 @@ use crate::apple::hls::{CbcsMediaPlaylist, MasterPlaylist};
 use crate::cache::{enforce_cache_limit, ProgressiveStream};
 use crate::clock::SmoothClock;
 use crate::config::EngineConfig;
-use crate::loudness;
-use crate::settings::SettingsStore;
+use crate::download_index::{DownloadIndex, IndexEntry};
 use crate::drm::{DrmManager, FairPlayKeySession};
-use crate::vlc::VlcPlayer;
 use crate::gapless::{PcmQueue, QueueBytes, QueuedTrack};
+use crate::loudness;
 use crate::native_out::{NativePlayer, OpenError};
 use crate::pcm::Media;
+use crate::settings::SettingsStore;
 use crate::settings::{EngineSettings, OutputMode};
-use crate::download_index::{DownloadIndex, IndexEntry};
+use crate::vlc::VlcPlayer;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioFormatInfo {
@@ -100,7 +100,11 @@ impl AudioLevel {
     /// Linear amplitude to apply: Cider's volume times the Sound Check gain.
     fn amplitude(&self) -> f64 {
         let amp = self.volume * self.applied_gain_db().map(loudness::db_to_linear).unwrap_or(1.0);
-        if (amp - 1.0).abs() < 1e-4 { 1.0 } else { amp }
+        if (amp - 1.0).abs() < 1e-4 {
+            1.0
+        } else {
+            amp
+        }
     }
 
     /// libVLC volume is not linear: VLC maps it to amplitude as `(v/100)^3` (its software
@@ -110,7 +114,11 @@ impl AudioLevel {
     }
 
     fn info(&self) -> NormalizationInfo {
-        NormalizationInfo { enabled: self.normalization, target_lufs: self.target_lufs, gain_db: self.applied_gain_db() }
+        NormalizationInfo {
+            enabled: self.normalization,
+            target_lufs: self.target_lufs,
+            gain_db: self.applied_gain_db(),
+        }
     }
 }
 
@@ -133,7 +141,11 @@ impl Default for PlaybackSnapshot {
             muted: false,
             format: None,
             error: None,
-            normalization: NormalizationInfo { enabled: false, target_lufs: loudness::DEFAULT_TARGET_LUFS, gain_db: None },
+            normalization: NormalizationInfo {
+                enabled: false,
+                target_lufs: loudness::DEFAULT_TARGET_LUFS,
+                gain_db: None,
+            },
             output: None,
             sampled_at_ms: 0,
             output_busy: false,
@@ -326,9 +338,7 @@ impl PlaybackManager {
                     let (lock, cvar) = &mgr.probe_wake;
                     let mut flag = lock.lock().unwrap();
                     if !*flag {
-                        let (guard, _) = cvar
-                            .wait_timeout(flag, std::time::Duration::from_secs(2))
-                            .unwrap();
+                        let (guard, _) = cvar.wait_timeout(flag, std::time::Duration::from_secs(2)).unwrap();
                         flag = guard;
                     }
                     std::mem::replace(&mut *flag, false)
@@ -403,7 +413,10 @@ impl PlaybackManager {
         let id = self.settings.get().output_device;
         let name = self.vlc.devices().into_iter().find(|(d, _)| *d == id).map(|(_, name)| name);
         crate::output::OutputInfo {
-            device: format!("{} (shared mode)", name.filter(|n| !n.is_empty() && !id.is_empty()).unwrap_or_else(|| "Windows default".into())),
+            device: format!(
+                "{} (shared mode)",
+                name.filter(|n| !n.is_empty() && !id.is_empty()).unwrap_or_else(|| "Windows default".into())
+            ),
             sample_rate: 0,
             format: String::new(),
             bit_perfect: false,
@@ -715,7 +728,11 @@ impl PlaybackManager {
         self.prepare_stream(req, song?, &settings).await
     }
 
-    async fn prepare_file(track_id: &str, song: Option<SongInfo>, entry: IndexEntry) -> anyhow::Result<Arc<QueuedTrack>> {
+    async fn prepare_file(
+        track_id: &str,
+        song: Option<SongInfo>,
+        entry: IndexEntry,
+    ) -> anyhow::Result<Arc<QueuedTrack>> {
         let path = std::path::PathBuf::from(&entry.path);
         let duration_ms = song.as_ref().map(|s| s.duration_ms).unwrap_or(0);
         let file_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -1133,11 +1150,7 @@ struct ChannelReader {
 
 impl ChannelReader {
     fn new(rx: std::sync::mpsc::Receiver<Result<bytes::Bytes, String>>) -> Self {
-        Self {
-            rx,
-            buf: bytes::Bytes::new(),
-            pos: 0,
-        }
+        Self { rx, buf: bytes::Bytes::new(), pos: 0 }
     }
 }
 

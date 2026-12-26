@@ -8,7 +8,8 @@ use thiserror::Error;
 use tokio::sync::RwLock;
 use tracing::debug;
 
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+const USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
 #[derive(Debug, Error)]
 pub enum CatalogError {
@@ -51,9 +52,7 @@ pub struct SongInfo {
 
 impl SongInfo {
     pub fn has_lossless(&self) -> bool {
-        self.audio_traits
-            .iter()
-            .any(|t| t == "lossless" || t == "hi-res-lossless")
+        self.audio_traits.iter().any(|t| t == "lossless" || t == "hi-res-lossless")
     }
 
     pub fn has_hi_res(&self) -> bool {
@@ -192,15 +191,9 @@ pub struct CatalogClient {
 
 impl CatalogClient {
     pub fn new() -> Self {
-        let http = Client::builder()
-            .timeout(Duration::from_secs(30))
-            .user_agent(USER_AGENT)
-            .build()
-            .expect("reqwest client");
-        Self {
-            http,
-            token_cache: Arc::new(RwLock::new(None)),
-        }
+        let http =
+            Client::builder().timeout(Duration::from_secs(30)).user_agent(USER_AGENT).build().expect("reqwest client");
+        Self { http, token_cache: Arc::new(RwLock::new(None)) }
     }
 
     pub fn http(&self) -> &Client {
@@ -219,23 +212,13 @@ impl CatalogClient {
 
         let token = self.scrape_developer_token().await?;
         let mut guard = self.token_cache.write().await;
-        *guard = Some(CachedToken {
-            token: token.clone(),
-            fetched_at: Instant::now(),
-        });
+        *guard = Some(CachedToken { token: token.clone(), fetched_at: Instant::now() });
         Ok(token)
     }
 
     async fn scrape_developer_token(&self) -> Result<String, CatalogError> {
         debug!("Fetching Apple Music web player developer token");
-        let html = self
-            .http
-            .get("https://music.apple.com")
-            .send()
-            .await?
-            .error_for_status()?
-            .text()
-            .await?;
+        let html = self.http.get("https://music.apple.com").send().await?.error_for_status()?.text().await?;
 
         let js_re = Regex::new(r"/assets/index~[^/\x22']+\.js").unwrap();
         let js_path = js_re
@@ -244,14 +227,7 @@ impl CatalogClient {
             .ok_or_else(|| CatalogError::TokenScrape("web player index JS bundle not found".into()))?;
 
         let js_url = format!("https://music.apple.com{js_path}");
-        let js_body = self
-            .http
-            .get(&js_url)
-            .send()
-            .await?
-            .error_for_status()?
-            .text()
-            .await?;
+        let js_body = self.http.get(&js_url).send().await?.error_for_status()?.text().await?;
 
         let jwt_re = Regex::new(r"eyJ[A-Za-z0-9\-_=]+\.[A-Za-z0-9\-_=]+\.[A-Za-z0-9\-_=]+").unwrap();
         let token = jwt_re
@@ -366,9 +342,8 @@ impl CatalogClient {
         song_id: &str,
         override_token: Option<&str>,
     ) -> Result<Option<String>, CatalogError> {
-        let url = format!(
-            "https://amp-api.music.apple.com/v1/catalog/{storefront}/songs?filter[equivalents]={song_id}"
-        );
+        let url =
+            format!("https://amp-api.music.apple.com/v1/catalog/{storefront}/songs?filter[equivalents]={song_id}");
         let resp = self.authorized_get(&url, override_token, None).await?;
         if !resp.status().is_success() {
             return Ok(None);
@@ -387,10 +362,8 @@ impl CatalogClient {
         if isrcs.is_empty() {
             return Ok(Vec::new());
         }
-        let url = format!(
-            "https://amp-api.music.apple.com/v1/catalog/{storefront}/songs?filter[isrc]={}",
-            isrcs.join(",")
-        );
+        let url =
+            format!("https://amp-api.music.apple.com/v1/catalog/{storefront}/songs?filter[isrc]={}", isrcs.join(","));
         let resp = self.authorized_get(&url, None, None).await?;
         if !resp.status().is_success() {
             return Err(CatalogError::ApiStatus(resp.status().as_u16()));
@@ -411,10 +384,11 @@ fn non_empty(s: Option<String>) -> Option<String> {
 }
 
 fn parse_song_resp(parsed: ApiSongResp, storefront: &str, song_id: &str) -> Result<SongInfo, CatalogError> {
-    let item = parsed.data.into_iter().next().ok_or_else(|| CatalogError::NotFound {
-        storefront: storefront.to_string(),
-        id: song_id.to_string(),
-    })?;
+    let item = parsed
+        .data
+        .into_iter()
+        .next()
+        .ok_or_else(|| CatalogError::NotFound { storefront: storefront.to_string(), id: song_id.to_string() })?;
 
     let attr = item.attributes;
     let album_attr = item
@@ -424,25 +398,14 @@ fn parse_song_resp(parsed: ApiSongResp, storefront: &str, song_id: &str) -> Resu
         .map(|d| d.attributes)
         .unwrap_or_default();
 
-    let enhanced_hls = attr
-        .extended_asset_urls
-        .map(|e| e.enhanced_hls)
-        .filter(|s| !s.is_empty());
+    let enhanced_hls = attr.extended_asset_urls.map(|e| e.enhanced_hls).filter(|s| !s.is_empty());
     let artwork_tmpl = attr.artwork.map(|a| a.url).filter(|s| !s.is_empty());
-    let artwork_url = artwork_tmpl
-        .as_ref()
-        .map(|u| u.replace("{w}", "500").replace("{h}", "500"));
-    let artwork_url_hires = artwork_tmpl
-        .as_ref()
-        .map(|u| u.replace("{w}", "1200").replace("{h}", "1200"));
+    let artwork_url = artwork_tmpl.as_ref().map(|u| u.replace("{w}", "500").replace("{h}", "500"));
+    let artwork_url_hires = artwork_tmpl.as_ref().map(|u| u.replace("{w}", "1200").replace("{h}", "1200"));
 
     let album_artist = non_empty(Some(album_attr.artist_name));
     let release_date = non_empty(attr.release_date).or_else(|| non_empty(album_attr.release_date));
-    let genre_names = if !attr.genre_names.is_empty() {
-        attr.genre_names
-    } else {
-        album_attr.genre_names
-    };
+    let genre_names = if !attr.genre_names.is_empty() { attr.genre_names } else { album_attr.genre_names };
 
     Ok(SongInfo {
         id: item.id,

@@ -21,22 +21,12 @@ impl OutputPaths {
     }
 
     pub fn lyrics_part_path(&self, ext: &str) -> PathBuf {
-        self.album_dir
-            .join(format!(".{}.{}.part.{ext}", self.stem, self.job_id))
+        self.album_dir.join(format!(".{}.{}.part.{ext}", self.stem, self.job_id))
     }
 }
 
-pub fn build_output_paths(
-    download_dir: &Path,
-    song: &SongInfo,
-    format: DownloadFormat,
-    job_id: &str,
-) -> OutputPaths {
-    let raw_artist = song
-        .album_artist
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&song.artist_name);
+pub fn build_output_paths(download_dir: &Path, song: &SongInfo, format: DownloadFormat, job_id: &str) -> OutputPaths {
+    let raw_artist = song.album_artist.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&song.artist_name);
     let artist_dir = sanitize_component(raw_artist, "Unknown Artist");
     let album_dir_name = sanitize_component(&song.album_name, "Unknown Album");
     let title_part = sanitize_component(&song.name, "Untitled");
@@ -46,9 +36,7 @@ pub fn build_output_paths(
         (_, Some(t)) if t > 0 => format!("{t:02} {title_part}"),
         _ => title_part,
     };
-    let stem = clamp_utf8_bytes(&raw_stem, 180)
-        .trim_matches(|c: char| c == '.' || c.is_whitespace())
-        .to_string();
+    let stem = clamp_utf8_bytes(&raw_stem, 180).trim_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
     let stem = if stem.is_empty() { "Untitled".into() } else { stem };
 
     let album_dir = download_dir.join(artist_dir).join(album_dir_name);
@@ -67,9 +55,7 @@ pub fn build_output_paths(
 pub fn sanitize_component(raw: &str, fallback: &str) -> String {
     let mut cleaned = String::with_capacity(raw.len());
     for c in raw.chars() {
-        if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-            || c.is_control()
-        {
+        if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
             cleaned.push('_');
         } else {
             cleaned.push(c);
@@ -77,9 +63,7 @@ pub fn sanitize_component(raw: &str, fallback: &str) -> String {
     }
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = collapsed.trim_matches(|c: char| c == '.' || c.is_whitespace());
-    let clamped = clamp_utf8_bytes(trimmed, 180)
-        .trim_matches(|c: char| c == '.' || c.is_whitespace())
-        .to_string();
+    let clamped = clamp_utf8_bytes(trimmed, 180).trim_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
     if clamped.is_empty() {
         fallback.to_string()
     } else {

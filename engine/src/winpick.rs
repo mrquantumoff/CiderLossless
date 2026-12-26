@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    COINIT_DISABLE_OLE1DDE,
 };
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, FOS_FORCEFILESYSTEM,
-    FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+    FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, SetForegroundWindow, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -23,9 +23,7 @@ use crate::download::FolderPickerError;
 pub fn pick_folder(initial_dir: &Path) -> Result<Option<PathBuf>, FolderPickerError> {
     let initial = initial_dir.to_path_buf();
     std::thread::spawn(move || unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
-            .ok()
-            .map_err(failed)?;
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok().map_err(failed)?;
         let result = show(&initial);
         CoUninitialize();
         result
@@ -37,9 +35,7 @@ pub fn pick_folder(initial_dir: &Path) -> Result<Option<PathBuf>, FolderPickerEr
 unsafe fn show(initial: &Path) -> Result<Option<PathBuf>, FolderPickerError> {
     let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(failed)?;
     let options = dialog.GetOptions().map_err(failed)?;
-    dialog
-        .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
-        .map_err(failed)?;
+    dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST).map_err(failed)?;
     dialog.SetTitle(w!("Choose Cider Lossless Download Folder")).map_err(failed)?;
     let initial = HSTRING::from(initial.as_os_str());
     if let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(&initial, None) {

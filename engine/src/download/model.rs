@@ -18,17 +18,11 @@ pub enum DownloadItemStatus {
 
 impl DownloadItemStatus {
     pub(super) fn is_pending_or_active(self) -> bool {
-        matches!(
-            self,
-            Self::Queued | Self::Downloading | Self::Encoding | Self::Tagging
-        )
+        matches!(self, Self::Queued | Self::Downloading | Self::Encoding | Self::Tagging)
     }
 
     pub(super) fn is_finished(self) -> bool {
-        matches!(
-            self,
-            Self::Completed | Self::Skipped | Self::Failed | Self::Cancelled
-        )
+        matches!(self, Self::Completed | Self::Skipped | Self::Failed | Self::Cancelled)
     }
 }
 

@@ -26,29 +26,16 @@ impl ProgressiveStream {
         std::fs::create_dir_all(cache_dir)?;
         let final_path = cache_dir.join(format!("{cache_key}.m4a"));
         let part_path = cache_dir.join(format!(".{cache_key}.{}.part", uuid::Uuid::new_v4()));
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&part_path)?;
+        let file = OpenOptions::new().create(true).write(true).truncate(true).open(&part_path)?;
 
         let shared = Arc::new(Self {
             path: part_path,
             final_path,
-            state: Mutex::new(StreamState {
-                written: 0,
-                finished: false,
-                aborted: false,
-                error: None,
-            }),
+            state: Mutex::new(StreamState { written: 0, finished: false, aborted: false, error: None }),
             cond: Condvar::new(),
         });
 
-        let writer = StreamWriter {
-            shared: Arc::clone(&shared),
-            file,
-            committed: false,
-        };
+        let writer = StreamWriter { shared: Arc::clone(&shared), file, committed: false };
         Ok((shared, writer))
     }
 
@@ -63,12 +50,7 @@ impl ProgressiveStream {
         let shared = Arc::new(Self {
             path: final_path.clone(),
             final_path,
-            state: Mutex::new(StreamState {
-                written: len,
-                finished: true,
-                aborted: false,
-                error: None,
-            }),
+            state: Mutex::new(StreamState { written: len, finished: true, aborted: false, error: None }),
             cond: Condvar::new(),
         });
         Some((shared, len))
@@ -77,11 +59,7 @@ impl ProgressiveStream {
     pub fn open_reader(self: &Arc<Self>) -> std::io::Result<StreamReader> {
         // The temp file moves to `final_path` once the download completes.
         let file = File::open(&self.path).or_else(|_| File::open(&self.final_path))?;
-        Ok(StreamReader {
-            shared: Arc::clone(self),
-            file,
-            pos: 0,
-        })
+        Ok(StreamReader { shared: Arc::clone(self), file, pos: 0 })
     }
 
     pub fn abort(&self) {
@@ -104,10 +82,7 @@ pub struct StreamWriter {
 impl StreamWriter {
     pub fn append(&mut self, data: &[u8]) -> std::io::Result<()> {
         if self.shared.state.lock().unwrap().aborted {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "stream aborted",
-            ));
+            return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stream aborted"));
         }
         self.file.write_all(data)?;
         self.file.flush()?;

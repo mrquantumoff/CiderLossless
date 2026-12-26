@@ -13,10 +13,7 @@ pub(super) struct ArtworkCache {
 
 impl ArtworkCache {
     pub(super) fn new() -> Self {
-        Self {
-            order: VecDeque::new(),
-            entries: HashMap::new(),
-        }
+        Self { order: VecDeque::new(), entries: HashMap::new() }
     }
 
     pub(super) fn get(&self, url: &str) -> Option<(Vec<u8>, String)> {
@@ -42,15 +39,7 @@ impl DownloadManager {
         if let Some(cached) = self.artwork_cache.lock().unwrap().get(url) {
             return Some(cached);
         }
-        let resp = self
-            .catalog
-            .http()
-            .get(url)
-            .send()
-            .await
-            .ok()?
-            .error_for_status()
-            .ok()?;
+        let resp = self.catalog.http().get(url).send().await.ok()?.error_for_status().ok()?;
         let mime = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -65,10 +54,7 @@ impl DownloadManager {
         if bytes.is_empty() {
             return None;
         }
-        self.artwork_cache
-            .lock()
-            .unwrap()
-            .insert(url.to_string(), bytes.clone(), mime.clone());
+        self.artwork_cache.lock().unwrap().insert(url.to_string(), bytes.clone(), mime.clone());
         Some((bytes, mime))
     }
 }

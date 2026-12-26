@@ -30,9 +30,13 @@ pub enum SampleFormat {
     /// Packed 24-bit (3 bytes).
     I24,
     /// 32-bit container, `valid_bits` in the most significant bits (WASAPI, ASIO Int32LSB).
-    I32 { valid_bits: u32 },
+    I32 {
+        valid_bits: u32,
+    },
     /// 32-bit container, `valid_bits` in the least significant bits (ASIO Int32LSB16..24).
-    I32Lsb { valid_bits: u32 },
+    I32Lsb {
+        valid_bits: u32,
+    },
     #[cfg_attr(not(windows), allow(dead_code))]
     F32,
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -418,7 +422,13 @@ impl Default for NativePlayer {
 impl NativePlayer {
     /// Opens the device in `mode` and plays `queue` from `start_ms` until it runs out of tracks.
     /// On error nothing is playing.
-    pub fn load(&self, queue: &Arc<PcmQueue>, start_ms: i64, mode: OutputMode, device: &str) -> Result<SinkInfo, OpenError> {
+    pub fn load(
+        &self,
+        queue: &Arc<PcmQueue>,
+        start_ms: i64,
+        mode: OutputMode,
+        device: &str,
+    ) -> Result<SinkInfo, OpenError> {
         self.stop();
         let format = queue.format();
         let shared = Shared::new(format.sample_rate, format.channels, format.bits);
@@ -441,7 +451,9 @@ impl NativePlayer {
                     // Decoding is cheap, but it must keep up while downloads keep every core busy.
                     #[cfg(windows)]
                     unsafe {
-                        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+                        use windows::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                        };
                         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                     }
                     if let Err(e) = decode_loop(reader, &shared, &commands, start_frame) {
@@ -719,12 +731,15 @@ mod tests {
         player.resume();
 
         let duration_ms = {
-            let mut src = Media::File { path: std::env::var("CL_TEST_FLAC").unwrap().into(), bit_depth: bits }.open().unwrap();
+            let mut src =
+                Media::File { path: std::env::var("CL_TEST_FLAC").unwrap().into(), bit_depth: bits }.open().unwrap();
             let (mut frames, mut buf) = (0u64, Vec::new());
             loop {
                 buf.clear();
                 let n = src.read(65536, &mut buf).unwrap();
-                if n == 0 { break; }
+                if n == 0 {
+                    break;
+                }
                 frames += n as u64;
             }
             frames * 1000 / rate as u64
@@ -749,11 +764,18 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let track = |first: i32| {
             let path = dir.join(format!("{first}.wav"));
-            let spec = hound::WavSpec { channels: 2, sample_rate: 44100, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: 44100,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
             let mut w = hound::WavWriter::create(&path, spec).unwrap();
             (first..first + 10_000).for_each(|s| w.write_sample(s).unwrap());
             w.finalize().unwrap();
-            Arc::new(QueuedTrack::open(first.to_string(), Media::File { path, bit_depth: 16 }, Default::default()).unwrap())
+            Arc::new(
+                QueuedTrack::open(first.to_string(), Media::File { path, bit_depth: 16 }, Default::default()).unwrap(),
+            )
         };
         let queue = PcmQueue::new(track(1), 16);
         queue.set_next(Some(track(10_001)));

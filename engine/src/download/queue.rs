@@ -25,9 +25,7 @@ pub(super) struct SavedJob {
 
 /// Loads a saved job list. Jobs that were running when the engine stopped are queued again.
 pub(super) fn load_saved_queue(path: &Path) -> (Vec<DownloadJob>, bool) {
-    let Some(saved) = std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<SavedQueue>(&bytes).ok())
+    let Some(saved) = std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<SavedQueue>(&bytes).ok())
     else {
         return (Vec::new(), false);
     };

@@ -7,9 +7,8 @@ use crate::alac::cbcs::{decrypt_sample_in_place, SubSamplePattern, TencInfo};
 use crate::drm::{DrmError, FairPlayKeySession};
 
 /// Standard PIFF UUID for `uuid`-wrapped `senc` boxes.
-const UUID_SENC: [u8; 16] = [
-    0xa2, 0x39, 0x4f, 0x52, 0x5a, 0x9b, 0x4f, 0x14, 0xa2, 0x44, 0x6c, 0x42, 0x7c, 0x64, 0x8d, 0xf4,
-];
+const UUID_SENC: [u8; 16] =
+    [0xa2, 0x39, 0x4f, 0x52, 0x5a, 0x9b, 0x4f, 0x14, 0xa2, 0x44, 0x6c, 0x42, 0x7c, 0x64, 0x8d, 0xf4];
 
 #[derive(Debug, Error)]
 pub enum Mp4Error {
@@ -71,9 +70,7 @@ pub fn read_box<R: Read>(r: &mut R) -> Result<Option<RawBox>, Mp4Error> {
         let mut ext = [0u8; 8];
         r.read_exact(&mut ext)?;
         let size64 = u64::from_be_bytes(ext);
-        size64
-            .checked_sub(16)
-            .ok_or_else(|| Mp4Error::Malformed("invalid largesize box".into()))?
+        size64.checked_sub(16).ok_or_else(|| Mp4Error::Malformed("invalid largesize box".into()))?
     } else if size32 >= 8 {
         size32 - 8
     } else {
@@ -107,10 +104,7 @@ fn parse_children(data: &[u8]) -> Result<Vec<RawBox>, Mp4Error> {
         if total_len < hdr_len || pos + total_len > data.len() {
             return Err(Mp4Error::Malformed("child box exceeds parent bounds".into()));
         }
-        children.push(RawBox {
-            box_type,
-            payload: data[pos + hdr_len..pos + total_len].to_vec(),
-        });
+        children.push(RawBox { box_type, payload: data[pos + hdr_len..pos + total_len].to_vec() });
         pos += total_len;
     }
     Ok(children)
@@ -215,14 +209,8 @@ pub fn read_and_transform_init<R: Read>(r: &mut R, duration_ms: u64) -> Result<I
         trex_payload.extend_from_slice(&default_sample_duration.to_be_bytes());
         trex_payload.extend_from_slice(&0u32.to_be_bytes()); // default_sample_size
         trex_payload.extend_from_slice(&0u32.to_be_bytes()); // default_sample_flags
-        let trex = RawBox {
-            box_type: *b"trex",
-            payload: trex_payload,
-        };
-        moov_children.push(RawBox {
-            box_type: *b"mvex",
-            payload: trex.to_bytes(),
-        });
+        let trex = RawBox { box_type: *b"trex", payload: trex_payload };
+        moov_children.push(RawBox { box_type: *b"mvex", payload: trex.to_bytes() });
     }
 
     moov.payload = encode_children(&moov_children);
@@ -233,11 +221,7 @@ pub fn read_and_transform_init<R: Read>(r: &mut R, duration_ms: u64) -> Result<I
     }
     moov.encode(&mut init_bytes);
 
-    Ok(InitInfo {
-        init_bytes,
-        tenc: tenc_out,
-        default_sample_duration,
-    })
+    Ok(InitInfo { init_bytes, tenc: tenc_out, default_sample_duration })
 }
 
 fn is_encryption_sample_group(b: &RawBox) -> bool {
@@ -278,9 +262,7 @@ fn transform_stsd(payload: &mut Vec<u8>) -> Result<Option<TencInfo>, Mp4Error> {
                 let (frma, scheme, tenc) = parse_sinf(&sb.payload)?;
                 if let Some(s) = scheme {
                     if s != *b"cbcs" {
-                        return Err(Mp4Error::UnsupportedScheme(
-                            String::from_utf8_lossy(&s).into_owned(),
-                        ));
+                        return Err(Mp4Error::UnsupportedScheme(String::from_utf8_lossy(&s).into_owned()));
                     }
                 }
                 if frma.is_some() {
@@ -472,11 +454,7 @@ pub fn read_next_fragment<R: Read>(r: &mut R) -> Result<Option<Fragment>, Mp4Err
                 b"emsg" | b"prft" => leading.push(b),
                 b"mdat" => {
                     let moof = moof.ok_or_else(|| Mp4Error::Malformed("mdat without preceding moof".into()))?;
-                    return Ok(Some(Fragment {
-                        leading,
-                        moof,
-                        mdat: b,
-                    }));
+                    return Ok(Some(Fragment { leading, moof, mdat: b }));
                 }
                 _ => {} // ignore sidx/free/etc. mid-stream
             },
@@ -565,10 +543,7 @@ pub fn decrypt_and_patch_fragment(
                                 frag.mdat.payload.len()
                             )));
                         }
-                        let ss = subsamples
-                            .as_ref()
-                            .and_then(|v| v.get(sample_idx))
-                            .map(|v| v.as_slice());
+                        let ss = subsamples.as_ref().and_then(|v| v.get(sample_idx)).map(|v| v.as_slice());
                         decrypt_sample_in_place(&mut frag.mdat.payload[mdat_pos..end], ss, tenc, session)?;
                         mdat_pos = end;
                         sample_idx += 1;
@@ -592,10 +567,8 @@ pub fn decrypt_and_patch_fragment(
             if let Some(existing) = traf_children.iter_mut().find(|b| &b.box_type == b"tfdt") {
                 *existing = tfdt_box;
             } else {
-                let insert_pos = traf_children
-                    .iter()
-                    .position(|b| &b.box_type == b"trun")
-                    .unwrap_or(traf_children.len());
+                let insert_pos =
+                    traf_children.iter().position(|b| &b.box_type == b"trun").unwrap_or(traf_children.len());
                 traf_children.insert(insert_pos, tfdt_box);
             }
 
@@ -638,10 +611,7 @@ fn make_tfdt_v1(base_media_decode_time: u64) -> RawBox {
     let mut payload = Vec::with_capacity(12);
     payload.extend_from_slice(&[1, 0, 0, 0]); // version = 1, flags = 0
     payload.extend_from_slice(&base_media_decode_time.to_be_bytes());
-    RawBox {
-        box_type: *b"tfdt",
-        payload,
-    }
+    RawBox { box_type: *b"tfdt", payload }
 }
 
 fn parse_and_patch_tfhd(payload: &mut [u8], fallback_dur: u32) -> Result<(u32, u32), Mp4Error> {
@@ -742,11 +712,7 @@ fn parse_trun(payload: &[u8], default_dur: u32, default_size: u32) -> Result<Par
         }
     }
 
-    Ok(ParsedTrun {
-        data_offset,
-        sample_sizes,
-        total_duration,
-    })
+    Ok(ParsedTrun { data_offset, sample_sizes, total_duration })
 }
 
 fn adjust_trun_data_offset(payload: &mut [u8], delta: i32) {
@@ -761,10 +727,7 @@ fn adjust_trun_data_offset(payload: &mut [u8], delta: i32) {
     }
 }
 
-fn find_and_parse_senc(
-    traf_children: &[RawBox],
-    iv_size: u8,
-) -> Result<Option<Vec<Vec<SubSamplePattern>>>, Mp4Error> {
+fn find_and_parse_senc(traf_children: &[RawBox], iv_size: u8) -> Result<Option<Vec<Vec<SubSamplePattern>>>, Mp4Error> {
     let senc_payload = traf_children.iter().find_map(|b| {
         if &b.box_type == b"senc" {
             Some(b.payload.as_slice())
@@ -806,10 +769,7 @@ fn find_and_parse_senc(
             let clear_bytes = u16::from_be_bytes(data[pos..pos + 2].try_into().unwrap());
             let protected_bytes = u32::from_be_bytes(data[pos + 2..pos + 6].try_into().unwrap());
             pos += 6;
-            patterns.push(SubSamplePattern {
-                clear_bytes,
-                protected_bytes,
-            });
+            patterns.push(SubSamplePattern { clear_bytes, protected_bytes });
         }
         out.push(patterns);
     }
@@ -897,8 +857,8 @@ impl<R: Read> Mp4AlacReader<R> {
 
         let magic_cookie =
             magic_cookie.ok_or_else(|| Mp4Error::Malformed("no ALAC magic cookie found in stsd".into()))?;
-        let (sample_rate, bit_depth, channels) = meta
-            .ok_or_else(|| Mp4Error::Malformed("invalid ALAC magic cookie metadata".into()))?;
+        let (sample_rate, bit_depth, channels) =
+            meta.ok_or_else(|| Mp4Error::Malformed("invalid ALAC magic cookie metadata".into()))?;
 
         Ok(Self {
             reader,
@@ -981,8 +941,7 @@ impl<R: Read> Mp4AlacReader<R> {
                             frag.mdat.payload.len()
                         )));
                     }
-                    self.pending_packets
-                        .push_back(frag.mdat.payload[mdat_pos..end].to_vec());
+                    self.pending_packets.push_back(frag.mdat.payload[mdat_pos..end].to_vec());
                     mdat_pos = end;
                 }
             }
@@ -1004,9 +963,7 @@ fn extract_alac_from_stsd(payload: &[u8]) -> Result<ExtractedAlac, Mp4Error> {
         }
         for sb in parse_children(&entry.payload[28..])? {
             if &sb.box_type == b"alac" && sb.payload.len() >= 28 {
-                let cookie = if sb.payload.len() >= 52
-                    && (sb.payload.len() == 52 || &sb.payload[32..36] == b"chan")
-                {
+                let cookie = if sb.payload.len() >= 52 && (sb.payload.len() == 52 || &sb.payload[32..36] == b"chan") {
                     sb.payload[4..52].to_vec()
                 } else {
                     sb.payload[4..28].to_vec()
@@ -1019,11 +976,7 @@ fn extract_alac_from_stsd(payload: &[u8]) -> Result<ExtractedAlac, Mp4Error> {
     Ok(None)
 }
 
-fn parse_tfhd_readonly(
-    payload: &[u8],
-    fallback_dur: u32,
-    fallback_size: u32,
-) -> Result<(u32, u32), Mp4Error> {
+fn parse_tfhd_readonly(payload: &[u8], fallback_dur: u32, fallback_size: u32) -> Result<(u32, u32), Mp4Error> {
     if payload.len() < 8 {
         return Err(Mp4Error::Malformed("tfhd too short".into()));
     }
@@ -1072,10 +1025,7 @@ mod tests {
     }
 
     fn make_box(ty: &[u8; 4], payload: Vec<u8>) -> RawBox {
-        RawBox {
-            box_type: *ty,
-            payload,
-        }
+        RawBox { box_type: *ty, payload }
     }
 
     #[test]

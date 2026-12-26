@@ -11,8 +11,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
     AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_SHAREMODE_EXCLUSIVE,
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
-    WAVEFORMATEXTENSIBLE_0,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
 };
 use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
@@ -56,7 +55,11 @@ fn wave_format(fmt: SampleFormat, rate: u32, channels: u32) -> WAVEFORMATEXTENSI
         },
         Samples: WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: fmt.precision().min(container as u32) as u16 },
         dwChannelMask: if channels == 1 { 0x4 } else { 0x3 },
-        SubFormat: if matches!(fmt, SampleFormat::F32) { KSDATAFORMAT_SUBTYPE_IEEE_FLOAT } else { KSDATAFORMAT_SUBTYPE_PCM },
+        SubFormat: if matches!(fmt, SampleFormat::F32) {
+            KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+        } else {
+            KSDATAFORMAT_SUBTYPE_PCM
+        },
     }
 }
 
@@ -108,7 +111,8 @@ fn friendly_name(dev: &IMMDevice) -> String {
 pub fn list_devices() -> Vec<OutputDevice> {
     let _com = ComGuard::init();
     let Ok(en) = enumerator() else { return Vec::new() };
-    let default_id = unsafe { en.GetDefaultAudioEndpoint(eRender, eConsole) }.map(|d| device_id(&d)).unwrap_or_default();
+    let default_id =
+        unsafe { en.GetDefaultAudioEndpoint(eRender, eConsole) }.map(|d| device_id(&d)).unwrap_or_default();
     let Ok(coll) = (unsafe { en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }) else { return Vec::new() };
     let count = unsafe { coll.GetCount() }.unwrap_or(0);
     (0..count)
@@ -184,8 +188,9 @@ fn open_client(device_id: &str, rate: u32, channels: u32, src_bits: u32) -> Resu
             break;
         }
     }
-    let format =
-        format.ok_or_else(|| OpenError::Unsupported(format!("{name} can't play {} kHz in exclusive mode", rate as f64 / 1000.0)))?;
+    let format = format.ok_or_else(|| {
+        OpenError::Unsupported(format!("{name} can't play {} kHz in exclusive mode", rate as f64 / 1000.0))
+    })?;
     let wfx = wave_format(format, rate, channels);
 
     let mut period = 0i64;
@@ -194,7 +199,14 @@ fn open_client(device_id: &str, rate: u32, channels: u32, src_bits: u32) -> Resu
     // A failed Initialize leaves the client unusable, so each attempt activates a fresh one.
     let init = |period: i64| -> windows::core::Result<IAudioClient> {
         let initialize = |client: &IAudioClient, period: i64| unsafe {
-            client.Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, period, period, &wfx.Format, None)
+            client.Initialize(
+                AUDCLNT_SHAREMODE_EXCLUSIVE,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                period,
+                period,
+                &wfx.Format,
+                None,
+            )
         };
         let client = activate()?;
         match initialize(&client, period) {
@@ -236,7 +248,13 @@ fn open_client(device_id: &str, rate: u32, channels: u32, src_bits: u32) -> Resu
     Ok(Opened { client, render, event, buffer_frames, format, device: name })
 }
 
-pub fn open(device_id: &str, rate: u32, channels: u32, src_bits: u32, shared: Arc<Shared>) -> Result<WasapiSink, OpenError> {
+pub fn open(
+    device_id: &str,
+    rate: u32,
+    channels: u32,
+    src_bits: u32,
+    shared: Arc<Shared>,
+) -> Result<WasapiSink, OpenError> {
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<Result<SinkInfo, OpenError>>();
     let device_id = device_id.to_string();
@@ -253,7 +271,8 @@ pub fn open(device_id: &str, rate: u32, channels: u32, src_bits: u32, shared: Ar
                         return;
                     }
                 };
-                let _ = tx.send(Ok(SinkInfo { device: opened.device.clone(), format: opened.format, sample_rate: rate }));
+                let _ =
+                    tx.send(Ok(SinkInfo { device: opened.device.clone(), format: opened.format, sample_rate: rate }));
                 if let Err(e) = render_loop(&opened, &shared, &stop) {
                     tracing::error!(error = %e, "WASAPI render stopped");
                     shared.fail_device(format!("Output device stopped: {e}"));
@@ -298,7 +317,10 @@ fn render_loop(o: &Opened, shared: &Shared, stop: &AtomicBool) -> windows::core:
     unsafe { o.client.Start() }?;
     while !stop.load(Ordering::SeqCst) {
         if unsafe { WaitForSingleObject(o.event, 2000) } != WAIT_OBJECT_0 {
-            return Err(windows::core::Error::new(windows::core::HRESULT(0x8000_4005u32 as i32), "device stopped responding"));
+            return Err(windows::core::Error::new(
+                windows::core::HRESULT(0x8000_4005u32 as i32),
+                "device stopped responding",
+            ));
         }
         fill(o.buffer_frames)?;
     }

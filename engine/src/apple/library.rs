@@ -128,9 +128,8 @@ pub async fn fetch_library_songs(
     if music_user_token.trim().is_empty() {
         return Err(LibraryError::AuthRequired);
     }
-    let start_url = format!(
-        "https://amp-api.music.apple.com/v1/me/library/songs?limit=100&include=catalog&l={language}"
-    );
+    let start_url =
+        format!("https://amp-api.music.apple.com/v1/me/library/songs?limit=100&include=catalog&l={language}");
     fetch_paginated_tracks(
         catalog,
         &start_url,
@@ -194,9 +193,7 @@ pub async fn fetch_library_playlists(
     if music_user_token.trim().is_empty() {
         return Err(LibraryError::AuthRequired);
     }
-    let mut url = Some(format!(
-        "https://amp-api.music.apple.com/v1/me/library/playlists?limit=100&l={language}"
-    ));
+    let mut url = Some(format!("https://amp-api.music.apple.com/v1/me/library/playlists?limit=100&l={language}"));
     let mut seen_urls = HashSet::new();
     let mut seen_ids = HashSet::new();
     let mut playlists = Vec::new();
@@ -208,9 +205,7 @@ pub async fn fetch_library_playlists(
         if !seen_urls.insert(cur_url.clone()) {
             break;
         }
-        let resp = catalog
-            .authorized_get(&cur_url, override_dev_token, Some(music_user_token))
-            .await?;
+        let resp = catalog.authorized_get(&cur_url, override_dev_token, Some(music_user_token)).await?;
         let status = resp.status().as_u16();
         if !resp.status().is_success() {
             return Err(LibraryError::ApiStatus(status));
@@ -229,10 +224,7 @@ pub async fn fetch_library_playlists(
                 .unwrap_or_else(|| id.clone());
             playlists.push(LibraryPlaylist { id, name });
         }
-        url = page
-            .next
-            .as_deref()
-            .and_then(|next| normalize_next_url(next, false, language));
+        url = page.next.as_deref().and_then(|next| normalize_next_url(next, false, language));
     }
 
     Ok(playlists)
@@ -280,12 +272,9 @@ pub async fn fetch_playlist_tracks(
         // Apple Music returns 404 on `/tracks` for an existing but empty library playlist.
         // Verify the playlist resource itself exists before treating it as empty.
         Err(LibraryError::ApiStatus(404)) if is_library => {
-            let check_url = format!(
-                "https://amp-api.music.apple.com/v1/me/library/playlists/{playlist_id}?l={language}"
-            );
-            let resp = catalog
-                .authorized_get(&check_url, override_dev_token, music_user_token)
-                .await?;
+            let check_url =
+                format!("https://amp-api.music.apple.com/v1/me/library/playlists/{playlist_id}?l={language}");
+            let resp = catalog.authorized_get(&check_url, override_dev_token, music_user_token).await?;
             if resp.status().is_success() {
                 Ok(ScanResult::default())
             } else {
@@ -306,12 +295,9 @@ pub async fn resolve_library_song(
     if music_user_token.trim().is_empty() {
         return Err(LibraryError::AuthRequired);
     }
-    let url = format!(
-        "https://amp-api.music.apple.com/v1/me/library/songs/{library_song_id}?include=catalog&l={language}"
-    );
-    let resp = catalog
-        .authorized_get(&url, override_dev_token, Some(music_user_token))
-        .await?;
+    let url =
+        format!("https://amp-api.music.apple.com/v1/me/library/songs/{library_song_id}?include=catalog&l={language}");
+    let resp = catalog.authorized_get(&url, override_dev_token, Some(music_user_token)).await?;
     let status = resp.status().as_u16();
     if !resp.status().is_success() {
         return Err(LibraryError::ApiStatus(status));
@@ -346,9 +332,7 @@ async fn fetch_paginated_tracks(
             break;
         }
 
-        let resp = catalog
-            .authorized_get(&cur_url, override_dev_token, music_user_token)
-            .await?;
+        let resp = catalog.authorized_get(&cur_url, override_dev_token, music_user_token).await?;
         let status = resp.status().as_u16();
         if !resp.status().is_success() {
             return Err(LibraryError::ApiStatus(status));
@@ -371,16 +355,10 @@ async fn fetch_paginated_tracks(
         }
         on_progress(tracks.len(), total_hint);
 
-        url = page
-            .next
-            .as_deref()
-            .and_then(|next| normalize_next_url(next, include_catalog, language));
+        url = page.next.as_deref().and_then(|next| normalize_next_url(next, include_catalog, language));
     }
 
-    Ok(ScanResult {
-        tracks,
-        skipped_unmatched,
-    })
+    Ok(ScanResult { tracks, skipped_unmatched })
 }
 
 fn resolve_item(item: &ApiMediaItem) -> Option<ResolvedTrack> {
@@ -388,12 +366,8 @@ fn resolve_item(item: &ApiMediaItem) -> Option<ResolvedTrack> {
         return None;
     }
 
-    let play_catalog_id = item
-        .attributes
-        .play_params
-        .as_ref()
-        .and_then(|p| p.catalog_id.as_deref())
-        .filter(|id| is_catalog_id(id));
+    let play_catalog_id =
+        item.attributes.play_params.as_ref().and_then(|p| p.catalog_id.as_deref()).filter(|id| is_catalog_id(id));
 
     let rel_catalog_id = item
         .relationships
@@ -436,10 +410,7 @@ fn normalize_next_url(next: &str, include_catalog: bool, language: &str) -> Opti
     }
     let base = Url::parse("https://amp-api.music.apple.com").ok()?;
     let mut url = base.join(next).ok()?;
-    let pairs: Vec<(String, String)> = url
-        .query_pairs()
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
+    let pairs: Vec<(String, String)> = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
     let has_include = pairs.iter().any(|(k, _)| k == "include");
     let has_l = pairs.iter().any(|(k, _)| k == "l");
     let has_limit = pairs.iter().any(|(k, _)| k == "limit");

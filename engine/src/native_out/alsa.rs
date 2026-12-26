@@ -114,9 +114,8 @@ impl Reservation {
         zbus::block_on(async {
             let bus = zbus::connection::Builder::session().method_timeout(Duration::from_secs(3)).build().await?;
             // Without a holder this call fails, and the name is free to take.
-            let reply = bus
-                .call_method(Some(name.as_str()), path.as_str(), Some(INTERFACE), "RequestRelease", &PRIORITY)
-                .await;
+            let reply =
+                bus.call_method(Some(name.as_str()), path.as_str(), Some(INTERFACE), "RequestRelease", &PRIORITY).await;
             if let Ok(reply) = reply {
                 if !reply.body().deserialize::<bool>()? {
                     return Err(ReserveError::Refused);
@@ -347,7 +346,8 @@ mod tests {
         let epoch = shared.epoch();
         assert!(shared.push(epoch, samples));
         shared.set_eof(epoch);
-        let sink = open(&format!("file:'{}',raw", path.display()), 96_000, channels, src_bits, Arc::clone(&shared)).unwrap();
+        let sink =
+            open(&format!("file:'{}',raw", path.display()), 96_000, channels, src_bits, Arc::clone(&shared)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !shared.ended() {
             assert!(Instant::now() < deadline, "the device consumes the audio");

@@ -73,11 +73,7 @@ pub struct PreparedStreamInfo {
 
 #[derive(Clone)]
 pub enum StreamSource {
-    LocalFile {
-        path: PathBuf,
-        total_bytes: u64,
-        content_type: &'static str,
-    },
+    LocalFile { path: PathBuf, total_bytes: u64, content_type: &'static str },
     ProgressiveWav(Arc<ProgressiveWav>),
 }
 
@@ -278,13 +274,7 @@ impl ProgressiveWav {
             }
         };
         let file = File::open(&self.path)?;
-        Ok((
-            ProgressiveWavReader {
-                wav: Arc::clone(self),
-                file,
-            },
-            total,
-        ))
+        Ok((ProgressiveWavReader { wav: Arc::clone(self), file }, total))
     }
 
     fn fail(&self, msg: String) {
@@ -382,11 +372,7 @@ fn decode_alac_to_wav<R: Read>(reader: R, duration_ms: u64, wav: &Arc<Progressiv
     let max_aligned = (MAX_WAV_DATA_BYTES / block_align) * block_align;
     let declared_data_bytes = est_frames.saturating_mul(block_align).min(max_aligned);
 
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&wav.path)?;
+    let mut file = OpenOptions::new().create(true).write(true).truncate(true).open(&wav.path)?;
 
     let initial_hdr = build_wav_header(sample_rate, wav_bits, channels as u16, declared_data_bytes as u32);
     file.write_all(&initial_hdr)?;
@@ -626,10 +612,7 @@ impl StreamManager {
         let _in_flight_guard = loop {
             {
                 let mut entries = self.entries.lock().unwrap();
-                if let Some(existing) = entries
-                    .iter_mut()
-                    .find(|e| e.key == cache_key_pair && !e.source.is_failed())
-                {
+                if let Some(existing) = entries.iter_mut().find(|e| e.key == cache_key_pair && !e.source.is_failed()) {
                     existing.last_used = Instant::now();
                     return Ok(existing.info.clone());
                 }
@@ -641,11 +624,7 @@ impl StreamManager {
                 } else {
                     let notify = Arc::new(Notify::new());
                     inflight.insert(cache_key_pair.clone(), Arc::clone(&notify));
-                    break InFlightGuard {
-                        map: &self.in_flight,
-                        key: cache_key_pair.clone(),
-                        notify,
-                    };
+                    break InFlightGuard { map: &self.in_flight, key: cache_key_pair.clone(), notify };
                 }
             };
             if let Some(notify) = wait_for {
@@ -657,11 +636,7 @@ impl StreamManager {
         if let Some((_, entry)) = self.download_index.get().and_then(|idx| idx.get(&req.track_id)) {
             let path = PathBuf::from(&entry.path);
             if let Ok(meta) = std::fs::metadata(&path) {
-                let ext = path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .map(|s| s.to_ascii_lowercase())
-                    .unwrap_or_default();
+                let ext = path.extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
                 let content_type = match ext.as_str() {
                     "flac" => Some("audio/flac"),
                     "wav" => Some("audio/wav"),
@@ -700,11 +675,7 @@ impl StreamManager {
                             local_file: true,
                         },
                     };
-                    let source = StreamSource::LocalFile {
-                        path,
-                        total_bytes: meta.len(),
-                        content_type,
-                    };
+                    let source = StreamSource::LocalFile { path, total_bytes: meta.len(), content_type };
                     self.insert_entry(cache_key_pair, info.clone(), source);
                     info!(track = %req.track_id, content_type, "Prepared local lossless stream");
                     return Ok(info);
@@ -717,10 +688,7 @@ impl StreamManager {
         }
 
         // 1. Fetch catalog metadata + HLS master playlist + select ALAC variant
-        let song = self
-            .catalog
-            .fetch_song(storefront, &req.track_id, language, req.developer_token.as_deref())
-            .await?;
+        let song = self.catalog.fetch_song(storefront, &req.track_id, language, req.developer_token.as_deref()).await?;
         let enhanced_hls = song
             .enhanced_hls
             .clone()
@@ -740,59 +708,48 @@ impl StreamManager {
             }
         }
 
-        let cache_key = format!(
-            "{}-alac-{}-{}",
-            req.track_id, variant.sample_rate, variant.bit_depth
-        );
+        let cache_key = format!("{}-alac-{}-{}", req.track_id, variant.sample_rate, variant.bit_depth);
 
         let streams_dir = self.config.cache_dir.join("streams");
         std::fs::create_dir_all(&streams_dir)?;
         let stream_id = uuid::Uuid::new_v4().to_string();
         let wav_path = streams_dir.join(format!("pcm-{stream_id}.wav"));
 
-        let (progressive_stream, wav, was_cached, initial_kbps) =
-            if let Some((cached_stream, file_len)) = ProgressiveStream::open_cached(&self.config.cache_dir, &cache_key) {
-                let kbps = if song.duration_ms > 0 {
-                    ((file_len * 8) / song.duration_ms) as u32
-                } else {
-                    variant.bitrate_kbps()
-                };
-                let wav = ProgressiveWav::new(wav_path, Some(Arc::clone(&cached_stream)));
-                (cached_stream, wav, true, kbps)
-            } else {
-                let media = CbcsMediaPlaylist::fetch(self.catalog.http(), &variant.url).await?;
-                let (stream, writer) = ProgressiveStream::create(&self.config.cache_dir, &cache_key)?;
-                let wav = ProgressiveWav::new(wav_path, Some(Arc::clone(&stream)));
-                let drm = Arc::clone(&self.drm);
-                let http = self.catalog.http().clone();
-                let track_id = req.track_id.clone();
-                let duration_ms = song.duration_ms;
-                let cache_dir = self.config.cache_dir.clone();
-                let max_cache = settings.max_cache_bytes();
-                let wav_for_err = Arc::clone(&wav);
-                let decrypt_cancel = Arc::clone(&wav.cancel);
+        let (progressive_stream, wav, was_cached, initial_kbps) = if let Some((cached_stream, file_len)) =
+            ProgressiveStream::open_cached(&self.config.cache_dir, &cache_key)
+        {
+            let kbps =
+                if song.duration_ms > 0 { ((file_len * 8) / song.duration_ms) as u32 } else { variant.bitrate_kbps() };
+            let wav = ProgressiveWav::new(wav_path, Some(Arc::clone(&cached_stream)));
+            (cached_stream, wav, true, kbps)
+        } else {
+            let media = CbcsMediaPlaylist::fetch(self.catalog.http(), &variant.url).await?;
+            let (stream, writer) = ProgressiveStream::create(&self.config.cache_dir, &cache_key)?;
+            let wav = ProgressiveWav::new(wav_path, Some(Arc::clone(&stream)));
+            let drm = Arc::clone(&self.drm);
+            let http = self.catalog.http().clone();
+            let track_id = req.track_id.clone();
+            let duration_ms = song.duration_ms;
+            let cache_dir = self.config.cache_dir.clone();
+            let max_cache = settings.max_cache_bytes();
+            let wav_for_err = Arc::clone(&wav);
+            let decrypt_cancel = Arc::clone(&wav.cancel);
 
-                tokio::task::spawn_blocking(move || {
-                    let res = decrypt_cbcs_stream(
-                        &drm,
-                        http,
-                        &track_id,
-                        &media,
-                        duration_ms,
-                        writer,
-                        move || decrypt_cancel.load(Ordering::SeqCst),
-                    );
-                    match res {
-                        Ok(_) => enforce_cache_limit(&cache_dir, max_cache),
-                        Err(e) => {
-                            warn!(track = %track_id, error = %e, "Stream ALAC decryption failed");
-                            wav_for_err.fail(e.to_string());
-                        }
-                    }
+            tokio::task::spawn_blocking(move || {
+                let res = decrypt_cbcs_stream(&drm, http, &track_id, &media, duration_ms, writer, move || {
+                    decrypt_cancel.load(Ordering::SeqCst)
                 });
+                match res {
+                    Ok(_) => enforce_cache_limit(&cache_dir, max_cache),
+                    Err(e) => {
+                        warn!(track = %track_id, error = %e, "Stream ALAC decryption failed");
+                        wav_for_err.fail(e.to_string());
+                    }
+                }
+            });
 
-                (stream, wav, false, variant.bitrate_kbps())
-            };
+            (stream, wav, false, variant.bitrate_kbps())
+        };
 
         let reader = progressive_stream.open_reader()?;
         let wav_for_decode = Arc::clone(&wav);
@@ -865,18 +822,9 @@ impl StreamManager {
                     true
                 }
             });
-            entries.push(PreparedEntry {
-                key,
-                info,
-                source,
-                last_used: Instant::now(),
-            });
+            entries.push(PreparedEntry { key, info, source, last_used: Instant::now() });
             while entries.len() > MAX_PREPARED_STREAMS {
-                if let Some((idx, _)) = entries
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.last_used)
-                {
+                if let Some((idx, _)) = entries.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
                     let removed = entries.remove(idx);
                     evicted.push(removed.source);
                 } else {
@@ -922,11 +870,7 @@ impl StreamManager {
         self.insert_entry(
             (stream_id.into(), true),
             info,
-            StreamSource::LocalFile {
-                path,
-                total_bytes: len,
-                content_type,
-            },
+            StreamSource::LocalFile { path, total_bytes: len, content_type },
         );
         len
     }
@@ -1080,10 +1024,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cl-stream-alac-e2e-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        for (sr, bd, pcm_fmt, pcm_codec) in [
-            (44_100u32, 16u32, "s16le", "pcm_s16le"),
-            (96_000u32, 24u32, "s24le", "pcm_s24le"),
-        ] {
+        for (sr, bd, pcm_fmt, pcm_codec) in
+            [(44_100u32, 16u32, "s16le", "pcm_s16le"), (96_000u32, 24u32, "s24le", "pcm_s24le")]
+        {
             let frag_m4a = dir.join(format!("test_{sr}_{bd}.m4a"));
             let ref_pcm = dir.join(format!("ref_{sr}_{bd}.pcm"));
 

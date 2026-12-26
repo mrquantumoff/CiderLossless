@@ -41,10 +41,8 @@ pub struct DownloadIndex {
 
 impl DownloadIndex {
     pub fn load(path: PathBuf) -> Self {
-        let entries = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let entries =
+            std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
         Self { path, entries: Mutex::new(entries), save_lock: Mutex::new(()) }
     }
 

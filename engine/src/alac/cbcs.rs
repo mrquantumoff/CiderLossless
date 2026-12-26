@@ -113,11 +113,7 @@ mod tests {
     #[test]
     fn full_subsample_decrypt_truncates_to_16_byte_blocks() {
         let mut data = vec![0xAAu8; 37]; // 32 bytes encrypted + 5 trailing clear bytes
-        let tenc = TencInfo {
-            default_crypt_byte_block: 0,
-            default_skip_byte_block: 0,
-            default_per_sample_iv_size: 0,
-        };
+        let tenc = TencInfo { default_crypt_byte_block: 0, default_skip_byte_block: 0, default_per_sample_iv_size: 0 };
         let mut sess = XorSession(0xFF);
         decrypt_sample_in_place(&mut data, None, &tenc, &mut sess).unwrap();
         assert!(data[..32].iter().all(|&b| b == 0x55));
@@ -127,15 +123,8 @@ mod tests {
     #[test]
     fn subsample_patterns_preserve_clear_prefix() {
         let mut data = vec![0x11u8; 40];
-        let patterns = [SubSamplePattern {
-            clear_bytes: 8,
-            protected_bytes: 32,
-        }];
-        let tenc = TencInfo {
-            default_crypt_byte_block: 0,
-            default_skip_byte_block: 0,
-            default_per_sample_iv_size: 0,
-        };
+        let patterns = [SubSamplePattern { clear_bytes: 8, protected_bytes: 32 }];
+        let tenc = TencInfo { default_crypt_byte_block: 0, default_skip_byte_block: 0, default_per_sample_iv_size: 0 };
         let mut sess = XorSession(0xFF);
         decrypt_sample_in_place(&mut data, Some(&patterns), &tenc, &mut sess).unwrap();
         assert!(data[..8].iter().all(|&b| b == 0x11));

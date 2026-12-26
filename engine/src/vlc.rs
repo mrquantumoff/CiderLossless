@@ -41,12 +41,7 @@ extern "C" {
     fn libvlc_new(argc: c_int, argv: *const *const c_char) -> *mut LibVlcInstance;
     fn libvlc_release(instance: *mut LibVlcInstance);
     fn libvlc_set_user_agent(instance: *mut LibVlcInstance, name: *const c_char, http: *const c_char);
-    fn libvlc_set_app_id(
-        instance: *mut LibVlcInstance,
-        id: *const c_char,
-        version: *const c_char,
-        icon: *const c_char,
-    );
+    fn libvlc_set_app_id(instance: *mut LibVlcInstance, id: *const c_char, version: *const c_char, icon: *const c_char);
 
     fn libvlc_media_new_callbacks(
         instance: *mut LibVlcInstance,
@@ -199,15 +194,7 @@ impl VlcPlayer {
             return Err(VlcError::PlayerFailed);
         }
 
-        Ok(Self {
-            inner: Mutex::new(VlcInner {
-                inst,
-                mp,
-                current_cb: None,
-                volume: 100,
-                muted: false,
-            }),
-        })
+        Ok(Self { inner: Mutex::new(VlcInner { inst, mp, current_cb: None, volume: 100, muted: false }) })
     }
 
     /// Plays `queue` from `start_ms` until it runs out of tracks.
@@ -314,7 +301,13 @@ impl VlcPlayer {
             let list = libvlc_audio_output_device_enum(inner.mp);
             let mut cur = list;
             while !cur.is_null() {
-                let s = |p: *mut c_char| if p.is_null() { String::new() } else { std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned() };
+                let s = |p: *mut c_char| {
+                    if p.is_null() {
+                        String::new()
+                    } else {
+                        std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+                    }
+                };
                 out.push((s((*cur).device), s((*cur).description)));
                 cur = (*cur).next;
             }
@@ -353,12 +346,7 @@ impl VlcPlayer {
             inner.muted
         };
 
-        VlcStatus {
-            position_ms: pos,
-            length_ms: len,
-            state,
-            muted,
-        }
+        VlcStatus { position_ms: pos, length_ms: len, state, muted }
     }
 
     fn detach_locked(inner: &mut VlcInner) {
@@ -383,7 +371,6 @@ impl Drop for VlcPlayer {
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {

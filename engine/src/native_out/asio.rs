@@ -91,7 +91,13 @@ struct Callbacks {
 
 #[link(name = "ole32")]
 extern "system" {
-    fn CoCreateInstance(clsid: *const GUID, outer: *mut c_void, ctx: u32, iid: *const GUID, out: *mut *mut c_void) -> HRESULT;
+    fn CoCreateInstance(
+        clsid: *const GUID,
+        outer: *mut c_void,
+        ctx: u32,
+        iid: *const GUID,
+        out: *mut *mut c_void,
+    ) -> HRESULT;
 }
 
 const CLSCTX_INPROC_SERVER: u32 = 1;
@@ -188,7 +194,9 @@ extern "C" fn buffer_switch(index: i32, _direct: i32) {
     let src_bits = ctx.shared.src_bits();
     let bytes = ctx.format.bytes();
     for (ch, info) in ctx.buffers.iter().enumerate() {
-        let out = unsafe { std::slice::from_raw_parts_mut(info.buffers[index as usize & 1] as *mut u8, ctx.buffer_frames * bytes) };
+        let out = unsafe {
+            std::slice::from_raw_parts_mut(info.buffers[index as usize & 1] as *mut u8, ctx.buffer_frames * bytes)
+        };
         for (frame, chunk) in out.chunks_exact_mut(bytes).enumerate() {
             ctx.format.encode(scratch[frame * channels + ch], src_bits, gain, chunk);
         }
@@ -202,7 +210,9 @@ extern "C" fn sample_rate_did_change(_rate: f64) {}
 
 extern "C" fn asio_message(selector: i32, value: i32, _msg: *mut c_void, _opt: *mut f64) -> i32 {
     match selector {
-        SELECTOR_SUPPORTED => matches!(value, ENGINE_VERSION | RESET_REQUEST | RESYNC_REQUEST | LATENCIES_CHANGED) as i32,
+        SELECTOR_SUPPORTED => {
+            matches!(value, ENGINE_VERSION | RESET_REQUEST | RESYNC_REQUEST | LATENCIES_CHANGED) as i32
+        }
         ENGINE_VERSION => 2,
         RESET_REQUEST => {
             let ctx = ACTIVE.load(Ordering::Acquire);
@@ -221,12 +231,8 @@ extern "C" fn buffer_switch_time_info(params: *mut c_void, index: i32, direct: i
     params
 }
 
-static CALLBACKS: Callbacks = Callbacks {
-    buffer_switch,
-    sample_rate_did_change,
-    asio_message,
-    buffer_switch_time_info,
-};
+static CALLBACKS: Callbacks =
+    Callbacks { buffer_switch, sample_rate_did_change, asio_message, buffer_switch_time_info };
 
 pub struct AsioSink {
     info: SinkInfo,
@@ -273,7 +279,8 @@ impl Drop for Driver {
 static IN_USE: AtomicBool = AtomicBool::new(false);
 
 fn start_driver(name: &str, rate: u32, channels: u32, shared: Arc<Shared>) -> Result<(Driver, Box<Ctx>), OpenError> {
-    let clsid = driver_clsid(name).ok_or_else(|| OpenError::Failed(format!("ASIO driver \"{name}\" is not registered")))?;
+    let clsid =
+        driver_clsid(name).ok_or_else(|| OpenError::Failed(format!("ASIO driver \"{name}\" is not registered")))?;
     let mut raw: *mut c_void = ptr::null_mut();
     // ASIO drivers expect their own CLSID as the interface ID.
     let hr = unsafe { CoCreateInstance(&clsid, ptr::null_mut(), CLSCTX_INPROC_SERVER, &clsid, &mut raw) };
@@ -299,10 +306,12 @@ fn start_driver(name: &str, rate: u32, channels: u32, shared: Arc<Shared>) -> Re
     if outs < channels as i32 {
         return Err(OpenError::Unsupported(format!("{name} has {outs} output channels")));
     }
-    let mut info = ChannelInfo { channel: 0, is_input: 0, is_active: 0, channel_group: 0, sample_type: -1, name: [0; 32] };
+    let mut info =
+        ChannelInfo { channel: 0, is_input: 0, is_active: 0, channel_group: 0, sample_type: -1, name: [0; 32] };
     unsafe { (vt.get_channel_info)(this, &mut info) };
-    let format = sample_format(info.sample_type)
-        .ok_or_else(|| OpenError::Unsupported(format!("{name} uses unsupported ASIO sample type {}", info.sample_type)))?;
+    let format = sample_format(info.sample_type).ok_or_else(|| {
+        OpenError::Unsupported(format!("{name} uses unsupported ASIO sample type {}", info.sample_type))
+    })?;
 
     let (mut min, mut max, mut pref, mut gran) = (0i32, 0i32, 0i32, 0i32);
     unsafe { (vt.get_buffer_size)(this, &mut min, &mut max, &mut pref, &mut gran) };
@@ -337,7 +346,11 @@ fn start_driver(name: &str, rate: u32, channels: u32, shared: Arc<Shared>) -> Re
 /// `name` empty picks the first installed driver.
 pub fn open(name: &str, rate: u32, channels: u32, shared: Arc<Shared>) -> Result<AsioSink, OpenError> {
     let name = if name.is_empty() {
-        list_drivers().into_iter().next().map(|d| d.id).ok_or_else(|| OpenError::Failed("No ASIO drivers are installed".into()))?
+        list_drivers()
+            .into_iter()
+            .next()
+            .map(|d| d.id)
+            .ok_or_else(|| OpenError::Failed("No ASIO drivers are installed".into()))?
     } else {
         name.to_string()
     };

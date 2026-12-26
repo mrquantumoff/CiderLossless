@@ -55,12 +55,7 @@ pub async fn pick_folder(initial_dir: &Path) -> Result<Option<PathBuf>, FolderPi
         ),
         (
             "yad",
-            vec![
-                "--file".into(),
-                "--directory".into(),
-                format!("--title={title}"),
-                format!("--filename={with_slash}"),
-            ],
+            vec!["--file".into(), "--directory".into(), format!("--title={title}"), format!("--filename={with_slash}")],
         ),
     ];
 

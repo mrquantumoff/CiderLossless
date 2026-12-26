@@ -169,14 +169,9 @@ pub struct SettingsStore {
 impl SettingsStore {
     /// Loads `path`, falling back to `defaults` when it is missing or unreadable.
     pub fn load(path: PathBuf, defaults: EngineSettings) -> Self {
-        let current = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(defaults);
-        Self {
-            path,
-            current: RwLock::new(current),
-        }
+        let current =
+            std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(defaults);
+        Self { path, current: RwLock::new(current) }
     }
 
     pub fn get(&self) -> EngineSettings {
@@ -215,7 +210,9 @@ impl SettingsStore {
             }
             let expanded = expand_tilde(trimmed);
             if !expanded.is_absolute() {
-                return Err(SettingsError::Invalid("download folder must be an absolute path (or start with ~/ )".into()));
+                return Err(SettingsError::Invalid(
+                    "download folder must be an absolute path (or start with ~/ )".into(),
+                ));
             }
             if let Err(e) = std::fs::create_dir_all(&expanded) {
                 return Err(SettingsError::Invalid(format!(
@@ -268,9 +265,7 @@ impl SettingsStore {
         }
         if let Some(mins) = patch.playlist_sync_interval_mins {
             if mins > 1440 {
-                return Err(SettingsError::Invalid(
-                    "Playlist sync interval must be between 0 and 1440 minutes".into(),
-                ));
+                return Err(SettingsError::Invalid("Playlist sync interval must be between 0 and 1440 minutes".into()));
             }
             next.playlist_sync_interval_mins = mins;
         }
@@ -286,10 +281,7 @@ impl SettingsStore {
     }
 
     pub fn acknowledge_download_tos(&self) -> Result<EngineSettings, SettingsError> {
-        self.update(SettingsPatch {
-            download_tos_acknowledged: Some(true),
-            ..Default::default()
-        })
+        self.update(SettingsPatch { download_tos_acknowledged: Some(true), ..Default::default() })
     }
 }
 
@@ -303,22 +295,12 @@ mod tests {
         let path = dir.join("settings.json");
         let store = SettingsStore::load(path.clone(), EngineSettings::default());
 
-        assert!(store
-            .update(SettingsPatch { storefront: Some("usa".into()), ..Default::default() })
-            .is_err());
-        assert!(store
-            .update(SettingsPatch { max_cache_mb: Some(1), ..Default::default() })
-            .is_err());
-        assert!(store
-            .update(SettingsPatch { flac_compression_level: Some(9), ..Default::default() })
-            .is_err());
-        assert!(store
-            .update(SettingsPatch { download_dir: Some("".into()), ..Default::default() })
-            .is_err());
+        assert!(store.update(SettingsPatch { storefront: Some("usa".into()), ..Default::default() }).is_err());
+        assert!(store.update(SettingsPatch { max_cache_mb: Some(1), ..Default::default() }).is_err());
+        assert!(store.update(SettingsPatch { flac_compression_level: Some(9), ..Default::default() }).is_err());
+        assert!(store.update(SettingsPatch { download_dir: Some("".into()), ..Default::default() }).is_err());
         for bad in [0, MAX_PARALLEL_DOWNLOADS + 1] {
-            assert!(store
-                .update(SettingsPatch { max_parallel_downloads: Some(bad), ..Default::default() })
-                .is_err());
+            assert!(store.update(SettingsPatch { max_parallel_downloads: Some(bad), ..Default::default() }).is_err());
         }
         assert!(store
             .update(SettingsPatch { download_dir: Some("relative/folder".into()), ..Default::default() })

@@ -16,8 +16,7 @@ use tracing::{info, warn};
 
 use crate::apple::catalog::CatalogClient;
 use crate::apple::library::{
-    fetch_library_playlists, fetch_library_songs, fetch_playlist_tracks, LibraryError,
-    LibraryPlaylist,
+    fetch_library_playlists, fetch_library_songs, fetch_playlist_tracks, LibraryError, LibraryPlaylist,
 };
 use crate::download::{DownloadError, DownloadManager};
 use crate::download_index::DownloadIndex;
@@ -114,10 +113,7 @@ pub struct PlaylistSyncManager {
 }
 
 fn unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 fn valid_storefront(raw: &str) -> Option<String> {
@@ -130,10 +126,7 @@ fn valid_storefront(raw: &str) -> Option<String> {
 }
 
 fn load_saved(path: &Path) -> SavedSyncState {
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<SavedSyncState>(&bytes).ok())
-        .unwrap_or_default()
+    std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<SavedSyncState>(&bytes).ok()).unwrap_or_default()
 }
 
 fn build_status(st: &SyncRuntimeState) -> PlaylistSyncStatus {
@@ -241,13 +234,7 @@ impl PlaylistSyncManager {
         if is_library && self.drm.music_user_token().is_none() {
             return Err(DownloadError::NoMusicToken);
         }
-        let name = req
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&id)
-            .to_string();
+        let name = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&id).to_string();
         let storefront = req.storefront.as_deref().and_then(valid_storefront);
 
         let saved_copy = {
@@ -322,15 +309,10 @@ impl PlaylistSyncManager {
         if !self.drm.is_ready() {
             return Err(DownloadError::DrmNotReady);
         }
-        let token = self
-            .drm
-            .music_user_token()
-            .ok_or(DownloadError::NoMusicToken)?;
+        let token = self.drm.music_user_token().ok_or(DownloadError::NoMusicToken)?;
         let language = self.settings.get().language;
         let cancel = AtomicBool::new(false);
-        fetch_library_playlists(&self.catalog, &token, None, &language, &cancel)
-            .await
-            .map_err(map_lib_err)
+        fetch_library_playlists(&self.catalog, &token, None, &language, &cancel).await.map_err(map_lib_err)
     }
 
     fn spawn_sync_loop(mgr: Arc<Self>) {
@@ -354,8 +336,7 @@ impl PlaylistSyncManager {
                         mgr.run_sync_cycle(manual).await;
                     } else if mgr.drm.is_signing_in() {
                         // Session is still resuming; check back shortly.
-                        let _ = tokio::time::timeout(Duration::from_secs(3), mgr.notify.notified())
-                            .await;
+                        let _ = tokio::time::timeout(Duration::from_secs(3), mgr.notify.notified()).await;
                         continue;
                     }
                 }
@@ -393,11 +374,8 @@ impl PlaylistSyncManager {
         self.emit();
 
         let settings = self.settings.get();
-        let default_sf = self
-            .drm
-            .storefront_id()
-            .or_else(|| valid_storefront(&settings.storefront))
-            .unwrap_or_else(|| "us".into());
+        let default_sf =
+            self.drm.storefront_id().or_else(|| valid_storefront(&settings.storefront)).unwrap_or_else(|| "us".into());
         let language = settings.language.clone();
         let music_token = self.drm.music_user_token();
         let cancel = AtomicBool::new(false);
@@ -407,15 +385,10 @@ impl PlaylistSyncManager {
         let mut fetched_library_playlists: HashMap<String, Vec<String>> = HashMap::new();
         let mut newly_removed: Vec<String> = Vec::new();
         let mut active_in_synced: HashSet<String> = HashSet::new();
-        let mut updated_playlists: HashMap<String, Result<(Vec<String>, usize), String>> =
-            HashMap::new();
+        let mut updated_playlists: HashMap<String, Result<(Vec<String>, usize), String>> = HashMap::new();
 
         for playlist in &playlists {
-            let sf = playlist
-                .storefront
-                .as_deref()
-                .and_then(valid_storefront)
-                .unwrap_or_else(|| default_sf.clone());
+            let sf = playlist.storefront.as_deref().and_then(valid_storefront).unwrap_or_else(|| default_sf.clone());
             {
                 let mut st = self.state.lock().unwrap();
                 st.message = Some(format!("Syncing {}…", playlist.name));
@@ -435,10 +408,8 @@ impl PlaylistSyncManager {
             .await
             {
                 Ok(scan) => {
-                    let current_ids: Vec<String> =
-                        scan.tracks.iter().map(|t| t.track_id.clone()).collect();
-                    let current_set: HashSet<&str> =
-                        current_ids.iter().map(String::as_str).collect();
+                    let current_ids: Vec<String> = scan.tracks.iter().map(|t| t.track_id.clone()).collect();
+                    let current_set: HashSet<&str> = current_ids.iter().map(String::as_str).collect();
                     for id in &current_ids {
                         active_in_synced.insert(id.clone());
                     }
@@ -446,8 +417,7 @@ impl PlaylistSyncManager {
                         fetched_library_playlists.insert(playlist.id.clone(), current_ids.clone());
                     }
 
-                    let prev_set: HashSet<&str> =
-                        playlist.track_ids.iter().map(String::as_str).collect();
+                    let prev_set: HashSet<&str> = playlist.track_ids.iter().map(String::as_str).collect();
                     if playlist.initialized {
                         for old_id in &playlist.track_ids {
                             if !current_set.contains(old_id.as_str()) {
@@ -459,11 +429,7 @@ impl PlaylistSyncManager {
                     // Enqueue newly added tracks (and on first or manual sync, any missing track).
                     let group = format!(
                         "{}:{}",
-                        if playlist.is_library {
-                            "library-playlists"
-                        } else {
-                            "playlists"
-                        },
+                        if playlist.is_library { "library-playlists" } else { "playlists" },
                         playlist.id
                     );
                     let newly_added_tracks: Vec<_> = scan
@@ -473,11 +439,7 @@ impl PlaylistSyncManager {
                         .cloned()
                         .collect();
                     let remaining_tracks: Vec<_> = if playlist.initialized {
-                        scan.tracks
-                            .iter()
-                            .filter(|t| prev_set.contains(t.track_id.as_str()))
-                            .cloned()
-                            .collect()
+                        scan.tracks.iter().filter(|t| prev_set.contains(t.track_id.as_str())).cloned().collect()
                     } else {
                         Vec::new()
                     };
@@ -551,8 +513,7 @@ impl PlaylistSyncManager {
         if !pending_candidates.is_empty() {
             if !all_fetched {
                 warn!("Deferring orphan removal because a synced playlist failed to fetch");
-                cycle_error =
-                    Some("One or more synced playlists could not be checked; skipped deletions".into());
+                cycle_error = Some("One or more synced playlists could not be checked; skipped deletions".into());
             } else {
                 {
                     let mut st = self.state.lock().unwrap();
@@ -589,9 +550,8 @@ impl PlaylistSyncManager {
                     }
                     Err(err) => {
                         warn!(error = %err, "Library/playlist check failed; deferring orphan removal");
-                        cycle_error = Some(format!(
-                            "Skipped deleting removed songs because library check failed: {err}"
-                        ));
+                        cycle_error =
+                            Some(format!("Skipped deleting removed songs because library check failed: {err}"));
                     }
                 }
             }
@@ -609,11 +569,7 @@ impl PlaylistSyncManager {
         };
         self.save_locked(&saved_copy);
         if total_added > 0 || total_removed > 0 {
-            info!(
-                added = total_added,
-                removed = total_removed,
-                "Playlist sync completed"
-            );
+            info!(added = total_added, removed = total_removed, "Playlist sync completed");
         }
         self.emit();
     }
@@ -632,22 +588,18 @@ impl PlaylistSyncManager {
         already_fetched_library_playlists: &HashMap<String, Vec<String>>,
         cancel: &AtomicBool,
     ) -> Result<HashSet<String>, LibraryError> {
-        let token = music_token
-            .filter(|t| !t.trim().is_empty())
-            .ok_or(LibraryError::AuthRequired)?;
+        let token = music_token.filter(|t| !t.trim().is_empty()).ok_or(LibraryError::AuthRequired)?;
 
         let mut keep_ids = synced_track_ids.clone();
 
         // 1. All songs saved anywhere in the user's Apple Music library (songs + saved albums).
-        let library_songs =
-            fetch_library_songs(&self.catalog, token, None, language, cancel, |_, _| {}).await?;
+        let library_songs = fetch_library_songs(&self.catalog, token, None, language, cancel, |_, _| {}).await?;
         for t in library_songs.tracks {
             keep_ids.insert(t.track_id);
         }
 
         // 2. All songs in every playlist in the user's library (even playlists not synced).
-        let lib_playlists =
-            fetch_library_playlists(&self.catalog, token, None, language, cancel).await?;
+        let lib_playlists = fetch_library_playlists(&self.catalog, token, None, language, cancel).await?;
         for pl in lib_playlists {
             if let Some(cached) = already_fetched_library_playlists.get(&pl.id) {
                 for id in cached {
@@ -655,17 +607,9 @@ impl PlaylistSyncManager {
                 }
                 continue;
             }
-            let scan = fetch_playlist_tracks(
-                &self.catalog,
-                storefront,
-                &pl.id,
-                true,
-                Some(token),
-                None,
-                language,
-                cancel,
-            )
-            .await?;
+            let scan =
+                fetch_playlist_tracks(&self.catalog, storefront, &pl.id, true, Some(token), None, language, cancel)
+                    .await?;
             for t in scan.tracks {
                 keep_ids.insert(t.track_id);
             }
@@ -704,11 +648,8 @@ fn delete_orphaned_tracks(
             continue;
         }
 
-        let is_playing = playing_track_id.is_some_and(|pid| {
-            pid == canonical_id
-                || pid == candidate
-                || entry.aliases.iter().any(|a| a == pid)
-        });
+        let is_playing = playing_track_id
+            .is_some_and(|pid| pid == canonical_id || pid == candidate || entry.aliases.iter().any(|a| a == pid));
         if is_playing {
             info!(track = %canonical_id, "Deferring deletion of currently playing track");
             deferred.push(candidate.clone());
@@ -716,12 +657,9 @@ fn delete_orphaned_tracks(
         }
 
         // If another kept catalog entry points at the exact same file on disk, keep the file.
-        let shared_with_kept = index
-            .entries_sharing_path(&entry.path, &canonical_id)
-            .into_iter()
-            .any(|(other_id, other_entry)| {
-                keep_ids.contains(&other_id)
-                    || other_entry.aliases.iter().any(|a| keep_ids.contains(a))
+        let shared_with_kept =
+            index.entries_sharing_path(&entry.path, &canonical_id).into_iter().any(|(other_id, other_entry)| {
+                keep_ids.contains(&other_id) || other_entry.aliases.iter().any(|a| keep_ids.contains(a))
             });
         if shared_with_kept {
             info!(
@@ -771,11 +709,7 @@ fn delete_orphaned_tracks(
     OrphanCleanupOutcome { removed, deferred }
 }
 
-fn is_inside_download_dir(
-    file_path: &Path,
-    download_dir: &Path,
-    canonical_root: Option<&Path>,
-) -> bool {
+fn is_inside_download_dir(file_path: &Path, download_dir: &Path, canonical_root: Option<&Path>) -> bool {
     if let (Some(root), Ok(canon_file)) = (canonical_root, std::fs::canonicalize(file_path)) {
         return canon_file.starts_with(root) && canon_file != root;
     }
@@ -797,11 +731,8 @@ fn delete_track_files(audio_path: &Path, download_dir: &Path) -> std::io::Result
     let root_canon = std::fs::canonicalize(download_dir).ok();
     let mut dir = audio_path.parent();
     while let Some(d) = dir {
-        let is_root = d == download_dir
-            || root_canon
-                .as_deref()
-                .zip(std::fs::canonicalize(d).ok())
-                .is_some_and(|(r, c)| r == c);
+        let is_root =
+            d == download_dir || root_canon.as_deref().zip(std::fs::canonicalize(d).ok()).is_some_and(|(r, c)| r == c);
         if is_root {
             break;
         }
@@ -874,24 +805,14 @@ mod tests {
         index.record("501", None, make_entry(&f_shared, vec![]));
         index.record("600", None, make_entry(&outside, vec![]));
 
-        let keep: HashSet<String> = ["200", "300_old", "501"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let candidates: Vec<String> = ["100", "200", "300", "400", "500", "600"]
-            .into_iter()
-            .map(String::from)
-            .collect();
+        let keep: HashSet<String> = ["200", "300_old", "501"].into_iter().map(String::from).collect();
+        let candidates: Vec<String> =
+            ["100", "200", "300", "400", "500", "600"].into_iter().map(String::from).collect();
 
         let mut purged = Vec::new();
-        let outcome = delete_orphaned_tracks(
-            &candidates,
-            &keep,
-            Some("400"),
-            &dl_dir,
-            &index,
-            |id, _| purged.push(id.to_string()),
-        );
+        let outcome = delete_orphaned_tracks(&candidates, &keep, Some("400"), &dl_dir, &index, |id, _| {
+            purged.push(id.to_string())
+        });
 
         assert_eq!(outcome.removed, 1);
         assert_eq!(outcome.deferred, vec!["400".to_string()]);

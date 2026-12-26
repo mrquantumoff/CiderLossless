@@ -23,9 +23,9 @@ use tracing::info;
 use crate::apple::catalog::CatalogClient;
 use crate::cache;
 use crate::config::EngineConfig;
-use crate::download::{DownloadLookupItem, DownloadLookupRequest, 
-    self, AlbumDownloadRequest, DownloadError, DownloadItemStatus, DownloadManager,
-    DownloadSummary, DownloadsPage, EnqueueRequest, FolderPickerError, LibraryDownloadRequest,
+use crate::download::{
+    self, AlbumDownloadRequest, DownloadError, DownloadItemStatus, DownloadLookupItem, DownloadLookupRequest,
+    DownloadManager, DownloadSummary, DownloadsPage, EnqueueRequest, FolderPickerError, LibraryDownloadRequest,
     PlaylistDownloadRequest,
 };
 use crate::drm::{DrmManager, DrmStatusSnapshot};
@@ -341,13 +341,7 @@ async fn handle_track_info(
             let has_lossless = song.has_lossless();
             let has_hi_res = song.has_hi_res();
             let has_atmos = song.has_atmos();
-            Json(TrackInfoResp {
-                song,
-                has_lossless,
-                has_hi_res,
-                has_atmos,
-            })
-            .into_response()
+            Json(TrackInfoResp { song, has_lossless, has_hi_res, has_atmos }).into_response()
         }
         Err(e) => err_json(StatusCode::BAD_GATEWAY, e.to_string()),
     }
@@ -427,7 +421,10 @@ struct NormalizationReq {
     target_lufs: Option<f64>,
 }
 
-async fn handle_normalization(State(state): State<AppState>, Json(req): Json<NormalizationReq>) -> Json<PlaybackSnapshot> {
+async fn handle_normalization(
+    State(state): State<AppState>,
+    Json(req): Json<NormalizationReq>,
+) -> Json<PlaybackSnapshot> {
     state.playback.set_normalization(req.enabled, req.target_lufs);
     Json(state.playback.snapshot())
 }
@@ -436,10 +433,7 @@ async fn handle_playback_status(State(state): State<AppState>) -> Json<PlaybackS
     Json(state.playback.snapshot())
 }
 
-async fn handle_stream_prepare(
-    State(state): State<AppState>,
-    Json(req): Json<PrepareStreamRequest>,
-) -> Response {
+async fn handle_stream_prepare(State(state): State<AppState>, Json(req): Json<PrepareStreamRequest>) -> Response {
     info!(track_id = %req.track_id, "Lossless HTTP stream prepare requested");
     match state.streams.prepare_track(req).await {
         Ok(info) => Json(info).into_response(),
@@ -447,10 +441,7 @@ async fn handle_stream_prepare(
     }
 }
 
-async fn handle_stream_head(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
+async fn handle_stream_head(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let Some(source) = state.streams.get_source(&id) else {
         return err_json(StatusCode::NOT_FOUND, "Stream not found");
     };
@@ -470,11 +461,7 @@ async fn handle_stream_head(
         .unwrap()
 }
 
-async fn handle_stream_get(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> Response {
+async fn handle_stream_get(State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap) -> Response {
     let Some(source) = state.streams.get_source(&id) else {
         return err_json(StatusCode::NOT_FOUND, "Stream not found");
     };
@@ -485,9 +472,7 @@ async fn handle_stream_get(
         Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
-    let range_hdr = headers
-        .get(header::RANGE)
-        .and_then(|v| v.to_str().ok());
+    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
 
     let (status, start, end) = if let Some(hdr) = range_hdr {
         match parse_byte_range(hdr, total) {
@@ -559,10 +544,7 @@ struct DownloadsQuery {
     limit: Option<usize>,
 }
 
-async fn handle_downloads_list(
-    State(state): State<AppState>,
-    Query(q): Query<DownloadsQuery>,
-) -> Json<DownloadsPage> {
+async fn handle_downloads_list(State(state): State<AppState>, Query(q): Query<DownloadsQuery>) -> Json<DownloadsPage> {
     Json(state.downloads.list(q.status, q.offset.unwrap_or(0), q.limit.unwrap_or(100)))
 }
 
@@ -582,48 +564,24 @@ async fn handle_downloads_ack_tos(State(state): State<AppState>) -> Response {
 
 fn download_err_response(err: DownloadError) -> Response {
     match err {
-        DownloadError::TosRequired => err_json_code(
-            StatusCode::PRECONDITION_FAILED,
-            "tos_required",
-            err.to_string(),
-        ),
-        DownloadError::DrmNotReady => err_json_code(
-            StatusCode::PRECONDITION_FAILED,
-            "drm_not_ready",
-            err.to_string(),
-        ),
-        DownloadError::NoMusicToken => err_json_code(
-            StatusCode::UNAUTHORIZED,
-            "no_music_token",
-            err.to_string(),
-        ),
-        DownloadError::AuthFailed(msg) => {
-            err_json_code(StatusCode::UNAUTHORIZED, "auth_failed", msg)
-        }
-        DownloadError::AlreadyScanning => err_json_code(
-            StatusCode::CONFLICT,
-            "already_scanning",
-            err.to_string(),
-        ),
+        DownloadError::TosRequired => err_json_code(StatusCode::PRECONDITION_FAILED, "tos_required", err.to_string()),
+        DownloadError::DrmNotReady => err_json_code(StatusCode::PRECONDITION_FAILED, "drm_not_ready", err.to_string()),
+        DownloadError::NoMusicToken => err_json_code(StatusCode::UNAUTHORIZED, "no_music_token", err.to_string()),
+        DownloadError::AuthFailed(msg) => err_json_code(StatusCode::UNAUTHORIZED, "auth_failed", msg),
+        DownloadError::AlreadyScanning => err_json_code(StatusCode::CONFLICT, "already_scanning", err.to_string()),
         DownloadError::BadRequest(msg) => err_json_code(StatusCode::BAD_REQUEST, "bad_request", msg),
         DownloadError::Upstream(msg) => err_json_code(StatusCode::BAD_GATEWAY, "upstream_error", msg),
     }
 }
 
-async fn handle_downloads_enqueue(
-    State(state): State<AppState>,
-    Json(req): Json<EnqueueRequest>,
-) -> Response {
+async fn handle_downloads_enqueue(State(state): State<AppState>, Json(req): Json<EnqueueRequest>) -> Response {
     match state.downloads.enqueue(req) {
         Ok(summary) => (StatusCode::ACCEPTED, Json(summary)).into_response(),
         Err(err) => download_err_response(err),
     }
 }
 
-async fn handle_downloads_album(
-    State(state): State<AppState>,
-    Json(req): Json<AlbumDownloadRequest>,
-) -> Response {
+async fn handle_downloads_album(State(state): State<AppState>, Json(req): Json<AlbumDownloadRequest>) -> Response {
     match state.downloads.start_album_download(req).await {
         Ok(summary) => (StatusCode::ACCEPTED, Json(summary)).into_response(),
         Err(err) => download_err_response(err),
@@ -672,18 +630,12 @@ struct RetryReq {
     id: Option<String>,
 }
 
-async fn handle_downloads_retry(
-    State(state): State<AppState>,
-    req: Option<Json<RetryReq>>,
-) -> Json<DownloadSummary> {
+async fn handle_downloads_retry(State(state): State<AppState>, req: Option<Json<RetryReq>>) -> Json<DownloadSummary> {
     let id = req.and_then(|Json(r)| r.id);
     Json(state.downloads.retry_failed(id.as_deref()))
 }
 
-async fn handle_downloads_item_cancel(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
+async fn handle_downloads_item_cancel(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     if state.downloads.cancel_item(&id) {
         Json(state.downloads.summary()).into_response()
     } else {
@@ -703,10 +655,8 @@ async fn handle_downloads_pick_folder(State(state): State<AppState>) -> Response
     match download::pick_folder(&cur_dir).await {
         Ok(Some(chosen)) => {
             let chosen_str = chosen.to_string_lossy().into_owned();
-            match state.settings.update(SettingsPatch {
-                download_dir: Some(chosen_str.clone()),
-                ..Default::default()
-            }) {
+            match state.settings.update(SettingsPatch { download_dir: Some(chosen_str.clone()), ..Default::default() })
+            {
                 Ok(updated) => Json(PickFolderResp {
                     cancelled: false,
                     path: Some(updated.download_dir.clone()),
@@ -716,12 +666,7 @@ async fn handle_downloads_pick_folder(State(state): State<AppState>) -> Response
                 Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
             }
         }
-        Ok(None) => Json(PickFolderResp {
-            cancelled: true,
-            path: None,
-            settings: None,
-        })
-        .into_response(),
+        Ok(None) => Json(PickFolderResp { cancelled: true, path: None, settings: None }).into_response(),
         Err(FolderPickerError::Unavailable) => err_json_code(
             StatusCode::NOT_IMPLEMENTED,
             "picker_unavailable",
@@ -868,9 +813,7 @@ impl Drop for ClientGuard {
     }
 }
 
-async fn handle_events(
-    State(state): State<AppState>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+async fn handle_events(State(state): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     fn event(payload: &CombinedEvent) -> Event {
         Event::default().event("state").data(serde_json::to_string(payload).unwrap_or_default())
     }
@@ -945,9 +888,11 @@ mod tests {
         let drm = DrmManager::new(cfg.drm_base_dir.clone(), cfg.lib64_dir.clone(), cfg.linker_dir.clone());
         let catalog = Arc::new(CatalogClient::new());
         let vlc = Arc::new(VlcPlayer::new().expect("libvlc available"));
-        let playback = PlaybackManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm), vlc);
+        let playback =
+            PlaybackManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm), vlc);
         let streams = StreamManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm));
-        let downloads = DownloadManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm), false);
+        let downloads =
+            DownloadManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm), false);
         let playlist_sync = PlaylistSyncManager::new(
             tmp.join("playlist-sync.json"),
             Arc::clone(&settings),
@@ -973,23 +918,22 @@ mod tests {
             clients: Arc::new(AtomicUsize::new(0)),
         });
 
-        let resp = app
-            .clone()
-            .oneshot(Request::builder().uri("/api/v1/health").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let resp =
+            app.clone().oneshot(Request::builder().uri("/api/v1/health").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
         // Cider's loopback origin is allowed; an arbitrary website is not.
         let cors = |origin: &'static str| {
             let app = app.clone();
             async move {
-                app.oneshot(Request::builder().uri("/api/v1/health").header("origin", origin).body(Body::empty()).unwrap())
-                    .await
-                    .unwrap()
-                    .headers()
-                    .get("access-control-allow-origin")
-                    .cloned()
+                app.oneshot(
+                    Request::builder().uri("/api/v1/health").header("origin", origin).body(Body::empty()).unwrap(),
+                )
+                .await
+                .unwrap()
+                .headers()
+                .get("access-control-allow-origin")
+                .cloned()
             }
         };
         assert!(cors("http://127.0.0.1:10767").await.is_some());
@@ -1094,13 +1038,7 @@ mod tests {
 
         let resp = app
             .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/downloads/library")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(Request::builder().method("POST").uri("/api/v1/downloads/library").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
@@ -1109,11 +1047,7 @@ mod tests {
         let resp = app
             .clone()
             .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/downloads/acknowledge-tos")
-                    .body(Body::empty())
-                    .unwrap(),
+                Request::builder().method("POST").uri("/api/v1/downloads/acknowledge-tos").body(Body::empty()).unwrap(),
             )
             .await
             .unwrap();
@@ -1126,7 +1060,9 @@ mod tests {
                     .method("POST")
                     .uri("/api/v1/downloads/enqueue")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"tracks":[{"track_id":"111","title":"One"},{"track_id":"222","title":"Two"}]}"#))
+                    .body(Body::from(
+                        r#"{"tracks":[{"track_id":"111","title":"One"},{"track_id":"222","title":"Two"}]}"#,
+                    ))
                     .unwrap(),
             )
             .await
@@ -1146,13 +1082,7 @@ mod tests {
 
         let resp = app
             .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/downloads/cancel")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(Request::builder().method("POST").uri("/api/v1/downloads/cancel").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -1202,13 +1132,7 @@ mod tests {
 
         let resp = app
             .clone()
-            .oneshot(
-                Request::builder()
-                    .method("HEAD")
-                    .uri("/api/v1/stream/test-stream")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(Request::builder().method("HEAD").uri("/api/v1/stream/test-stream").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -1244,10 +1168,8 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
 
-        let resp = app
-            .oneshot(Request::builder().uri("/api/v1/stream/missing").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let resp =
+            app.oneshot(Request::builder().uri("/api/v1/stream/missing").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
         let _ = std::fs::remove_dir_all(&tmp);

@@ -120,18 +120,12 @@ pub async fn fetch_track_lyrics(
     override_dev_token: Option<&str>,
 ) -> Result<Option<TrackLyrics>, CatalogError> {
     let endpoints = [
-        format!(
-            "https://amp-api.music.apple.com/v1/catalog/{storefront}/songs/{song_id}/syllable-lyrics?l={language}"
-        ),
-        format!(
-            "https://amp-api.music.apple.com/v1/catalog/{storefront}/songs/{song_id}/lyrics?l={language}"
-        ),
+        format!("https://amp-api.music.apple.com/v1/catalog/{storefront}/songs/{song_id}/syllable-lyrics?l={language}"),
+        format!("https://amp-api.music.apple.com/v1/catalog/{storefront}/songs/{song_id}/lyrics?l={language}"),
     ];
 
     for url in &endpoints {
-        let resp = catalog
-            .authorized_get(url, override_dev_token, music_user_token)
-            .await?;
+        let resp = catalog.authorized_get(url, override_dev_token, music_user_token).await?;
         let status = resp.status().as_u16();
         if status == 404 {
             continue;
@@ -141,11 +135,7 @@ pub async fn fetch_track_lyrics(
         }
 
         let parsed: ApiLyricsResp = resp.json().await?;
-        let ttml = parsed
-            .data
-            .into_iter()
-            .filter_map(|item| item.attributes.ttml)
-            .find(|t| !t.trim().is_empty());
+        let ttml = parsed.data.into_iter().filter_map(|item| item.attributes.ttml).find(|t| !t.trim().is_empty());
 
         if let Some(ttml) = ttml {
             if let Some(lyrics) = parse_ttml(&ttml) {
@@ -213,11 +203,7 @@ pub fn parse_ttml(ttml: &str) -> Option<TrackLyrics> {
                             }
                         }
                         span_skip_stack.clear();
-                        current_p = Some(PendingParagraph {
-                            begin_ms,
-                            end_ms,
-                            text: String::new(),
-                        });
+                        current_p = Some(PendingParagraph { begin_ms, end_ms, text: String::new() });
                     }
                     b"span" if current_p.is_some() => {
                         let parent_skip = span_skip_stack.last().copied().unwrap_or(false);
@@ -275,11 +261,7 @@ pub fn parse_ttml(ttml: &str) -> Option<TrackLyrics> {
                         if let Some(p) = current_p.take() {
                             let normalized = normalize_line_whitespace(&p.text);
                             if !normalized.is_empty() {
-                                lines.push(LyricLine {
-                                    begin_ms: p.begin_ms,
-                                    end_ms: p.end_ms,
-                                    text: normalized,
-                                });
+                                lines.push(LyricLine { begin_ms: p.begin_ms, end_ms: p.end_ms, text: normalized });
                             }
                         }
                         span_skip_stack.clear();
@@ -332,11 +314,7 @@ pub fn parse_ttml_timestamp(raw: &str) -> Option<u64> {
             let h = hour.parse::<u64>().ok()?;
             let m = min.parse::<u64>().ok()?;
             let s_ms = parse_seconds_ms(sec)?;
-            Some(
-                h.saturating_mul(3_600_000)
-                    .saturating_add(m.saturating_mul(60_000))
-                    .saturating_add(s_ms),
-            )
+            Some(h.saturating_mul(3_600_000).saturating_add(m.saturating_mul(60_000)).saturating_add(s_ms))
         }
         _ => None,
     }

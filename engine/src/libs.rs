@@ -34,10 +34,7 @@ pub struct LibFetcher {
 
 impl LibFetcher {
     pub fn new(lib64_dir: PathBuf) -> Arc<Self> {
-        Arc::new(Self {
-            lib64_dir,
-            status: Mutex::new(FetchStatus { state: FetchState::Idle, message: None }),
-        })
+        Arc::new(Self { lib64_dir, status: Mutex::new(FetchStatus { state: FetchState::Idle, message: None }) })
     }
 
     pub fn status(&self) -> FetchStatus {
@@ -133,9 +130,10 @@ impl Lock {
             }
             let mut parts = line.split_whitespace();
             if let (Some(hash), Some(name), None) = (parts.next(), parts.next(), parts.next()) {
-                let hash_ok = hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
-                let name_ok = name.ends_with(".so")
-                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b));
+                let hash_ok =
+                    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+                let name_ok =
+                    name.ends_with(".so") && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b));
                 if hash_ok && name_ok {
                     entries.push((hash.to_string(), name.to_string()));
                 }
@@ -206,7 +204,8 @@ mod tests {
 
     #[test]
     fn parses_the_shipped_lock() {
-        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/fairplay-libs.lock")).unwrap();
+        let text =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/fairplay-libs.lock")).unwrap();
         let lock = Lock::parse(&text).unwrap();
         assert!(lock.entries.iter().any(|(_, n)| n == "libandroidappmusic.so"));
     }

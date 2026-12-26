@@ -167,7 +167,9 @@ impl PcmSource for FileSource {
             }
             let packet = match self.format.next_packet() {
                 Ok(p) => p,
-                Err(symphonia::core::errors::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(symphonia::core::errors::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    break
+                }
                 Err(e) => return Err(e.into()),
             };
             if packet.track_id() != self.track_id {

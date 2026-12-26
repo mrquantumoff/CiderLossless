@@ -53,17 +53,19 @@ fn format_bits(format: &str) -> u32 {
     }
 }
 
-pub fn evaluate(stream: &StreamState, sink: &SinkState, source_rate: u32, source_bits: u32, engine_unity_gain: bool) -> OutputInfo {
+pub fn evaluate(
+    stream: &StreamState,
+    sink: &SinkState,
+    source_rate: u32,
+    source_bits: u32,
+    engine_unity_gain: bool,
+) -> OutputInfo {
     let mut reasons = Vec::new();
     if !engine_unity_gain || !stream.unity_volume || stream.muted {
         reasons.push("Volume or Sound Check is changing the level".to_string());
     }
     if source_rate > 0 && sink.graph_rate > 0 && sink.graph_rate != source_rate {
-        reasons.push(format!(
-            "Resampled from {} to {} kHz",
-            fmt_khz(source_rate),
-            fmt_khz(sink.graph_rate)
-        ));
+        reasons.push(format!("Resampled from {} to {} kHz", fmt_khz(source_rate), fmt_khz(sink.graph_rate)));
     }
     if !sink.unity_volume && !sink.hardware_volume {
         reasons.push("System volume is applied in software".to_string());
@@ -82,7 +84,11 @@ pub fn evaluate(stream: &StreamState, sink: &SinkState, source_rate: u32, source
 
 fn fmt_khz(hz: u32) -> String {
     let k = hz as f64 / 1000.0;
-    if (k - k.round()).abs() < 1e-9 { format!("{}", k as u64) } else { format!("{:.1}", k) }
+    if (k - k.round()).abs() < 1e-9 {
+        format!("{}", k as u64)
+    } else {
+        format!("{:.1}", k)
+    }
 }
 
 fn all_channels_unity(volume: &Value) -> bool {
@@ -90,11 +96,9 @@ fn all_channels_unity(volume: &Value) -> bool {
         .as_object()
         .map(|chs| {
             !chs.is_empty()
-                && chs.values().all(|c| {
-                    c["value"]
-                        .as_u64()
-                        .is_some_and(|v| v.abs_diff(PA_VOLUME_NORM) <= PA_VOLUME_TOLERANCE)
-                })
+                && chs
+                    .values()
+                    .all(|c| c["value"].as_u64().is_some_and(|v| v.abs_diff(PA_VOLUME_NORM) <= PA_VOLUME_TOLERANCE))
         })
         .unwrap_or(false)
 }
@@ -159,21 +163,11 @@ pub fn parse_sink(sinks: &Value, index: u64, pw_node: Option<&Value>) -> Option<
     let spec_format = spec.split_whitespace().next().unwrap_or("").to_string();
     let pw_entry = pw_node.and_then(|n| {
         let arr = n.as_array()?;
-        arr.iter()
-            .find(|item| item["type"].as_str() == Some("PipeWire:Interface:Node"))
-            .or_else(|| arr.first())
+        arr.iter().find(|item| item["type"].as_str() == Some("PipeWire:Interface:Node")).or_else(|| arr.first())
     });
     let formats = pw_entry.and_then(|n| n.pointer("/info/params/Format")?.as_array());
-    let live = formats.and_then(|fs| {
-        fs.iter()
-            .find(|f| f["rate"].as_u64().unwrap_or(0) > 0)
-            .or_else(|| fs.first())
-    });
-    let graph_rate = live
-        .and_then(|f| f["rate"].as_u64())
-        .filter(|&r| r > 0)
-        .map(|r| r as u32)
-        .unwrap_or(spec_rate);
+    let live = formats.and_then(|fs| fs.iter().find(|f| f["rate"].as_u64().unwrap_or(0) > 0).or_else(|| fs.first()));
+    let graph_rate = live.and_then(|f| f["rate"].as_u64()).filter(|&r| r > 0).map(|r| r as u32).unwrap_or(spec_rate);
     let format = live
         .and_then(|f| f["format"].as_str())
         .filter(|f| !f.is_empty() && !f.eq_ignore_ascii_case("UNKNOWN"))
@@ -195,10 +189,7 @@ pub fn probe(source_rate: u32, source_bits: u32, engine_unity_gain: bool) -> Opt
     let inputs = json_cmd("pactl", &["-f", "json", "list", "sink-inputs"])?;
     let stream = parse_stream(&inputs, std::process::id())?;
     let sinks = json_cmd("pactl", &["-f", "json", "list", "sinks"])?;
-    let name = sinks
-        .as_array()?
-        .iter()
-        .find(|s| s["index"].as_u64() == Some(stream.sink_index))?["name"]
+    let name = sinks.as_array()?.iter().find(|s| s["index"].as_u64() == Some(stream.sink_index))?["name"]
         .as_str()?
         .to_string();
     let node = json_cmd("pw-dump", &[name.as_str()]);

@@ -27,15 +27,15 @@ use tracing::{error, info, warn};
 
 use crate::apple::catalog::CatalogClient;
 use crate::apple::library::{
-    fetch_album_tracks, fetch_library_songs, fetch_playlist_tracks,
-    LibraryError, ResolvedTrack,
+    fetch_album_tracks, fetch_library_songs, fetch_playlist_tracks, LibraryError, ResolvedTrack,
 };
 use crate::config::EngineConfig;
-use crate::drm::DrmManager;
 use crate::download_index::DownloadIndex;
+use crate::drm::DrmManager;
 use crate::settings::{EngineSettings, SettingsStore, MAX_PARALLEL_DOWNLOADS};
 
-const STREAM_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+const STREAM_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
 #[derive(Debug, Clone)]
 struct DownloadJob {
@@ -156,24 +156,12 @@ impl DownloadManager {
     pub fn list(&self, status_filter: Option<DownloadItemStatus>, offset: usize, limit: usize) -> DownloadsPage {
         let st = self.state.lock().unwrap();
         let summary = summarize_locked(&st, self.max_parallel());
-        let filtered: Vec<&DownloadJob> = st
-            .jobs
-            .iter()
-            .filter(|j| status_filter.is_none_or(|f| j.snap.status == f))
-            .collect();
+        let filtered: Vec<&DownloadJob> =
+            st.jobs.iter().filter(|j| status_filter.is_none_or(|f| j.snap.status == f)).collect();
         let total_items = filtered.len();
         let bounded_limit = limit.clamp(1, 500);
-        let items = filtered
-            .into_iter()
-            .skip(offset)
-            .take(bounded_limit)
-            .map(|j| j.snap.clone())
-            .collect();
-        DownloadsPage {
-            summary,
-            items,
-            total_items,
-        }
+        let items = filtered.into_iter().skip(offset).take(bounded_limit).map(|j| j.snap.clone()).collect();
+        DownloadsPage { summary, items, total_items }
     }
 
     pub(crate) fn ensure_ready_and_tos(&self, acknowledge_tos: bool) -> Result<EngineSettings, DownloadError> {
@@ -183,10 +171,8 @@ impl DownloadManager {
         let mut settings = self.settings.get();
         if !settings.download_tos_acknowledged {
             if acknowledge_tos {
-                settings = self
-                    .settings
-                    .acknowledge_download_tos()
-                    .map_err(|e| DownloadError::BadRequest(e.to_string()))?;
+                settings =
+                    self.settings.acknowledge_download_tos().map_err(|e| DownloadError::BadRequest(e.to_string()))?;
             } else {
                 return Err(DownloadError::TosRequired);
             }
@@ -257,8 +243,7 @@ impl DownloadManager {
             let mut st = self.state.lock().unwrap();
             let DownloadState { jobs, active, .. } = &mut *st;
             for job in jobs.iter() {
-                let matches = keys.contains(job.snap.track_id.as_str())
-                    || keys.contains(job.snap.source_id.as_str());
+                let matches = keys.contains(job.snap.track_id.as_str()) || keys.contains(job.snap.source_id.as_str());
                 if matches {
                     if let Some(cancel) = active.get(&job.snap.id) {
                         cancel.store(true, Ordering::SeqCst);
@@ -267,8 +252,7 @@ impl DownloadManager {
             }
             let before = jobs.len();
             jobs.retain(|j| {
-                let matches = keys.contains(j.snap.track_id.as_str())
-                    || keys.contains(j.snap.source_id.as_str());
+                let matches = keys.contains(j.snap.track_id.as_str()) || keys.contains(j.snap.source_id.as_str());
                 !matches || active.contains_key(&j.snap.id)
             });
             if jobs.len() != before {
@@ -290,20 +274,13 @@ impl DownloadManager {
                 if id.is_empty() {
                     None
                 } else {
-                    Some(ResolvedTrack {
-                        track_id: id,
-                        title: t.title,
-                        artist: t.artist,
-                        album: t.album,
-                    })
+                    Some(ResolvedTrack { track_id: id, title: t.title, artist: t.artist, album: t.album })
                 }
             })
             .collect();
 
         if tracks.is_empty() {
-            return Err(DownloadError::BadRequest(
-                "No valid track IDs provided".into(),
-            ));
+            return Err(DownloadError::BadRequest("No valid track IDs provided".into()));
         }
 
         let summary = self.enqueue_resolved(
@@ -372,10 +349,7 @@ impl DownloadManager {
         self.summary()
     }
 
-    pub async fn start_album_download(
-        &self,
-        req: AlbumDownloadRequest,
-    ) -> Result<DownloadSummary, DownloadError> {
+    pub async fn start_album_download(&self, req: AlbumDownloadRequest) -> Result<DownloadSummary, DownloadError> {
         let settings = self.ensure_ready_and_tos(req.acknowledge_tos)?;
         let storefront = req
             .storefront
@@ -405,9 +379,7 @@ impl DownloadManager {
         .map_err(map_library_error)?;
 
         if scan.tracks.is_empty() {
-            return Err(DownloadError::BadRequest(
-                "No downloadable catalog tracks found in this album".into(),
-            ));
+            return Err(DownloadError::BadRequest("No downloadable catalog tracks found in this album".into()));
         }
 
         Ok(self.enqueue_resolved(
@@ -453,9 +425,7 @@ impl DownloadManager {
         .map_err(map_library_error)?;
 
         if scan.tracks.is_empty() {
-            return Err(DownloadError::BadRequest(
-                "No downloadable catalog tracks found in this playlist".into(),
-            ));
+            return Err(DownloadError::BadRequest("No downloadable catalog tracks found in this playlist".into()));
         }
 
         Ok(self.enqueue_resolved(
@@ -473,10 +443,7 @@ impl DownloadManager {
         req: LibraryDownloadRequest,
     ) -> Result<DownloadSummary, DownloadError> {
         let settings = self.ensure_ready_and_tos(req.acknowledge_tos)?;
-        let music_token = self
-            .drm
-            .music_user_token()
-            .ok_or(DownloadError::NoMusicToken)?;
+        let music_token = self.drm.music_user_token().ok_or(DownloadError::NoMusicToken)?;
         let storefront = req
             .storefront
             .as_deref()
@@ -644,10 +611,7 @@ impl DownloadManager {
                 let matches = match id {
                     Some(target) => {
                         job.snap.id == target
-                            && matches!(
-                                job.snap.status,
-                                DownloadItemStatus::Failed | DownloadItemStatus::Cancelled
-                            )
+                            && matches!(job.snap.status, DownloadItemStatus::Failed | DownloadItemStatus::Cancelled)
                     }
                     None => job.snap.status == DownloadItemStatus::Failed,
                 };
@@ -749,11 +713,7 @@ impl DownloadManager {
                     // jobs would fail with "DRM not ready", so hold them for a moment.
                     let drm_starting = mgr.drm.is_signing_in();
                     while !drm_starting && !st.paused && st.active.len() < max {
-                        let Some(job) = st
-                            .jobs
-                            .iter_mut()
-                            .find(|j| j.snap.status == DownloadItemStatus::Queued)
-                        else {
+                        let Some(job) = st.jobs.iter_mut().find(|j| j.snap.status == DownloadItemStatus::Queued) else {
                             break;
                         };
                         let cancel = Arc::new(AtomicBool::new(false));

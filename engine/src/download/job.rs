@@ -52,20 +52,12 @@ impl DownloadManager {
                 self.mark_failed(job_id, "Cannot resolve library track without Apple Music user token");
                 return;
             };
-            match resolve_library_song(
-                &self.catalog,
-                &track_id,
-                &mut_tok,
-                job.developer_token.as_deref(),
-                &language,
-            )
-            .await
+            match resolve_library_song(&self.catalog, &track_id, &mut_tok, job.developer_token.as_deref(), &language)
+                .await
             {
                 Ok(Some(resolved)) => {
                     track_id = resolved.track_id;
-                    if !job.overwrite
-                        && self.skip_if_indexed(job_id, &[&track_id], Some(&job.snap.source_id))
-                    {
+                    if !job.overwrite && self.skip_if_indexed(job_id, &[&track_id], Some(&job.snap.source_id)) {
                         return;
                     }
                     self.update_job(job_id, |snap| {
@@ -93,17 +85,14 @@ impl DownloadManager {
         }
 
         // 1. Fetch catalog metadata
-        let song = match self
-            .catalog
-            .fetch_song(&storefront, &track_id, &language, job.developer_token.as_deref())
-            .await
-        {
-            Ok(s) => s,
-            Err(e) => {
-                self.mark_failed(job_id, &format!("Catalog lookup failed: {e}"));
-                return;
-            }
-        };
+        let song =
+            match self.catalog.fetch_song(&storefront, &track_id, &language, job.developer_token.as_deref()).await {
+                Ok(s) => s,
+                Err(e) => {
+                    self.mark_failed(job_id, &format!("Catalog lookup failed: {e}"));
+                    return;
+                }
+            };
 
         // Apple retired the requested ID (re-released album); continue under the current one.
         let retired_id = (song.id != track_id).then(|| std::mem::replace(&mut track_id, song.id.clone()));
@@ -147,21 +136,12 @@ impl DownloadManager {
         };
 
         let format = settings.download_format;
-        let out_paths = build_output_paths(
-            &settings.resolved_download_dir(),
-            &song,
-            format,
-            job_id,
-        );
+        let out_paths = build_output_paths(&settings.resolved_download_dir(), &song, format, job_id);
 
         let music_token = self.drm.music_user_token();
 
         // 3. Skip existing file if already downloaded (and backfill missing lyrics sidecar)
-        if !job.overwrite
-            && std::fs::metadata(&out_paths.audio_path)
-                .map(|m| m.len() > 0)
-                .unwrap_or(false)
-        {
+        if !job.overwrite && std::fs::metadata(&out_paths.audio_path).map(|m| m.len() > 0).unwrap_or(false) {
             let lyrics_status = if !settings.download_lyrics {
                 LyricsStatus::Disabled
             } else if out_paths.lyrics_lrc_path.exists() || out_paths.lyrics_txt_path.exists() {
@@ -178,7 +158,15 @@ impl DownloadManager {
                 )
                 .await
             };
-            self.record_in_index(&job, &track_id, &song, &out_paths.audio_path, format, variant.sample_rate, variant.bit_depth);
+            self.record_in_index(
+                &job,
+                &track_id,
+                &song,
+                &out_paths.audio_path,
+                format,
+                variant.sample_rate,
+                variant.bit_depth,
+            );
             if let Some(old) = retired_id.as_deref() {
                 self.alias_in_index(&track_id, old);
             }
@@ -196,22 +184,14 @@ impl DownloadManager {
         }
 
         if let Err(e) = std::fs::create_dir_all(&out_paths.album_dir) {
-            self.mark_failed(
-                job_id,
-                &format!("Cannot create folder {}: {e}", out_paths.album_dir.display()),
-            );
+            self.mark_failed(job_id, &format!("Cannot create folder {}: {e}", out_paths.album_dir.display()));
             return;
         }
 
         // 4. Obtain decrypted .m4a (playback cache or fresh CBCS download + decrypt)
-        let cache_key = format!(
-            "{}-alac-{}-{}",
-            track_id, variant.sample_rate, variant.bit_depth
-        );
+        let cache_key = format!("{}-alac-{}-{}", track_id, variant.sample_rate, variant.bit_depth);
         let cached_m4a = self.config.cache_dir.join(format!("{cache_key}.m4a"));
-        let has_cached_m4a = std::fs::metadata(&cached_m4a)
-            .map(|m| m.len() >= 1024)
-            .unwrap_or(false);
+        let has_cached_m4a = std::fs::metadata(&cached_m4a).map(|m| m.len() >= 1024).unwrap_or(false);
 
         let dl_tmp_dir = self.config.cache_dir.join("dl-tmp");
         let tmp_m4a_path = dl_tmp_dir.join(format!("{job_id}.m4a"));
@@ -229,14 +209,7 @@ impl DownloadManager {
                 return;
             }
             match self
-                .download_and_decrypt_to_file(
-                    job_id,
-                    &track_id,
-                    &variant.url,
-                    song.duration_ms,
-                    &tmp_m4a_path,
-                    cancel,
-                )
+                .download_and_decrypt_to_file(job_id, &track_id, &variant.url, song.duration_ms, &tmp_m4a_path, cancel)
                 .await
             {
                 Ok(guard) => {
@@ -334,10 +307,7 @@ impl DownloadManager {
                 &active_m4a_path,
                 &out_paths.audio_part_path,
                 format,
-                FlacOptions {
-                    level: settings.flac_compression_level,
-                    use_ffmpeg: settings.use_ffmpeg_for_flac,
-                },
+                FlacOptions { level: settings.flac_compression_level, use_ffmpeg: settings.use_ffmpeg_for_flac },
                 &meta,
                 cancel,
             )
@@ -490,16 +460,7 @@ impl DownloadManager {
         let Some(mut_tok) = music_token else {
             return LyricsStatus::None;
         };
-        match fetch_track_lyrics(
-            &self.catalog,
-            storefront,
-            track_id,
-            language,
-            Some(mut_tok),
-            dev_token,
-        )
-        .await
-        {
+        match fetch_track_lyrics(&self.catalog, storefront, track_id, language, Some(mut_tok), dev_token).await {
             Ok(Some(l)) => {
                 let sidecar_path = out_paths.lyrics_path(l.sidecar_extension());
                 let sidecar_part = out_paths.lyrics_part_path(l.sidecar_extension());
@@ -629,15 +590,7 @@ impl DownloadManager {
             let cancel_dec = Arc::clone(cancel);
 
             let decrypt_fut = tokio::task::spawn_blocking(move || {
-                decrypt_cbcs_to_file(
-                    &drm,
-                    &track_id_owned,
-                    &media,
-                    duration_ms,
-                    rx,
-                    &out_path,
-                    &cancel_dec,
-                )
+                decrypt_cbcs_to_file(&drm, &track_id_owned, &media, duration_ms, rx, &out_path, &cancel_dec)
             });
 
             let mut decrypt_fut = Box::pin(decrypt_fut);
@@ -689,20 +642,10 @@ impl DownloadManager {
                         return Err("Cancelled".into());
                     }
                     let msg_lower = e.to_string().to_ascii_lowercase();
-                    let retryable = e.downcast_ref::<DrmError>().is_some_and(|d| {
-                        matches!(d, DrmError::StaleContext)
-                    }) || [
-                        "http",
-                        "eof",
-                        "end of file",
-                        "timed out",
-                        "timeout",
-                        "connection",
-                        "reset",
-                        "broken pipe",
-                    ]
-                    .iter()
-                    .any(|needle| msg_lower.contains(needle));
+                    let retryable = e.downcast_ref::<DrmError>().is_some_and(|d| matches!(d, DrmError::StaleContext))
+                        || ["http", "eof", "end of file", "timed out", "timeout", "connection", "reset", "broken pipe"]
+                            .iter()
+                            .any(|needle| msg_lower.contains(needle));
                     last_err = e.to_string();
                     if retryable && attempt + 1 < MAX_DECRYPT_ATTEMPTS {
                         warn!(track = %track_id, attempt = attempt + 1, error = %last_err, "Retrying ALAC download/decrypt");
@@ -730,11 +673,7 @@ pub(super) struct ChannelReader {
 
 impl ChannelReader {
     fn new(rx: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, String>>) -> Self {
-        Self {
-            rx,
-            buf: bytes::Bytes::new(),
-            pos: 0,
-        }
+        Self { rx, buf: bytes::Bytes::new(), pos: 0 }
     }
 }
 

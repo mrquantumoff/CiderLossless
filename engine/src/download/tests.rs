@@ -45,20 +45,9 @@ fn sanitizes_paths_and_blocks_traversal() {
     let base = Path::new("/tmp/dl");
     let song = test_song("Track / Name?", "Feat", "Album: Deluxe", Some("Main/Artist"));
     let paths = build_output_paths(base, &song, DownloadFormat::Flac, "job1");
-    assert_eq!(
-        paths.audio_path,
-        PathBuf::from("/tmp/dl/Main_Artist/Album_ Deluxe/02-04 Track _ Name_.flac")
-    );
-    assert!(paths
-        .audio_part_path
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .ends_with(".part.flac"));
-    assert_eq!(
-        paths.lyrics_path("lrc"),
-        PathBuf::from("/tmp/dl/Main_Artist/Album_ Deluxe/02-04 Track _ Name_.lrc")
-    );
+    assert_eq!(paths.audio_path, PathBuf::from("/tmp/dl/Main_Artist/Album_ Deluxe/02-04 Track _ Name_.flac"));
+    assert!(paths.audio_part_path.file_name().unwrap().to_string_lossy().ends_with(".part.flac"));
+    assert_eq!(paths.lyrics_path("lrc"), PathBuf::from("/tmp/dl/Main_Artist/Album_ Deluxe/02-04 Track _ Name_.lrc"));
 }
 
 fn make_test_mgr(tmp: &Path, tos_acked: bool) -> (Arc<DownloadManager>, Arc<SettingsStore>) {
@@ -81,10 +70,7 @@ fn make_test_mgr_with_worker(
     };
     let settings = Arc::new(SettingsStore::load(
         tmp.join("settings.json"),
-        EngineSettings {
-            download_tos_acknowledged: tos_acked,
-            ..EngineSettings::default()
-        },
+        EngineSettings { download_tos_acknowledged: tos_acked, ..EngineSettings::default() },
     ));
     let drm = DrmManager::new(cfg.drm_base_dir.clone(), cfg.lib64_dir.clone(), cfg.linker_dir.clone());
     let catalog = Arc::new(CatalogClient::new());
@@ -96,9 +82,7 @@ fn make_test_mgr_with_worker(
 async fn parallel_dispatcher_runs_every_job_and_frees_its_slots() {
     let tmp = std::env::temp_dir().join(format!("cl-dl-par-{}", uuid::Uuid::new_v4()));
     let (mgr, settings) = make_test_mgr_with_worker(&tmp, true, true);
-    settings
-        .update(crate::settings::SettingsPatch { max_parallel_downloads: Some(2), ..Default::default() })
-        .unwrap();
+    settings.update(crate::settings::SettingsPatch { max_parallel_downloads: Some(2), ..Default::default() }).unwrap();
     let track = |id: &str| ResolvedTrack { track_id: id.into(), title: None, artist: None, album: None };
     // DRM is not signed in, so every job fails at once; what matters is that all of them
     // get a slot and every slot is released.
@@ -164,7 +148,8 @@ async fn songs_in_the_index_are_skipped_without_downloading_wherever_they_are_sa
 fn job_list_survives_a_restart_and_running_jobs_are_queued_again() {
     let tmp = std::env::temp_dir().join(format!("cl-dl-persist-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&tmp).unwrap();
-    let track = |id: &str| ResolvedTrack { track_id: id.into(), title: Some(format!("T{id}")), artist: None, album: None };
+    let track =
+        |id: &str| ResolvedTrack { track_id: id.into(), title: Some(format!("T{id}")), artist: None, album: None };
     {
         let (mgr, _) = make_test_mgr(&tmp, true);
         mgr.enqueue_resolved(
@@ -218,12 +203,7 @@ fn queue_dedup_pause_resume_cancel_retry_and_filter() {
                 artist: Some("A".into()),
                 album: Some("B".into()),
             },
-            ResolvedTrack {
-                track_id: "100".into(),
-                title: Some("Duplicate".into()),
-                artist: None,
-                album: None,
-            },
+            ResolvedTrack { track_id: "100".into(), title: Some("Duplicate".into()), artist: None, album: None },
             ResolvedTrack {
                 track_id: "200".into(),
                 title: Some("Two".into()),
@@ -275,7 +255,14 @@ fn groups_report_progress_and_lookup_matches_requested_ids() {
     let tmp = std::env::temp_dir().join(format!("cl-dl-groups-{}", uuid::Uuid::new_v4()));
     let (mgr, _) = make_test_mgr(&tmp, true);
     let track = |id: &str| ResolvedTrack { track_id: id.into(), title: None, artist: None, album: None };
-    mgr.enqueue_resolved(vec![track("1"), track("2"), track("i.lib3"), track("4")], None, None, None, false, Some("albums:9".into()));
+    mgr.enqueue_resolved(
+        vec![track("1"), track("2"), track("i.lib3"), track("4")],
+        None,
+        None,
+        None,
+        false,
+        Some("albums:9".into()),
+    );
     mgr.enqueue_resolved(vec![track("5")], None, None, None, false, None);
     {
         let mut st = mgr.state.lock().unwrap();
@@ -323,24 +310,9 @@ fn clear_finished_preserves_active_job_identity_across_index_shifts() {
 
     mgr.enqueue_resolved(
         vec![
-            ResolvedTrack {
-                track_id: "10".into(),
-                title: Some("Done".into()),
-                artist: None,
-                album: None,
-            },
-            ResolvedTrack {
-                track_id: "20".into(),
-                title: Some("Active".into()),
-                artist: None,
-                album: None,
-            },
-            ResolvedTrack {
-                track_id: "30".into(),
-                title: Some("Queued".into()),
-                artist: None,
-                album: None,
-            },
+            ResolvedTrack { track_id: "10".into(), title: Some("Done".into()), artist: None, album: None },
+            ResolvedTrack { track_id: "20".into(), title: Some("Active".into()), artist: None, album: None },
+            ResolvedTrack { track_id: "30".into(), title: Some("Queued".into()), artist: None, album: None },
         ],
         None,
         None,

@@ -34,11 +34,7 @@ pub struct AlacVariant {
 impl AlacVariant {
     /// Approximate nominal bitrate in kbps from AVERAGE-BANDWIDTH (preferred) or BANDWIDTH.
     pub fn bitrate_kbps(&self) -> u32 {
-        let bps = if self.average_bandwidth > 0 {
-            self.average_bandwidth
-        } else {
-            self.bandwidth
-        };
+        let bps = if self.average_bandwidth > 0 { self.average_bandwidth } else { self.bandwidth };
         bps / 1000
     }
 }
@@ -103,10 +99,8 @@ impl MasterPlaylist {
             let codecs = codecs_re.captures(attrs).map(|c| c[1].to_string()).unwrap_or_default();
             let audio_group = audio_re.captures(attrs).map(|c| c[1].to_string());
 
-            let (mut sample_rate, mut bit_depth, mut channels) = audio_group
-                .as_ref()
-                .and_then(|g| group_info.get(g).copied())
-                .unwrap_or((0, 0, 2));
+            let (mut sample_rate, mut bit_depth, mut channels) =
+                audio_group.as_ref().and_then(|g| group_info.get(g).copied()).unwrap_or((0, 0, 2));
 
             // Also check inline SAMPLE-RATE / BIT-DEPTH / AUDIO-ID on STREAM-INF or group name.
             if sample_rate == 0 {
@@ -168,10 +162,7 @@ impl MasterPlaylist {
             if best.is_none_or(|b| v.bandwidth > b.bandwidth) {
                 best = Some(v);
             }
-            if v.sample_rate > 0
-                && v.sample_rate <= 48_000
-                && capped.is_none_or(|c| v.bandwidth > c.bandwidth)
-            {
+            if v.sample_rate > 0 && v.sample_rate <= 48_000 && capped.is_none_or(|c| v.bandwidth > c.bandwidth) {
                 capped = Some(v);
             }
         }
@@ -244,11 +235,7 @@ impl CbcsMediaPlaylist {
         }
 
         let file_url = file_url.ok_or(HlsError::NoSegments)?;
-        Ok(Self {
-            file_url,
-            key_uris: upstream_key_uris(&key_uris),
-            segment_durations,
-        })
+        Ok(Self { file_url, key_uris: upstream_key_uris(&key_uris), segment_durations })
     }
 }
 

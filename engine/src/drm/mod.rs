@@ -103,13 +103,9 @@ unsafe impl Sync for DrmManager {}
 
 impl DrmManager {
     pub fn new(base_dir: PathBuf, lib64_dir: PathBuf, linker_dir: PathBuf) -> Arc<Self> {
-        let libs_present = lib64_dir.join("libandroidappmusic.so").exists()
-            && lib64_dir.join("libstoreservicescore.so").exists();
-        let state = if libs_present {
-            DrmState::SignedOut
-        } else {
-            DrmState::MissingLibs
-        };
+        let libs_present =
+            lib64_dir.join("libandroidappmusic.so").exists() && lib64_dir.join("libstoreservicescore.so").exists();
+        let state = if libs_present { DrmState::SignedOut } else { DrmState::MissingLibs };
         let account_hint = std::fs::read_to_string(base_dir.join("account-hint"))
             .ok()
             .map(|s| s.trim().to_string())
@@ -133,8 +129,7 @@ impl DrmManager {
     }
 
     pub fn libs_present(&self) -> bool {
-        self.lib64_dir.join("libandroidappmusic.so").exists()
-            && self.lib64_dir.join("libstoreservicescore.so").exists()
+        self.lib64_dir.join("libandroidappmusic.so").exists() && self.lib64_dir.join("libstoreservicescore.so").exists()
     }
 
     /// Re-checks the FairPlay libraries after they were downloaded at runtime.
@@ -150,8 +145,7 @@ impl DrmManager {
 
     pub fn has_saved_session(&self) -> bool {
         // Apple's Android FairPlay library persists session state under base_dir/mpl_db or base_dir/adi
-        self.base_dir.join("mpl_db").exists()
-            || self.base_dir.join("account-hint").exists()
+        self.base_dir.join("mpl_db").exists() || self.base_dir.join("account-hint").exists()
     }
 
     pub fn music_user_token(&self) -> Option<String> {
@@ -173,11 +167,7 @@ impl DrmManager {
         let libs_present = self.libs_present();
         let inner = self.inner.lock().unwrap();
         DrmStatusSnapshot {
-            state: if !libs_present && !inner.fairplay_ready {
-                DrmState::MissingLibs
-            } else {
-                inner.state.clone()
-            },
+            state: if !libs_present && !inner.fairplay_ready { DrmState::MissingLibs } else { inner.state.clone() },
             fairplay_ready: inner.fairplay_ready,
             libs_present,
             account_hint: inner.account_hint.clone(),
@@ -259,11 +249,7 @@ impl DrmManager {
         inner.last_error = None;
         inner.pending_challenge = None;
         inner.challenge_waiter = None;
-        inner.state = if self.libs_present() {
-            DrmState::SignedOut
-        } else {
-            DrmState::MissingLibs
-        };
+        inner.state = if self.libs_present() { DrmState::SignedOut } else { DrmState::MissingLibs };
         Ok(())
     }
 
@@ -333,21 +319,13 @@ impl DrmManager {
                     CStr::from_ptr(p).to_string_lossy().trim().to_string()
                 }
             };
-            let msg = if reason.is_empty() {
-                format!("hybris_fairplay_init returned {ret}")
-            } else {
-                reason
-            };
+            let msg = if reason.is_empty() { format!("hybris_fairplay_init returned {ret}") } else { reason };
             warn!(error = %msg, "FairPlay initialization failed");
             let mut inner = self.inner.lock().unwrap();
             inner.fairplay_ready = false;
             inner.pending_challenge = None;
             inner.challenge_waiter = None;
-            inner.state = if username.is_some() {
-                DrmState::Error
-            } else {
-                DrmState::SignedOut
-            };
+            inner.state = if username.is_some() { DrmState::Error } else { DrmState::SignedOut };
             inner.last_error = Some(msg.clone());
             return Err(DrmError::FairPlayInitFailed(msg));
         }
@@ -394,20 +372,13 @@ impl FairPlayKeySession for HybrisKeySession {
             return Ok(());
         }
         // Apple's shared prefetch key must be opened under adamID "0".
-        let effective_adam = if key_uri.eq_ignore_ascii_case(CBCS_PREFETCH_KEY_URI) {
-            "0"
-        } else {
-            adam_id
-        };
+        let effective_adam = if key_uri.eq_ignore_ascii_case(CBCS_PREFETCH_KEY_URI) { "0" } else { adam_id };
         let c_adam = CString::new(effective_adam)?;
         let c_uri = CString::new(key_uri)?;
         let mut epoch: c_uint = 0;
         let ctx = unsafe { ffi::hybris_open_kd_ctx_from_uri(c_adam.as_ptr(), c_uri.as_ptr(), &mut epoch) };
         if ctx.is_null() {
-            return Err(DrmError::KeyContextFailed {
-                adam_id: effective_adam.to_string(),
-                uri: key_uri.to_string(),
-            });
+            return Err(DrmError::KeyContextFailed { adam_id: effective_adam.to_string(), uri: key_uri.to_string() });
         }
         self.ctx = ctx;
         self.epoch = epoch;
@@ -423,13 +394,15 @@ impl FairPlayKeySession for HybrisKeySession {
         if self.ctx.is_null() {
             return Err(DrmError::NotReady);
         }
-        let mut ret = unsafe { ffi::hybris_backend_decrypt(self.ctx, self.epoch, data.as_mut_ptr(), data.len() as u32) };
+        let mut ret =
+            unsafe { ffi::hybris_backend_decrypt(self.ctx, self.epoch, data.as_mut_ptr(), data.len() as u32) };
         if ret == ffi::HYBRIS_ERR_STALE_CONTEXT {
             // A lease refresh freed the context before touching `data`; reopen the same key and decrypt again.
             let (adam, uri) = (std::mem::take(&mut self.current_adam), std::mem::take(&mut self.current_uri));
             self.ctx = ptr::null_mut();
             if self.open_key(&adam, &uri).is_ok() {
-                ret = unsafe { ffi::hybris_backend_decrypt(self.ctx, self.epoch, data.as_mut_ptr(), data.len() as u32) };
+                ret =
+                    unsafe { ffi::hybris_backend_decrypt(self.ctx, self.epoch, data.as_mut_ptr(), data.len() as u32) };
             }
         }
         match ret {
@@ -455,21 +428,13 @@ unsafe extern "C" fn auth_callback_trampoline(
     }
     *out_buf = 0;
 
-    let kind_raw = if challenge_type.is_null() {
-        ""
-    } else {
-        CStr::from_ptr(challenge_type).to_str().unwrap_or("")
-    };
+    let kind_raw = if challenge_type.is_null() { "" } else { CStr::from_ptr(challenge_type).to_str().unwrap_or("") };
 
     let challenge = if let Some(rest) = kind_raw.strip_prefix("dialog_choice:") {
         let mut parts = rest.split('\n');
         let title = parts.next().unwrap_or("Apple ID verification").to_string();
         let buttons = parts.map(|s| s.to_string()).filter(|s| !s.is_empty()).collect();
-        PendingChallenge {
-            kind: "dialog_choice".into(),
-            title,
-            buttons,
-        }
+        PendingChallenge { kind: "dialog_choice".into(), title, buttons }
     } else if kind_raw == "2fa" {
         PendingChallenge {
             kind: "2fa".into(),

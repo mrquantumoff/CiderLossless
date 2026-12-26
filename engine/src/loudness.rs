@@ -10,10 +10,8 @@ const MAX_CUT_DB: f64 = -12.0;
 
 /// The tag's own gain in dB (relative to the -16 LUFS reference), or `None` if unusable.
 pub fn soundcheck_original_gain_db(itunnorm: &str) -> Option<f64> {
-    let parts: Vec<u32> = itunnorm
-        .split_whitespace()
-        .map(|p| u32::from_str_radix(p, 16).ok())
-        .collect::<Option<_>>()?;
+    let parts: Vec<u32> =
+        itunnorm.split_whitespace().map(|p| u32::from_str_radix(p, 16).ok()).collect::<Option<_>>()?;
     if parts.len() < 10 {
         return None;
     }
@@ -69,7 +67,10 @@ mod tests {
         // A louder target raises the gain by the same number of dB.
         assert!((normalization_gain_db(orig, -9.0) - (db + 5.0)).abs() < 1e-9);
         assert!(soundcheck_original_gain_db("00 00").is_none());
-        assert_eq!(normalization_gain_db(soundcheck_original_gain_db(" 0 1 1 0 0 0 0 0 0 0").unwrap(), -14.0), MAX_BOOST_DB);
+        assert_eq!(
+            normalization_gain_db(soundcheck_original_gain_db(" 0 1 1 0 0 0 0 0 0 0").unwrap(), -14.0),
+            MAX_BOOST_DB
+        );
     }
 
     #[test]

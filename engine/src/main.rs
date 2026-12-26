@@ -42,10 +42,10 @@ use crate::config::EngineConfig;
 use crate::download::DownloadManager;
 use crate::drm::DrmManager;
 use crate::libs::LibFetcher;
-use crate::settings::{EngineSettings, SettingsStore};
 use crate::playback::PlaybackManager;
 use crate::playlist_sync::PlaylistSyncManager;
 use crate::server::{build_router, AppState};
+use crate::settings::{EngineSettings, SettingsStore};
 use crate::stream::StreamManager;
 use crate::vlc::VlcPlayer;
 
@@ -89,12 +89,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let cfg = EngineConfig::resolve(
-        cli.bind,
-        cli.port,
-        cli.linker_dir,
-        cli.lib64_dir,
-    );
+    let cfg = EngineConfig::resolve(cli.bind, cli.port, cli.linker_dir, cli.lib64_dir);
     cfg.ensure_dirs()?;
     let settings = Arc::new(SettingsStore::load(
         cfg.settings_path(),
@@ -110,11 +105,7 @@ async fn main() -> anyhow::Result<()> {
         "Starting Cider Lossless Engine"
     );
 
-    let drm = DrmManager::new(
-        cfg.drm_base_dir.clone(),
-        cfg.lib64_dir.clone(),
-        cfg.linker_dir.clone(),
-    );
+    let drm = DrmManager::new(cfg.drm_base_dir.clone(), cfg.lib64_dir.clone(), cfg.linker_dir.clone());
 
     // Attempt non-blocking resume of any previously saved FairPlay session
     if drm.libs_present() && drm.has_saved_session() {
@@ -134,9 +125,11 @@ async fn main() -> anyhow::Result<()> {
 
     let catalog = Arc::new(CatalogClient::new());
     let vlc = Arc::new(VlcPlayer::new()?);
-    let playback = PlaybackManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm), vlc);
+    let playback =
+        PlaybackManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm), vlc);
     let streams = StreamManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm));
-    let downloads = DownloadManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm), true);
+    let downloads =
+        DownloadManager::new(cfg.clone(), Arc::clone(&settings), Arc::clone(&catalog), Arc::clone(&drm), true);
     playback.set_download_index(downloads.index());
     streams.set_download_index(downloads.index());
     let playlist_sync = PlaylistSyncManager::new(
