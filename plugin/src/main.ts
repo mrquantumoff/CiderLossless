@@ -78,7 +78,7 @@ const { plugin, setupConfig, customElementName } = definePluginContext({
     badge.setEnabled(cfg.value.showQualityBadge, cfg.value.showFormatInfo !== false);
     badge.start();
     bridge.start();
-    outputSync.start(() => bridge.reevaluate());
+    outputSync.start(() => bridge.reevaluate(true));
     audioMenu.start();
     new PageDownloads().start();
     new DownloadsDock().start();

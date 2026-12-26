@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { FakeCider, FakeEngine, settings, song } from "./fakeCider";
+import { FakeCider, FakeEngine, FakeGain, settings, song } from "./fakeCider";
 import { PlaybackBridge } from "../src/playbackBridge";
 import { losslessState } from "../src/state";
 
-vi.mock("@ciderapp/pluginkit", () => ({ useCiderAudio: () => null, v3: vi.fn() }));
+let ciderAudio: unknown = null;
+vi.mock("@ciderapp/pluginkit", () => ({ useCiderAudio: () => ciderAudio, v3: vi.fn() }));
 
 let bridge: PlaybackBridge;
 /** Each test starts later, because `cider.ts` remembers the last user seek. */
@@ -31,6 +32,7 @@ describe.each(["4.0", "4.1"] as const)("direct playback on Cider %s", (version) 
 
   afterEach(() => {
     bridge.stop();
+    ciderAudio = null;
     vi.useRealTimers();
   });
 
@@ -48,6 +50,33 @@ describe.each(["4.0", "4.1"] as const)("direct playback on Cider %s", (version) 
     expect(cider.audio.muted).toBe(true);
   });
 
+  it("keeps feeding Cider's analyser by silencing the master gain behind it", async () => {
+    const gainNode = Object.assign(new FakeGain("master", 0.8), { context: cider.context });
+    cider.player.analyserNode = { context: cider.context };
+    ciderAudio = { audioNodes: { gainNode } };
+    // The gain that is really heard, whatever `value` reports.
+    let heard = 0.8;
+    Object.defineProperty(Object.getPrototypeOf(gainNode.gain), "value", {
+      configurable: true,
+      get: () => heard,
+      set: (v: number) => (heard = v),
+    });
+    delete (gainNode.gain as any).value;
+
+    await start("1");
+    expect(cider.audio.muted).toBe(false);
+    expect(heard).toBe(0);
+    gainNode.gain.value = 0.5; // the user turns Cider down
+    gainNode.gain.setValueAtTime(0.6);
+    await pass(cider, 100);
+    expect(heard).toBe(0);
+    expect(gainNode.gain.value).toBe(0.6);
+
+    bridge.stop();
+    expect(heard).toBe(0.6);
+    delete (Object.getPrototypeOf(gainNode.gain) as any).value;
+  });
+
   it("resumes mid-song where Cider is", async () => {
     cider.audio.currentTime = 90;
     await start("1");
@@ -61,6 +90,38 @@ describe.each(["4.0", "4.1"] as const)("direct playback on Cider %s", (version) 
     await pass(cider, 500);
     expect(engine.last("play")).toEqual(["2", 0]);
     expect(cider.audio.currentTime).toBeGreaterThan(189); // and isn't dragged by the stale clock
+  });
+
+  it("undoes only the pause that comes with the sound card changing hands", async () => {
+    losslessState.engineSettings = { output_mode: "alsa_exclusive" } as typeof losslessState.engineSettings;
+    engine.onPlay = () => cider.pause("pause"); // WirePlumber, before the engine has answered
+    await start("1");
+    engine.onPlay = () => {};
+    await pass(cider, 1000);
+    expect(cider.store.isPlaying).toBe(true);
+    expect(engine.last("resume")).toBeDefined();
+    cider.pause("playpause"); // the user
+    await pass(cider, 1000);
+    expect(cider.store.isPlaying).toBe(false);
+    await cider.store.play();
+    await pass(cider, 3000);
+    cider.pause("pause"); // a remote control, later
+    await pass(cider, 1000);
+    expect(cider.store.isPlaying).toBe(false);
+    losslessState.engineSettings = null;
+  });
+
+  it("reopens the output mid-song only when asked to", async () => {
+    await start("1");
+    cider.audio.currentTime = 30;
+    engine.report("1", "playing", 30_000);
+    bridge.reevaluate();
+    await pass(cider, 100);
+    expect(engine.count("play")).toBe(1);
+    bridge.reevaluate(true);
+    await pass(cider, 100);
+    expect(engine.count("play")).toBe(2);
+    expect(engine.last("play")![1]).toBeCloseTo(30_000, -3);
   });
 
   it("gives the song back to Cider when the engine fails", async () => {

@@ -1,3 +1,4 @@
+import { BusMute } from "./busMute";
 import { useCiderAudio } from "@ciderapp/pluginkit";
 import { decidePlaybackRoute } from "./atmosDetector";
 import {
@@ -8,7 +9,9 @@ import {
   ciderNormalization,
   ciderOutputGain,
   isCiderAtmosEnabled,
+  lastRemotePauseTime,
   lastUserSeekTime,
+  ciderPlayer,
   ciderPositionMs,
   ciderStorefront,
   ciderStreamFlavor,
@@ -57,6 +60,9 @@ const REPLAY_BEHIND_MS = 3000;
 const QUEUE_NEXT_DELAY_MS = 2000;
 /** How long Cider must sit paused and ready before an engine that plays on is paused too. */
 const MISSED_PAUSE_MS = 1000;
+/** How long after the sound card changes hands WirePlumber may still pause Cider for it. */
+const CARD_HANDOVER_MS = 2500;
+const PAUSE_FADE_MS = 1500;
 const NATIVE_RATE = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "playbackRate")!;
 
 /**
@@ -93,8 +99,7 @@ export class PlaybackBridge {
   private useWebAudio = false;
   private routeGen = 0;
   private mutedByUs = false;
-  private savedGain: number | null = null;
-  private mutedGainNode: GainNode | null = null;
+  private readonly bus = new BusMute();
   private sentVolume = -1;
   private sentNormalization = "";
   private lastRawGain: number | null = null;
@@ -109,6 +114,10 @@ export class PlaybackBridge {
   private currentId: string | null = null;
   private engineWasReady = false;
   private replaying = false;
+  private restartEngine = false;
+  /** While the engine takes the sound card for itself or gives it back. */
+  private cardHandover = { from: 0, until: 0 };
+  private undonePauseAt = 0;
   private trackStartedAt = 0;
   private pausedSince = 0;
   /** `current>next` as last seen in Cider's queue, and as last sent to the engine. */
@@ -151,9 +160,13 @@ export class PlaybackBridge {
     this.engine.stop().catch(() => {});
   }
 
-  /** Re-routes the current track, e.g. after sign-in or a routing setting change. */
-  reevaluate() {
+  /**
+   * Re-routes the current track, e.g. after sign-in or a routing setting change. With `restart`,
+   * a song the engine is already playing starts over from its position, to reopen the output.
+   */
+  reevaluate(restart = false) {
     this.trackKey = null;
+    this.restartEngine ||= restart;
     this.tick();
   }
 
@@ -170,7 +183,7 @@ export class PlaybackBridge {
 
   private tick() {
     this.bindAudioElement(ciderAudioElement());
-    lastUserSeekTime(); // installs the seek watcher early
+    this.undoHandoverPause(); // also installs the seek watcher early
     const item = appleMusicStore()?.nowPlayingItem;
     const id = catalogId(item);
 
@@ -205,6 +218,20 @@ export class PlaybackBridge {
     this.updateQuality();
   }
 
+  /**
+   * WirePlumber pauses players whose sound card goes away, which is what ALSA exclusive output
+   * looks like to it, both when the engine takes the card and when it hands it back.
+   */
+  private undoHandoverPause() {
+    const pausedAt = lastRemotePauseTime();
+    const { from, until } = this.cardHandover;
+    if (pausedAt === this.undonePauseAt || pausedAt < from || pausedAt > until) return;
+    // Cider fades out before it is really paused.
+    if (isCiderPlaying() && Date.now() - pausedAt < PAUSE_FADE_MS) return;
+    this.undonePauseAt = pausedAt;
+    if (!isCiderPlaying()) appleMusicStore()?.play?.();
+  }
+
   private async routeTrack(item: any, id: string | null, wantWebAudio: boolean) {
     const gen = ++this.routeGen;
     const prevId = this.currentId;
@@ -213,6 +240,8 @@ export class PlaybackBridge {
     this.currentId = id;
     this.trackStartedAt = Date.now();
     this.sentNext = "";
+    const cardMoves = this.restartEngine || losslessState.engineSettings?.output_mode === "alsa_exclusive";
+    if (cardMoves) this.cardHandover = { from: Date.now(), until: Date.now() + CARD_HANDOVER_MS };
     // A different song than before: Cider's clock may still hold the previous song's position
     // for a moment, so never take the start position from it.
     const newSong = prevId !== null && prevId !== id;
@@ -289,7 +318,9 @@ export class PlaybackBridge {
     // Same song re-routed (engine reconnect, setting change) and the engine already has it:
     // keep playing instead of restarting it.
     const pb = losslessState.playback;
-    if (!newSong && !switchingFromWebAudio && this.routeLossless && pb?.track_id === id && ["playing", "paused", "loading"].includes(pb.state)) {
+    const restart = this.restartEngine;
+    this.restartEngine = false;
+    if (!restart && !newSong && !switchingFromWebAudio && this.routeLossless && pb?.track_id === id && ["playing", "paused", "loading"].includes(pb.state)) {
       this.muteCider();
       await this.syncAudioLevel();
       return;
@@ -312,6 +343,7 @@ export class PlaybackBridge {
         this.engine.stop().catch(() => {});
         return;
       }
+      if (cardMoves) this.cardHandover.until = Date.now() + CARD_HANDOVER_MS;
       if (this.pendingStart) this.pendingStart.until = Date.now() + PENDING_START_MS;
       // Cider may still be loading a song the engine has already flowed into; that isn't a pause.
       if (!started.continued && !isCiderPlaying()) await this.engine.pause();
@@ -571,7 +603,7 @@ export class PlaybackBridge {
       el.addEventListener("pause", this.onPause);
       el.addEventListener("seeked", this.onSeeked);
       el.addEventListener("volumechange", this.onVolumeChange);
-      if (this.mutedByUs) el.muted = true;
+      if (this.mutedByUs) this.muteCider();
     }
   }
 
@@ -579,17 +611,23 @@ export class PlaybackBridge {
   private muteCider() {
     this.mutedByUs = true;
     const el = ciderAudioElement();
-    if (el && !el.muted) el.muted = true;
+    const held = this.holdBus();
+    // A muted element feeds silence to Cider's analyser too, which leaves its playing bars flat.
+    if (el && el.muted === held) el.muted = !held;
+  }
+
+  /** Silences Cider behind its analyser. False if the element doesn't play through that graph. */
+  private holdBus(): boolean {
+    let node: GainNode | null | undefined;
     try {
-      const gain = useCiderAudio()?.audioNodes?.gainNode;
-      if (gain && gain.gain.value !== 0) {
-        this.savedGain = gain.gain.value;
-        this.mutedGainNode = gain;
-        gain.gain.value = 0;
-      }
+      node = useCiderAudio()?.audioNodes?.gainNode;
     } catch {
       // CiderAudio not initialised yet
     }
+    if (!node) return false;
+    this.bus.hold(node);
+    const player = ciderPlayer();
+    return !player?.passthroughMode && player?.analyserNode?.context === node.context;
   }
 
   /**
@@ -600,11 +638,9 @@ export class PlaybackBridge {
   private unmuteCiderAudioBus() {
     this.unshadowRate();
     this.mutedByUs = false;
-    if (this.mutedGainNode && this.savedGain !== null) this.mutedGainNode.gain.value = this.savedGain;
-    this.mutedGainNode = null;
-    this.savedGain = null;
     const el = ciderAudioElement();
     if (el && !el.muted) el.muted = true;
+    this.bus.release();
   }
 
   private unmuteCider() {
@@ -613,9 +649,7 @@ export class PlaybackBridge {
     this.mutedByUs = false;
     const el = ciderAudioElement();
     if (el) el.muted = false;
-    if (this.mutedGainNode && this.savedGain !== null) this.mutedGainNode.gain.value = this.savedGain;
-    this.mutedGainNode = null;
-    this.savedGain = null;
+    this.bus.release();
   }
 
   private updateQuality() {

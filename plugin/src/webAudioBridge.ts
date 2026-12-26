@@ -92,6 +92,11 @@ function nextPromotedInput(player: any): AudioNode | null {
   return nextSource(player) ?? unwrapRaw(player?.nextFilterNode ?? player?.nextGainNode ?? null);
 }
 
+/** The analyser behind Cider's playing bars; 4.1 names it differently. */
+function primaryAnalyser(player: any): AnalyserNode | null {
+  return player.primaryAnalyserNode ?? player.analyserNode ?? null;
+}
+
 /** Where the primary deck should be: in step with Cider's source if it mirrors it, else with the output. */
 function deckTimeSec(player: any): number {
   return primarySource(player) ? ciderElementTrackTimeSec(player) : ciderTrackTimeSec(player);
@@ -235,7 +240,7 @@ export class WebAudioBridge {
       this.hijackSource(
         player.primaryMediaElementSource,
         primaryInput(player),
-        player.primaryAnalyserNode ?? null
+        primaryAnalyser(player)
       );
       if (this.primaryDeck) {
         try {
@@ -507,7 +512,7 @@ export class WebAudioBridge {
   private attachDeckToPrimary(player: any, deck: LosslessDeck): void {
     const filter = primaryInput(player);
     if (!filter) return;
-    const analyser: AnalyserNode | null = unwrapRaw(player.primaryAnalyserNode ?? null);
+    const analyser: AnalyserNode | null = unwrapRaw(primaryAnalyser(player));
 
     // Belt-and-suspenders: both mute Cider's AAC element and disconnect its Web Audio source.
     this.muteElement(player.audio);

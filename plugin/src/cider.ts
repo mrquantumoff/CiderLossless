@@ -313,6 +313,8 @@ export function isCiderPlaying(): boolean {
 
 let internalSeek = false;
 let lastUserSeekAt = 0;
+let lastPlayPauseAt = 0;
+let lastRemotePauseAt = 0;
 const watchedStores = new WeakSet<object>();
 
 /** Seeks Cider for clock sync; not counted as a user seek. */
@@ -325,20 +327,31 @@ export function seekCider(ms: number): void {
   }
 }
 
+function watchStoreActions(): void {
+  const store = appleMusicStore();
+  if (!store || typeof store.$onAction !== "function" || watchedStores.has(store)) return;
+  watchedStores.add(store);
+  store.$onAction(({ name }: { name: string }) => {
+    if (!internalSeek && /seek/i.test(name)) lastUserSeekAt = Date.now();
+    if (name === "playpause") lastPlayPauseAt = Date.now();
+    if (name === "pause" && Date.now() - lastPlayPauseAt > 500) lastRemotePauseAt = Date.now();
+  });
+}
+
 /**
  * When the user last seeked through Cider (scrubber, lyrics, remote API). Cider's player also
  * moves its own clock (e.g. skipping ahead after a stall); those don't go through the store's
  * seek actions, so they are not counted and the engine doesn't follow them.
  */
 export function lastUserSeekTime(): number {
-  const store = appleMusicStore();
-  if (store && typeof store.$onAction === "function" && !watchedStores.has(store)) {
-    watchedStores.add(store);
-    store.$onAction(({ name }: { name: string }) => {
-      if (!internalSeek && /seek/i.test(name)) lastUserSeekAt = Date.now();
-    });
-  }
+  watchStoreActions();
   return lastUserSeekAt;
+}
+
+/** When Cider was last told to pause from outside; its own buttons and keys toggle instead. */
+export function lastRemotePauseTime(): number {
+  watchStoreActions();
+  return lastRemotePauseAt;
 }
 
 export function ciderAudioElement(): HTMLAudioElement | null {

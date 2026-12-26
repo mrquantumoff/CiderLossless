@@ -168,10 +168,24 @@ export class FakeCider {
         this.audio.currentTime = sec;
         this.audio.dispatchEvent(new Event("seeked"));
       },
+      play: async () => {
+        this.store.isPlaying = true;
+        await this.audio.play();
+      },
       $onAction: (f: (a: { name: string }) => void) => this.onAction.push(f),
     };
     vi.stubGlobal("__PLUGINSYS__", { Stores: { appleMusicStore: this.store } });
     vi.stubGlobal("CiderApp", { config: { getValue: (path: string) => this.config[path] } });
+  }
+
+  /** Pauses Cider through one of its store's actions. */
+  pause(action: "pause" | "playpause") {
+    this.onAction.forEach((f) => f({ name: action }));
+    if (action === "playpause") this.onAction.forEach((f) => f({ name: "pause" }));
+    setTimeout(() => {
+      this.store.isPlaying = false;
+      this.audio.pause();
+    }, 300); // the fade-out
   }
 
   get audio(): FakeAudio {
@@ -253,6 +267,8 @@ export class FakeEngine {
   readonly calls: [string, ...unknown[]][] = [];
   playError: Error | null = null;
   continued = false;
+  /** Runs while the engine opens its output. */
+  onPlay: () => void = () => {};
 
   constructor() {
     losslessState.connected = true;
@@ -288,6 +304,8 @@ export class FakeEngine {
 
   async playTrack(req: { track_id: string; start_ms: number }) {
     this.calls.push(["play", req.track_id, req.start_ms]);
+    this.onPlay();
+    await new Promise((r) => setTimeout(r, 50));
     if (this.playError) throw this.playError;
     this.report(req.track_id, "playing", req.start_ms);
     return { ...losslessState.playback!, continued: this.continued };

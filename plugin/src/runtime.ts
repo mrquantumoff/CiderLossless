@@ -41,5 +41,5 @@ export function applyPluginSettings() {
   runtime.engine.setBaseUrl(cfg.engineUrl);
   runtime.badge.setEnabled(cfg.showQualityBadge, cfg.showFormatInfo !== false);
   const rt = runtime;
-  rt.outputSync.sync().finally(() => rt.bridge.reevaluate());
+  rt.outputSync.sync().then((change) => rt.bridge.reevaluate(change === "replay"));
 }
