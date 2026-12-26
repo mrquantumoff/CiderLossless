@@ -8,11 +8,14 @@ export type AtmosRoutingMode =
 
 export type AudioPipelineMode = "auto" | "cider-audio" | "direct";
 
-/** Where direct playback goes on Windows. `cider` mirrors Cider's own WASAPI exclusive setting. */
-export type OutputChoice = "cider" | "system" | "wasapi-exclusive" | "asio";
+/**
+ * Where direct playback goes. `cider` mirrors Cider's own output on Windows; on Linux it means the
+ * system output, because the sound server routes the stream.
+ */
+export type OutputChoice = "cider" | "system" | "wasapi-exclusive" | "asio" | "alsa-exclusive";
 
 /** The engine's `output_mode` setting. */
-export type EngineOutputMode = "system" | "wasapi_exclusive" | "asio";
+export type EngineOutputMode = "system" | "wasapi_exclusive" | "asio" | "alsa_exclusive";
 
 /** Plugin-only preferences, stored by Cider. Engine settings live in the engine. */
 export interface PluginSettings {
@@ -24,7 +27,7 @@ export interface PluginSettings {
   showFormatInfo: boolean;
   checkForUpdates: boolean;
   outputMode: OutputChoice;
-  /** WASAPI endpoint ID or ASIO driver name for the explicit output modes; empty for the default. */
+  /** WASAPI endpoint ID, ASIO driver name or ALSA device for the explicit output modes; empty for the default. */
   outputDevice: string;
 }
 
@@ -279,6 +282,7 @@ export interface OutputDevice {
 export interface OutputDevices {
   wasapi: OutputDevice[];
   asio: OutputDevice[];
+  alsa: OutputDevice[];
 }
 
 /** What the sound server does with the engine's stream; see engine/src/output.rs. */

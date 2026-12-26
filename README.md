@@ -20,7 +20,7 @@ CiderLossless pairs a Cider plugin with a small local engine. The engine decrypt
 
 - Linux (x86_64) with Cider 4.0 or 4.1, or Windows 10 1709+ / 11 (x64, preview)
 - An Apple Music subscription
-- VLC (libvlc), libcurl and OpenSSL 3
+- VLC (libvlc), alsa-lib, libcurl and OpenSSL 3
 - FFmpeg (recommended): encodes FLAC downloads, and is required for Hi-Res tracks above 96 kHz
 
 Downloading music from Apple Music may break its Terms of Service. The plugin warns you before your first download.
@@ -41,13 +41,28 @@ Options go after `bash -s --`:
 
 | Option | Effect |
 | --- | --- |
-| `--install-deps` | Install libvlc, libcurl and OpenSSL with your package manager (sudo) |
+| `--install-deps` | Install libvlc, alsa-lib, libcurl and OpenSSL with your package manager (sudo) |
 | `--version vX.Y.Z` | Install a specific release |
 | `--skip-fairplay` | Don't download the FairPlay libraries |
 | `--no-service` | Don't install the systemd user service |
 | `--no-plugin` | Install the engine only |
 | `--force` | Reinstall even if already up to date |
 | `--uninstall` | Remove CiderLossless |
+
+### Bit-perfect output on Linux
+
+Direct playback goes through PipeWire or PulseAudio by default. PipeWire resamples everything to 48 kHz unless you allow other rates, and the quality badge then says *Resampled from 44.1 to 48 kHz*. There are two ways to avoid that:
+
+- **ALSA exclusive** (*Settings → Playback → Output*) opens the sound card directly and plays each track at its own sample rate. PipeWire hands the card over while music plays or is paused, and takes it back when playback stops. Other apps are silent on that card meanwhile. The system volume may not apply, so set the level in Cider before you switch. If the card can't be opened or doesn't support a track's sample rate, that track plays through the system output and the volume menu says why.
+- **Let PipeWire switch rates.** This keeps other apps audible. Create `~/.config/pipewire/pipewire.conf.d/rates.conf` with the rates your DAC supports, then run `systemctl --user restart pipewire`:
+
+  ```
+  context.properties = {
+      default.clock.allowed-rates = [ 44100 48000 88200 96000 176400 192000 ]
+  }
+  ```
+
+  PipeWire only switches rates while no other app is playing.
 
 ### Windows (preview)
 

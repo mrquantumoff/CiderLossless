@@ -67,7 +67,7 @@ pub struct PlaybackSnapshot {
     /// nothing was restarted.
     #[serde(default)]
     pub continued: bool,
-    /// Exclusive output was requested but another app holds the device in exclusive mode.
+    /// Windows: exclusive output was requested but another app holds the device in exclusive mode.
     #[serde(default)]
     pub output_busy: bool,
 }
@@ -346,7 +346,10 @@ impl PlaybackManager {
                     (true, Some(_)) if cfg!(windows) => Some(mgr.shared_output_info()),
                     (true, Some(f)) => {
                         let unity = mgr.level.lock().unwrap().vlc_volume() == 100;
-                        let probed = crate::output::probe(f.sample_rate, f.bit_depth, unity);
+                        let mut probed = crate::output::probe(f.sample_rate, f.bit_depth, unity);
+                        if let (Some(out), Some(e)) = (&mut probed, mgr.output_fallback.lock().unwrap().as_ref()) {
+                            out.reasons.insert(0, format!("Exclusive output unavailable: {e}"));
+                        }
                         // While paused some servers drop the sink-input; keep the last known info
                         // until playback resumes or stops.
                         if probed.is_none() && out_state == "paused" {
@@ -555,7 +558,8 @@ impl PlaybackManager {
         }
         snap.sampled_at_ms = unix_ms();
         snap.muted = if self.native.is_active() { self.native.muted() } else { self.vlc.status().muted };
-        snap.output_busy = matches!(*self.output_fallback.lock().unwrap(), Some(OpenError::Busy(_)));
+        // On Linux the fallback plays through the sound server, just as Cider itself would.
+        snap.output_busy = cfg!(windows) && matches!(*self.output_fallback.lock().unwrap(), Some(OpenError::Busy(_)));
         {
             let level = self.level.lock().unwrap();
             snap.volume = level.volume;

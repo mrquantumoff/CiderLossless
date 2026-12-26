@@ -34,6 +34,18 @@ pub enum OutputMode {
     WasapiExclusive,
     /// Windows only: an ASIO driver at the track's sample rate.
     Asio,
+    /// Linux only: the sound card opened directly at the track's sample rate.
+    AlsaExclusive,
+}
+
+impl OutputMode {
+    pub fn is_available(self) -> bool {
+        match self {
+            Self::System => true,
+            Self::WasapiExclusive | Self::Asio => cfg!(windows),
+            Self::AlsaExclusive => cfg!(target_os = "linux"),
+        }
+    }
 }
 
 pub fn default_download_dir() -> String {
@@ -246,8 +258,8 @@ impl SettingsStore {
             next.use_ffmpeg_for_flac = ffmpeg;
         }
         if let Some(mode) = patch.output_mode {
-            if mode != OutputMode::System && !cfg!(windows) {
-                return Err(SettingsError::Invalid("Exclusive output is only available on Windows".into()));
+            if !mode.is_available() {
+                return Err(SettingsError::Invalid("This output isn't available on this system".into()));
             }
             next.output_mode = mode;
         }

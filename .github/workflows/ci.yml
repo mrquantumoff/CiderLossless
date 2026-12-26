@@ -29,7 +29,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential xxd libssl-dev libcurl4-openssl-dev libvlc-dev vlc-plugin-base
+            build-essential xxd libssl-dev libcurl4-openssl-dev libvlc-dev vlc-plugin-base libasound2-dev
 
       - name: Build libdrm_client.so and Android stubs
         run: make -C drm all

@@ -34,6 +34,10 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+alsa = "0.12.2"
+zbus = { version = "6.9.0", default-features = false, features = ["default-rt"] }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [
     "Win32_Devices_FunctionDiscovery",

@@ -46,7 +46,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential xxd libssl-dev libcurl4-openssl-dev libvlc-dev vlc-plugin-base nsis
+            build-essential xxd libssl-dev libcurl4-openssl-dev libvlc-dev vlc-plugin-base libasound2-dev nsis
 
       - uses: dtolnay/rust-toolchain@stable
 

@@ -1,12 +1,9 @@
-//! Bit-perfect output on Windows that bypasses libVLC and the Windows mixer.
+//! Bit-perfect output that bypasses libVLC and the system mixer.
 //!
 //! A worker thread decodes the queued tracks into a ring of right-aligned `i32` samples. A sink
-//! (WASAPI exclusive or ASIO) drains the ring from its own render thread at the track's sample
+//! (ALSA, WASAPI exclusive or ASIO) drains the ring from its own render thread at the track's sample
 //! rate, converting each sample into the device's format. With unity gain and a device format
 //! at least as wide as the source, the samples reach the driver unchanged.
-
-// The sinks are Windows-only; elsewhere only the system output is offered.
-#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -19,6 +16,8 @@ use crate::gapless::{PcmQueue, QueueReader};
 use crate::output::OutputInfo;
 use crate::settings::OutputMode;
 
+#[cfg(target_os = "linux")]
+mod alsa;
 #[cfg(windows)]
 mod asio;
 #[cfg(windows)]
@@ -35,6 +34,8 @@ pub enum SampleFormat {
     /// 32-bit container, `valid_bits` in the least significant bits (ASIO Int32LSB16..24).
     I32Lsb { valid_bits: u32 },
     F32,
+    /// Only ASIO drivers ask for it.
+    #[cfg_attr(not(windows), allow(dead_code))]
     F64,
 }
 
@@ -129,25 +130,26 @@ pub struct OutputDevice {
     pub is_default: bool,
 }
 
+/// The devices each exclusive mode can open; empty for modes this platform lacks.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct OutputDevices {
     pub wasapi: Vec<OutputDevice>,
     pub asio: Vec<OutputDevice>,
+    pub alsa: Vec<OutputDevice>,
 }
 
-/// WASAPI render endpoints and installed ASIO drivers. Empty off Windows.
 pub fn list_devices() -> OutputDevices {
-    #[cfg(windows)]
-    {
-        OutputDevices { wasapi: wasapi::list_devices(), asio: asio::list_drivers() }
-    }
-    #[cfg(not(windows))]
-    {
-        OutputDevices::default()
+    OutputDevices {
+        #[cfg(windows)]
+        wasapi: wasapi::list_devices(),
+        #[cfg(windows)]
+        asio: asio::list_drivers(),
+        #[cfg(target_os = "linux")]
+        alsa: alsa::list_devices(),
+        ..Default::default()
     }
 }
 
-#[cfg_attr(not(windows), allow(unused_variables))]
 fn open_sink(
     mode: OutputMode,
     device: &str,
@@ -158,14 +160,17 @@ fn open_sink(
 ) -> Result<Box<dyn Sink>, OpenError> {
     match mode {
         OutputMode::System => Err(OpenError::Failed("system output does not use a native sink".into())),
+        #[cfg(target_os = "linux")]
+        OutputMode::AlsaExclusive => {
+            alsa::open(device, sample_rate, channels, src_bits, shared).map(|s| Box::new(s) as Box<dyn Sink>)
+        }
         #[cfg(windows)]
         OutputMode::WasapiExclusive => {
             wasapi::open(device, sample_rate, channels, src_bits, shared).map(|s| Box::new(s) as Box<dyn Sink>)
         }
         #[cfg(windows)]
         OutputMode::Asio => asio::open(device, sample_rate, channels, shared).map(|s| Box::new(s) as Box<dyn Sink>),
-        #[cfg(not(windows))]
-        _ => Err(OpenError::Unsupported("Exclusive output is only available on Windows".into())),
+        _ => Err(OpenError::Unsupported("This output isn't available on this system".into())),
     }
 }
 
@@ -553,7 +558,8 @@ impl NativePlayer {
         }
         let label = match mode {
             OutputMode::Asio => "ASIO",
-            _ => "WASAPI exclusive",
+            OutputMode::AlsaExclusive => "ALSA exclusive",
+            OutputMode::WasapiExclusive | OutputMode::System => "WASAPI exclusive",
         };
         Some(OutputInfo {
             device: format!("{} ({label})", info.device),
@@ -679,9 +685,9 @@ mod tests {
         }
     }
 
-    /// Plays a FLAC through WASAPI exclusive, muted, with a seek to near the end. Run with
+    /// Plays a FLAC through the platform's exclusive output, muted, with a seek to near the end.
+    /// `CL_TEST_DEVICE` picks a device other than the default. Run with
     /// `CL_TEST_FLAC=<file> CL_TEST_RATE=<hz> CL_TEST_BITS=<bits> cargo test -- --ignored hardware_play`.
-    #[cfg(windows)]
     #[test]
     #[ignore]
     fn hardware_play_file() {
@@ -690,12 +696,14 @@ mod tests {
         let path = std::env::var("CL_TEST_FLAC").expect("CL_TEST_FLAC");
         let rate: u32 = std::env::var("CL_TEST_RATE").unwrap().parse().unwrap();
         let bits: u32 = std::env::var("CL_TEST_BITS").unwrap().parse().unwrap();
+        let device = std::env::var("CL_TEST_DEVICE").unwrap_or_default();
+        let mode = if cfg!(windows) { OutputMode::WasapiExclusive } else { OutputMode::AlsaExclusive };
         let player = NativePlayer::default();
         player.set_mute(true);
         let media = Media::File { path: path.into(), bit_depth: bits };
         let track = QueuedTrack::open("test".into(), media, Default::default()).unwrap();
         let queue = PcmQueue::new(Arc::new(track), bits);
-        let info = player.load(&queue, 10_000, OutputMode::WasapiExclusive, "").unwrap();
+        let info = player.load(&queue, 10_000, mode, &device).unwrap();
         println!("{info:?}");
         std::thread::sleep(std::time::Duration::from_millis(1500));
         let st = player.status();

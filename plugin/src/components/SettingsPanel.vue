@@ -87,18 +87,31 @@ const currentPipelineMode = computed<AudioPipelineMode>({
   },
 });
 const pipelineDesc = computed(() => pipelineModes.find((m) => m.value === currentPipelineMode.value)?.desc ?? "");
-const outputModes: { value: OutputChoice; label: string }[] = [
-  { value: "cider", label: "Follow Cider" },
-  { value: "system", label: "Shared (Windows mixer)" },
-  { value: "wasapi-exclusive", label: "WASAPI exclusive" },
-  { value: "asio", label: "ASIO" },
-];
+const outputModes: { value: OutputChoice; label: string }[] = IS_WINDOWS
+  ? [
+      { value: "cider", label: "Follow Cider" },
+      { value: "system", label: "Shared (Windows mixer)" },
+      { value: "wasapi-exclusive", label: "WASAPI exclusive" },
+      { value: "asio", label: "ASIO" },
+    ]
+  : [
+      { value: "system", label: "System" },
+      { value: "alsa-exclusive", label: "ALSA exclusive" },
+    ];
+const outputMode = computed<OutputChoice>(() => {
+  const mode = cfg.outputMode ?? "cider";
+  return outputModes.some((m) => m.value === mode) ? mode : outputModes[0].value;
+});
+const picksDevice = computed(() => (IS_WINDOWS ? outputMode.value !== "cider" : outputMode.value === "alsa-exclusive"));
 const outputDevices = ref<OutputDevices | null>(null);
 const ciderOutputTick = ref(0);
 const outputDesc = computed(() => {
   void ciderOutputTick.value;
-  switch (cfg.outputMode ?? "cider") {
+  switch (outputMode.value) {
+    case "alsa-exclusive":
+      return "Takes the sound card for itself and plays each track bit-perfect at its own sample rate. Other apps are silent on it meanwhile, and the system volume may not apply, so set the level in Cider first.";
     case "system":
+      if (!IS_WINDOWS) return "Plays through PipeWire or PulseAudio on the system's default output, which may resample.";
       return "Plays through the Windows mixer on the chosen device. The mixer resamples to the rate set for the device.";
     case "wasapi-exclusive":
       return "Takes the device for itself and plays each track bit-perfect at its own sample rate and bit depth. Other apps are silent meanwhile.";
@@ -113,12 +126,12 @@ const outputDesc = computed(() => {
   }
 });
 const deviceChoices = computed(() => {
-  const list = cfg.outputMode === "asio" ? outputDevices.value?.asio : outputDevices.value?.wasapi;
-  return list ?? [];
+  const devices = outputDevices.value;
+  if (!IS_WINDOWS) return devices?.alsa ?? [];
+  return (outputMode.value === "asio" ? devices?.asio : devices?.wasapi) ?? [];
 });
 
 async function loadOutputDevices() {
-  if (!IS_WINDOWS) return;
   try {
     outputDevices.value = (await engine()?.outputDevices()) ?? null;
   } catch {
@@ -505,7 +518,7 @@ onMounted(() => {
             <option v-for="m in pipelineModes" :key="m.value" :value="m.value">{{ m.label }}</option>
           </select>
         </div>
-        <div v-if="IS_WINDOWS" class="st-tile">
+        <div class="st-tile">
           <div class="st-text">
             <div class="st-title">Output</div>
             <div class="st-desc">{{ outputDesc }}</div>
@@ -514,7 +527,7 @@ onMounted(() => {
             </div>
           </div>
           <select
-            :value="cfg.outputMode ?? 'cider'"
+            :value="outputMode"
             class="cl-select"
             aria-label="Output"
             @change="setOutputMode(($event.target as HTMLSelectElement).value as OutputChoice)"
@@ -522,13 +535,13 @@ onMounted(() => {
             <option v-for="m in outputModes" :key="m.value" :value="m.value">{{ m.label }}</option>
           </select>
         </div>
-        <div v-if="IS_WINDOWS && cfg.outputMode && cfg.outputMode !== 'cider'" class="st-tile">
+        <div v-if="picksDevice" class="st-tile">
           <div class="st-text">
-            <div class="st-title">{{ cfg.outputMode === "asio" ? "ASIO driver" : "Output device" }}</div>
+            <div class="st-title">{{ outputMode === "asio" ? "ASIO driver" : "Output device" }}</div>
             <div class="st-desc">Applies to direct playback. Cider's audio pipeline uses Cider's own output.</div>
           </div>
           <select v-model="cfg.outputDevice" class="cl-select" aria-label="Output device">
-            <option value="">{{ cfg.outputMode === "asio" ? "First installed driver" : "Default device" }}</option>
+            <option value="">{{ outputMode === "asio" ? "First installed driver" : "Default device" }}</option>
             <option v-for="d in deviceChoices" :key="d.id" :value="d.id">{{ d.name || d.id }}</option>
           </select>
         </div>

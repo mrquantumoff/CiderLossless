@@ -108,7 +108,7 @@ for tool in curl tar sha256sum awk; do have "$tool" || die "'$tool' is required.
 missing_libs() {
     local cache lib
     cache=$( (ldconfig -p || /sbin/ldconfig -p) 2>/dev/null || true)
-    for lib in libvlc.so.5 libcurl.so.4 libssl.so.3 libcrypto.so.3; do
+    for lib in libvlc.so.5 libasound.so.2 libcurl.so.4 libssl.so.3 libcrypto.so.3; do
         case "$cache" in
             *"$lib "*) ;;
             *) compgen -G "/usr/lib*/$lib" >/dev/null || compgen -G "/usr/lib/*-linux-gnu/$lib" >/dev/null \
@@ -119,10 +119,10 @@ missing_libs() {
 
 install_deps() {
     local sudo=""; [ "$(id -u)" = 0 ] || sudo=sudo
-    if have pacman; then $sudo pacman -S --needed --noconfirm vlc curl openssl
+    if have pacman; then $sudo pacman -S --needed --noconfirm vlc alsa-lib curl openssl
     elif have apt-get; then $sudo apt-get update && $sudo apt-get install -y libvlc5 vlc-plugin-base libcurl4 libssl3
-    elif have dnf; then $sudo dnf install -y vlc-libs libcurl openssl-libs
-    elif have zypper; then $sudo zypper install -y libvlc5 vlc-noX libcurl4 libopenssl3
+    elif have dnf; then $sudo dnf install -y vlc-libs alsa-lib libcurl openssl-libs
+    elif have zypper; then $sudo zypper install -y libvlc5 vlc-noX libasound2 libcurl4 libopenssl3
     else die "No supported package manager found; install libvlc, libcurl and OpenSSL 3 yourself."
     fi
 }
@@ -134,7 +134,7 @@ if [ -n "$missing" ]; then
         install_deps
     else
         die "missing system libraries: $missing
-Install VLC (libvlc), libcurl and OpenSSL 3, or re-run with --install-deps."
+Install VLC (libvlc), alsa-lib, libcurl and OpenSSL 3, or re-run with --install-deps."
     fi
 fi
 

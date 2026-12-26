@@ -5,7 +5,7 @@ import { IS_WINDOWS } from "./updates";
 
 export interface EffectiveOutput {
   mode: EngineOutputMode;
-  /** WASAPI endpoint ID or ASIO driver name; "" for the default. */
+  /** WASAPI endpoint ID, ASIO driver name or ALSA device; "" for the default. */
   device: string;
 }
 
@@ -26,8 +26,10 @@ async function endpointForBrowserDevice(deviceId: string, endpoints: OutputDevic
 
 /** The engine output that `settings` asks for, with `cider` resolved against Cider's own output. */
 export async function effectiveOutput(settings: PluginSettings, endpoints: OutputDevice[]): Promise<EffectiveOutput> {
-  if (!IS_WINDOWS) return { mode: "system", device: "" };
   const device = settings.outputDevice ?? "";
+  if (!IS_WINDOWS) {
+    return settings.outputMode === "alsa-exclusive" ? { mode: "alsa_exclusive", device } : { mode: "system", device: "" };
+  }
   switch (settings.outputMode ?? "cider") {
     case "system":
       return { mode: "system", device };
@@ -62,6 +64,7 @@ export class OutputSync {
   }
 
   private async wasapiEndpoints(): Promise<OutputDevice[]> {
+    if (!IS_WINDOWS) return [];
     // Devices come and go (USB DACs, Bluetooth); a minute-old list is fresh enough.
     if (Date.now() - this.endpointsAt > 60_000) {
       try {
@@ -81,7 +84,7 @@ export class OutputSync {
   async sync(): Promise<OutputChange> {
     const current = losslessState.engineSettings;
     // An engine without `output_mode` predates output selection.
-    if (!IS_WINDOWS || !losslessState.connected || !current?.output_mode || this.pushing) return "none";
+    if (!losslessState.connected || !current?.output_mode || this.pushing) return "none";
     this.pushing = true;
     try {
       const want = await effectiveOutput(this.getSettings(), await this.wasapiEndpoints());

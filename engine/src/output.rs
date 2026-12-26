@@ -107,6 +107,22 @@ fn json_cmd(cmd: &str, args: &[&str]) -> Option<Value> {
     serde_json::from_slice(&out.stdout).ok()
 }
 
+/// ALSA card and device number behind the sound server's default sink; `None` when it isn't a
+/// sound card (Bluetooth, network) or no sound server answers.
+#[cfg(target_os = "linux")]
+pub fn default_alsa_device() -> Option<(i32, u32)> {
+    let info = json_cmd("pactl", &["-f", "json", "info"])?;
+    let sinks = json_cmd("pactl", &["-f", "json", "list", "sinks"])?;
+    alsa_device_of(&sinks, info["default_sink_name"].as_str()?)
+}
+
+#[cfg(target_os = "linux")]
+fn alsa_device_of(sinks: &Value, name: &str) -> Option<(i32, u32)> {
+    let sink = sinks.as_array()?.iter().find(|s| s["name"] == name)?;
+    let number = |key: &str| sink["properties"][key].as_str()?.parse::<u32>().ok();
+    Some((number("alsa.card")? as i32, number("alsa.device")?))
+}
+
 fn matches_pid(prop: &Value, pid_str: &str, pid: u32) -> bool {
     prop.as_str() == Some(pid_str) || prop.as_u64() == Some(u64::from(pid))
 }
@@ -197,6 +213,18 @@ mod tests {
 
     fn vol(v: u64) -> Value {
         json!({ "front-left": { "value": v }, "front-right": { "value": v } })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn finds_the_card_behind_a_sink() {
+        let sinks = json!([
+            { "name": "alsa_output.dac", "properties": { "alsa.card": "1", "alsa.device": "0" } },
+            { "name": "bluez_output.phones", "properties": {} },
+        ]);
+        assert_eq!(alsa_device_of(&sinks, "alsa_output.dac"), Some((1, 0)));
+        assert_eq!(alsa_device_of(&sinks, "bluez_output.phones"), None);
+        assert_eq!(alsa_device_of(&sinks, "gone"), None);
     }
 
     #[test]
