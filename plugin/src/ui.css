@@ -360,8 +360,48 @@ dialog.clossless-modal::backdrop {
 }
 
 /* The Lossless page in Cider 4.1's volume menu covers Cider's own page while it is open. */
-.volume-quick-menu .qm-body:has(> .clossless-qm-page) > .qm-page:not(.clossless-qm-page) {
+.volume-quick-menu .qm-body:has(> .clossless-qm-page:not([inert])) > .qm-page:not(.clossless-qm-page, [inert]) {
   display: none;
+}
+/* Cider's own page turn, whose styles only reach Cider's pages. */
+.clossless-qm-enter {
+  animation:
+    clossless-qm-fade-in var(--motion-spring-effects-default-duration) var(--motion-spring-effects-default) 70ms backwards,
+    clossless-qm-slide-in var(--motion-spring-standard-spatial-default-duration) var(--motion-spring-standard-spatial-default) backwards;
+}
+.clossless-qm-leave {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  right: 6px;
+  pointer-events: none;
+  animation:
+    clossless-qm-fade-out var(--motion-spring-effects-fast-duration) var(--motion-spring-effects-fast) forwards,
+    clossless-qm-slide-out var(--motion-spring-standard-spatial-default-duration) var(--motion-spring-standard-spatial-default) forwards;
+}
+@keyframes clossless-qm-fade-in {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes clossless-qm-fade-out {
+  to {
+    opacity: 0;
+  }
+}
+@keyframes clossless-qm-slide-in {
+  from {
+    transform: translate(calc(28px * var(--qm-turn) * var(--motion-transform-mult)));
+  }
+}
+@keyframes clossless-qm-slide-out {
+  to {
+    transform: translate(calc(-28px * var(--qm-turn) * var(--motion-transform-mult)));
+  }
+}
+/* One output is picked: a card held exclusively takes the check from Cider's device. */
+.volume-quick-menu [role="radiogroup"]:has(~ .clossless-qm-outputs [aria-checked="true"]) .qm-row-lead svg {
+  visibility: hidden;
 }
 .clossless-qm-page .clossless-qm-info {
   min-height: 28px;
@@ -373,7 +413,7 @@ dialog.clossless-modal::backdrop {
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
-.clossless-qm-page .clossless-qm-note {
+.volume-quick-menu .clossless-qm-note {
   padding-left: 10px;
 }
 .clossless-qm-page .clossless-qm-ok {

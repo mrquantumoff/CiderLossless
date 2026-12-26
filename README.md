@@ -53,7 +53,7 @@ Options go after `bash -s --`:
 
 Direct playback goes through PipeWire or PulseAudio by default. PipeWire resamples everything to 48 kHz unless you allow other rates, and the quality badge then says *Resampled from 44.1 to 48 kHz*. There are two ways to avoid that:
 
-- **ALSA exclusive** (*Settings → Playback → Output*) opens the sound card directly and plays each track at its own sample rate. PipeWire hands the card over while music plays or is paused, and takes it back when playback stops. Other apps are silent on that card meanwhile. The system volume may not apply, so set the level in Cider before you switch. If the card can't be opened or doesn't support a track's sample rate, that track plays through the system output and the volume menu says why.
+- **ALSA exclusive** (under *Output* in the volume menu of Cider 4.1, or *Settings → Playback → Output*) opens the sound card directly and plays each track at its own sample rate. PipeWire hands the card over while music plays or is paused, and takes it back when playback stops. Other apps are silent on that card meanwhile. The system volume may not apply, so set the level in Cider before you switch. If the card can't be opened or doesn't support a track's sample rate, that track plays through the system output and the volume menu says why.
 - **Let PipeWire switch rates.** This keeps other apps audible. Create `~/.config/pipewire/pipewire.conf.d/rates.conf` with the rates your DAC supports, then run `systemctl --user restart pipewire`:
 
   ```

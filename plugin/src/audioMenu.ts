@@ -1,7 +1,10 @@
 import { type App, createApp, watch } from "vue";
+import { loadAlsaDevices } from "./alsaDevices";
+import AlsaOutputs from "./components/AlsaOutputs.vue";
 import LosslessMenuPage from "./components/LosslessMenuPage.vue";
 import { AudioPipelineMode, formatSampleRate, losslessState } from "./state";
 import { applyPluginSettings, getPluginRuntime, usePluginConfig } from "./runtime";
+import { IS_WINDOWS } from "./updates";
 
 // Cider's volume quick menu (Output, Dolby Atmos, Crossfade, ...) is a `.volume-quick-menu`
 // teleported to <body> while open. Lossless controls join it right after Output, built from the
@@ -13,6 +16,7 @@ const MENU = ".volume-quick-menu";
 const SECTION_CLASS = "clossless-vqm";
 const ROW_CLASS = "clossless-qm-row";
 const PAGE_CLASS = "clossless-qm-page";
+const OUTPUTS_CLASS = "clossless-qm-outputs";
 export const MODES: { value: AudioPipelineMode; label: string; title: string }[] = [
   { value: "auto", label: "Auto", title: "Cider Audio when Cider's effects or transitions are on, otherwise direct" },
   { value: "cider-audio", label: "Cider Audio", title: "Always through Cider's audio pipeline" },
@@ -85,11 +89,49 @@ export function setPipelineMode(mode: AudioPipelineMode) {
   applyPluginSettings();
 }
 
+/** Picks the sound card lossless plays on exclusively, or `null` for the system output. */
+export function setAlsaOutput(device: string | null) {
+  const cfg = usePluginConfig();
+  const mode = device === null ? "system" : "alsa-exclusive";
+  if (cfg.outputDevice === (device ?? "") && (cfg.outputMode === "alsa-exclusive") === (device !== null)) return;
+  cfg.outputMode = mode;
+  cfg.outputDevice = device ?? "";
+  applyPluginSettings();
+}
+
+/** Turns the menu's page like Cider does: `to` slides in, a copy of `from` slides out, the menu resizes. */
+function turnPage(body: HTMLElement, from: HTMLElement, to: HTMLElement, direction: 1 | -1, swap: () => void) {
+  const height = body.offsetHeight;
+  const ghost = from.cloneNode(true) as HTMLElement;
+  ghost.inert = true;
+  ghost.classList.remove("clossless-qm-enter");
+  ghost.classList.add("clossless-qm-leave");
+  swap();
+  body.append(ghost);
+  body.style.setProperty("--qm-turn", String(direction));
+  body.style.setProperty("--qm-resize-from", `${height}px`);
+  // Cider restarts its resize animation by alternating between two copies of it.
+  body.classList.toggle("is-resizing-flip", !body.classList.contains("is-resizing-flip"));
+  body.classList.add("is-resizing");
+  to.classList.add("clossless-qm-enter");
+  // Animations may be turned off, so don't wait for their events.
+  Promise.allSettled([body, ghost, to].flatMap((e) => e.getAnimations().map((a) => a.finished))).then(() => {
+    ghost.remove();
+    to.classList.remove("clossless-qm-enter");
+    if (body.querySelector(":scope > .clossless-qm-leave")) return;
+    body.classList.remove("is-resizing", "is-resizing-flip");
+    body.style.removeProperty("--qm-resize-from");
+  });
+}
+
 export class AudioMenuSection {
   private observer: MutationObserver | null = null;
   private scheduled = false;
   private page: { app: App; host: HTMLElement } | null = null;
   private openPageOnAttach = false;
+  private outputs: { app: App; host: HTMLElement } | null = null;
+  /** What Cider calls its Output page, in the user's language. */
+  private outputTitle = "";
 
   /**
    * Opens Cider's volume menu on the Lossless page. Returns false if there is no volume control
@@ -100,7 +142,7 @@ export class AudioMenuSection {
     if (clientVersion < 410) return false;
     const menu = document.querySelector<HTMLElement>(MENU);
     if (menu) {
-      this.openPage(menu);
+      this.openPage(menu, true);
       return true;
     }
     const icon = [...document.querySelectorAll(".volume-icon-wrapper")].find((e) => e.getClientRects().length);
@@ -143,6 +185,7 @@ export class AudioMenuSection {
 
   private attach() {
     if (this.page && !this.page.host.isConnected) this.closePage();
+    if (this.outputs && !this.outputs.host.isConnected) this.closeOutputs();
     for (const menu of document.querySelectorAll<HTMLElement>(MENU)) {
       if (menu.querySelector(":scope > .qm-body")) this.attachPaged(menu);
       else this.attachSections(menu);
@@ -155,28 +198,59 @@ export class AudioMenuSection {
     const row = menu.querySelector<HTMLElement>(`.${ROW_CLASS}`);
     // Sub-pages reuse the page element, so a row left behind there must go.
     if (row && row.previousElementSibling !== output) row.remove();
-    if (!output) return;
+    if (!output) {
+      this.attachOutputs(menu);
+      return;
+    }
+    this.outputTitle = output.querySelector(".qm-row-text > span")?.textContent ?? "";
     if (!menu.querySelector(`.${ROW_CLASS}`)) {
       const scope = scopeAttrs(output);
       const next = el("button", `qm-row ${ROW_CLASS}`, scope) as HTMLButtonElement;
       next.type = "button";
       next.addEventListener("click", (e) => {
         e.stopPropagation();
-        this.openPage(menu);
+        this.openPage(menu, true);
       });
+      if (!IS_WINDOWS) loadAlsaDevices();
       output.after(next);
       this.renderRow(next, scope, output);
     }
     if (this.openPageOnAttach) {
       this.openPageOnAttach = false;
-      this.openPage(menu);
+      this.openPage(menu, false);
     }
   }
 
-  private openPage(menu: HTMLElement) {
+  /** Cider 4.1 on Linux: the sound cards for exclusive output, under Cider's own devices. */
+  private attachOutputs(menu: HTMLElement) {
+    const title = [...menu.querySelectorAll(".qm-head-title")].find((t) => t.textContent === this.outputTitle);
+    const page = title?.closest<HTMLElement>(".qm-page");
+    if (this.outputs && this.outputs.host.parentElement !== page) this.closeOutputs();
+    const devices = page?.querySelector<HTMLElement>(':scope > [role="radiogroup"]');
+    if (IS_WINDOWS || !page || !devices || this.outputs) return;
+    // Any of Cider's devices, also the one already picked, means the system output.
+    devices.addEventListener("click", (e) => {
+      if ((e.target as Element).closest('[role="radio"]')) setAlsaOutput(null);
+    });
+    const host = el("div", `qm-page ${OUTPUTS_CLASS}`, []);
+    host.addEventListener("click", (e) => e.stopPropagation());
+    const app = createApp(AlsaOutputs);
+    app.mount(host);
+    page.append(host);
+    this.outputs = { app, host };
+  }
+
+  private closeOutputs() {
+    this.outputs?.app.unmount();
+    this.outputs?.host.remove();
+    this.outputs = null;
+  }
+
+  private openPage(menu: HTMLElement, animate: boolean) {
     const body = menu.querySelector<HTMLElement>(":scope > .qm-body");
     const row = menu.querySelector<HTMLElement>(`.${ROW_CLASS}`);
-    if (!body || !row || this.page?.host.isConnected) return;
+    const main = row?.closest<HTMLElement>(".qm-page");
+    if (!body || !row || !main || this.page?.host.isConnected) return;
     this.closePage();
     const host = el("div", `qm-page ${PAGE_CLASS}`, scopeAttrs(body));
     // Vue replaces clicked nodes; Cider would then take the click for one outside the menu.
@@ -184,13 +258,14 @@ export class AudioMenuSection {
     const app = createApp(LosslessMenuPage, {
       scope: Object.fromEntries(scopeAttrs(row).map((name) => [name, ""])),
       onBack: () => {
-        this.closePage();
+        turnPage(body, host, main, -1, () => this.closePage());
         row.focus({ preventScroll: true });
       },
       onLeave: closeMenu,
     });
     app.mount(host);
-    body.append(host);
+    if (animate) turnPage(body, main, host, 1, () => body.append(host));
+    else body.append(host);
     body.scrollTop = 0;
     host.querySelector<HTMLElement>(".qm-back")?.focus({ preventScroll: true });
     this.page = { app, host };
