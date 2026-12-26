@@ -33,8 +33,8 @@ pub enum SampleFormat {
     I32 { valid_bits: u32 },
     /// 32-bit container, `valid_bits` in the least significant bits (ASIO Int32LSB16..24).
     I32Lsb { valid_bits: u32 },
+    #[cfg_attr(not(windows), allow(dead_code))]
     F32,
-    /// Only ASIO drivers ask for it.
     #[cfg_attr(not(windows), allow(dead_code))]
     F64,
 }
