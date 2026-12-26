@@ -1,4 +1,4 @@
-import { defineConfig } from "vite";
+import { defineConfig } from "vitest/config";
 import vue from "@vitejs/plugin-vue";
 import cssInjectedByJsPlugin from "vite-plugin-css-injected-by-js";
 import tsconfigPaths from "vite-tsconfig-paths";
@@ -18,6 +18,7 @@ export default defineConfig({
     }),
     {
       name: "emit-plugin-yml",
+      apply: "build",
       buildStart() {
         this.emitFile({
           fileName: "plugin.yml",
@@ -36,6 +37,9 @@ export default defineConfig({
       formats: ["es"],
     },
     target: ["es2020", "chrome108"],
+  },
+  test: {
+    environment: "happy-dom",
   },
   server: {
     port: 3059,
