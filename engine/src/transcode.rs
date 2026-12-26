@@ -117,6 +117,22 @@ impl<R: Read> AlacPcmDecoder<R> {
         self.channels
     }
 
+    /// Drops whole packets without decoding them, up to `frames` frames, and returns the frames
+    /// dropped. Packets decode independently, and all but the last hold the same frame count.
+    pub fn skip_packets(&mut self, frames: u64, cancelled: &dyn Fn() -> bool) -> anyhow::Result<u64> {
+        let per_packet = self.mp4.frames_per_packet() as u64;
+        let mut skipped = 0;
+        // Stops short of the target, so a target inside the track never counts its short last packet.
+        while per_packet > 0 && skipped + 2 * per_packet <= frames && !cancelled() {
+            if self.mp4.next_packet()?.is_none() {
+                self.eof = true;
+                break;
+            }
+            skipped += per_packet;
+        }
+        Ok(skipped)
+    }
+
     /// Reads up to `max_frames` interleaved frames into `out`, returning the number of frames appended.
     pub fn read_frames(
         &mut self,

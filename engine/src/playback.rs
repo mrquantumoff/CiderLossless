@@ -9,7 +9,7 @@ use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 
 use crate::alac::mp4::{decrypt_and_patch_fragment, read_and_transform_init, read_next_fragment};
-use crate::apple::catalog::CatalogClient;
+use crate::apple::catalog::{CatalogClient, SongInfo};
 use crate::apple::hls::{CbcsMediaPlaylist, MasterPlaylist};
 use crate::cache::{enforce_cache_limit, ProgressiveStream};
 use crate::clock::SmoothClock;
@@ -18,8 +18,10 @@ use crate::loudness;
 use crate::settings::SettingsStore;
 use crate::drm::{DrmManager, FairPlayKeySession};
 use crate::vlc::VlcPlayer;
-use crate::native_out::{Media, NativePlayer, NativeTrack, OpenError};
-use crate::settings::OutputMode;
+use crate::gapless::{PcmQueue, QueueBytes, QueuedTrack};
+use crate::native_out::{NativePlayer, OpenError};
+use crate::pcm::Media;
+use crate::settings::{EngineSettings, OutputMode};
 use crate::download_index::{DownloadIndex, IndexEntry};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +60,13 @@ pub struct PlaybackSnapshot {
     pub output: Option<crate::output::OutputInfo>,
     /// Unix time in ms when `position_ms` was sampled, so clients can extrapolate the clock.
     pub sampled_at_ms: u64,
+    /// The track that will follow this one without a gap, once it is ready.
+    #[serde(default)]
+    pub next_track_id: Option<String>,
+    /// In the reply to a play request: the track was already joined to the previous one, so
+    /// nothing was restarted.
+    #[serde(default)]
+    pub continued: bool,
     /// Exclusive output was requested but another app holds the device in exclusive mode.
     #[serde(default)]
     pub output_busy: bool,
@@ -128,6 +137,8 @@ impl Default for PlaybackSnapshot {
             output: None,
             sampled_at_ms: 0,
             output_busy: false,
+            next_track_id: None,
+            continued: false,
         }
     }
 }
@@ -142,9 +153,72 @@ pub struct PlayTrackRequest {
     pub developer_token: Option<String>,
 }
 
-struct ActiveJob {
-    stream: Arc<ProgressiveStream>,
+/// What a snapshot shows about a track.
+#[derive(Debug, Clone, Default)]
+pub struct TrackInfo {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub artwork_url: Option<String>,
+    pub duration_ms: u64,
+    pub format: Option<AudioFormatInfo>,
 }
+
+struct Playing {
+    queue: Arc<PcmQueue>,
+    /// The track being heard and where it starts on the queue.
+    track: Arc<QueuedTrack>,
+    start: u64,
+}
+
+impl Playing {
+    fn rate(&self) -> f64 {
+        self.queue.format().sample_rate as f64
+    }
+
+    fn start_ms(&self) -> f64 {
+        self.start as f64 * 1000.0 / self.rate()
+    }
+
+    /// Whether the current track is in its last moments, with the queue at `queue_ms`. Its length
+    /// is exact once decoded to its end, and the catalog's (0 if unknown) until then.
+    fn is_ending(&self, queue_ms: f64) -> bool {
+        let duration_ms = match self.queue.at(self.start).frames {
+            Some(frames) => frames as f64 * 1000.0 / self.rate(),
+            None => self.track.info.lock().unwrap().duration_ms as f64,
+        };
+        duration_ms > 0.0 && self.start_ms() + duration_ms - queue_ms <= HANDOFF_WINDOW_MS
+    }
+}
+
+struct NextTrack {
+    track_id: String,
+    /// `None` while it is being prepared.
+    track: Option<Arc<QueuedTrack>>,
+}
+
+/// Cider and the engine reach the end of a track at slightly different moments. This tracks
+/// which of them has moved on to the next one, so Cider's play request for it is recognised
+/// instead of restarting the audio.
+#[derive(Clone, Copy, PartialEq)]
+enum Handoff {
+    /// Both are on the same track.
+    Settled,
+    /// Cider asked for the next track while the engine is playing the last moments of this one.
+    CiderFirst,
+    /// The engine is on the next track and Cider hasn't asked for it yet.
+    EngineFirst,
+}
+
+struct Transport {
+    playing: Option<Playing>,
+    next: Option<NextTrack>,
+    handoff: Handoff,
+}
+
+/// Cider asking for the next track with at most this much left to play is the natural change of
+/// track, not a skip.
+const HANDOFF_WINDOW_MS: f64 = 1000.0;
 
 pub struct PlaybackManager {
     config: EngineConfig,
@@ -159,7 +233,10 @@ pub struct PlaybackManager {
     /// Why the last track fell back from exclusive to system output.
     output_fallback: Mutex<Option<OpenError>>,
     gen_counter: AtomicU64,
-    active_job: Mutex<Option<ActiveJob>>,
+    transport: Mutex<Transport>,
+    /// Held while the output is torn down or started, so a play request and the engine's own
+    /// move to the next track can't interleave.
+    output_change: Mutex<()>,
     snapshot: Mutex<PlaybackSnapshot>,
     output: Mutex<Option<crate::output::OutputInfo>>,
     probe_wake: (Mutex<bool>, Condvar),
@@ -208,7 +285,8 @@ impl PlaybackManager {
             native: NativePlayer::default(),
             output_fallback: Mutex::new(None),
             gen_counter: AtomicU64::new(0),
-            active_job: Mutex::new(None),
+            transport: Mutex::new(Transport { playing: None, next: None, handoff: Handoff::Settled }),
+            output_change: Mutex::new(()),
             snapshot: Mutex::new(PlaybackSnapshot::default()),
             output: Mutex::new(None),
             probe_wake: (Mutex::new(false), Condvar::new()),
@@ -220,7 +298,8 @@ impl PlaybackManager {
         mgr
     }
 
-    /// Polls libVLC every 10 ms to feed the smooth clock; exits with the manager.
+    /// Polls the output every 10 ms to feed the smooth clock and notice when the next track
+    /// starts; exits with the manager.
     fn spawn_clock(weak: std::sync::Weak<Self>) {
         std::thread::Builder::new()
             .name("vlc-clock".into())
@@ -228,6 +307,7 @@ impl PlaybackManager {
                 while let Some(mgr) = weak.upgrade() {
                     let (position_ms, state) = mgr.out_status();
                     mgr.clock.lock().unwrap().observe(position_ms, state == "playing", std::time::Instant::now());
+                    mgr.follow_queue(state);
                     drop(mgr);
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
@@ -290,7 +370,7 @@ impl PlaybackManager {
             .expect("spawn output probe thread");
     }
 
-    /// Position and state of whichever output is playing.
+    /// Position on the queue and state of whichever output is playing.
     fn out_status(&self) -> (i64, &'static str) {
         if self.native.is_active() {
             let st = self.native.status();
@@ -328,45 +408,135 @@ impl PlaybackManager {
         }
     }
 
-    /// Starts `media` on the configured output. Exclusive modes fall back to libVLC when the
+    /// Starts `track` on the configured output. Exclusive modes fall back to libVLC when the
     /// device can't be opened, e.g. it is busy or doesn't support the track's sample rate.
-    fn start_output(&self, media: Media, sample_rate: u32, bit_depth: u32, channels: u32, start_ms: Option<i64>) -> anyhow::Result<()> {
+    fn start_output(&self, track: &Arc<QueuedTrack>, start_ms: i64) -> anyhow::Result<Arc<PcmQueue>> {
         self.native.stop();
         let settings = self.settings.get();
         *self.output_fallback.lock().unwrap() = None;
         if settings.output_mode != OutputMode::System {
-            let track = NativeTrack { media, sample_rate, bit_depth, channels, start_ms: start_ms.unwrap_or(0) };
-            let media = match self.native.load(track, settings.output_mode, &settings.output_device) {
+            let queue = PcmQueue::new(Arc::clone(track), track.format.bits);
+            match self.native.load(&queue, start_ms, settings.output_mode, &settings.output_device) {
                 Ok(_) => {
                     self.wake_output_probe();
-                    return Ok(());
+                    return Ok(queue);
                 }
-                Err((e, media)) => {
+                Err(e) => {
                     warn!(error = %e, "Exclusive output unavailable; using system output");
                     *self.output_fallback.lock().unwrap() = Some(e);
-                    media
                 }
-            };
-            let res = self.start_vlc(media, start_ms);
-            if res.is_ok() {
-                self.wake_output_probe();
             }
-            return res;
         }
-        let res = self.start_vlc(media, start_ms);
-        if res.is_ok() {
-            self.wake_output_probe();
-        }
-        res
+        self.apply_output_device();
+        let queue = PcmQueue::new(Arc::clone(track), QueueBytes::BITS);
+        self.vlc.load(&queue, start_ms)?;
+        self.wake_output_probe();
+        Ok(queue)
     }
 
-    fn start_vlc(&self, media: Media, start_ms: Option<i64>) -> anyhow::Result<()> {
-        self.apply_output_device();
-        match media {
-            Media::Stream(stream) => self.vlc.load_stream(stream.open_reader()?, start_ms)?,
-            Media::File { path, .. } => self.vlc.load_file(&path, start_ms)?,
+    /// Starts `track` on a fresh queue and makes it the current one. The caller holds `output_change`.
+    fn begin(&self, track: Arc<QueuedTrack>, start_ms: i64, handoff: Handoff) -> anyhow::Result<()> {
+        self.clock.lock().unwrap().restart(start_ms, std::time::Instant::now());
+        self.apply_track_loudness(&track.track_id);
+        let queue = self.start_output(&track, start_ms)?;
+        {
+            let mut t = self.transport.lock().unwrap();
+            t.playing = Some(Playing { queue, track: Arc::clone(&track), start: 0 });
+            t.handoff = handoff;
         }
+        self.show_track(&track);
+        info!(track = %track.track_id, format = ?track.format, "Playing");
         Ok(())
+    }
+
+    /// Stops the output and gives up on whatever was playing or queued, except the next track if
+    /// it is `keep` and ready to start.
+    fn halt(&self, keep: Option<&str>) -> Option<Arc<QueuedTrack>> {
+        let (playing, next) = {
+            let mut t = self.transport.lock().unwrap();
+            t.handoff = Handoff::Settled;
+            (t.playing.take(), t.next.take())
+        };
+        let mut next = next.and_then(|n| n.track);
+        if let Some(p) = &playing {
+            p.queue.set_next(None);
+            if p.queue.joined_after(p.start) {
+                next = None; // the output is already reading it
+            }
+        }
+        let kept = next.as_ref().filter(|t| keep == Some(t.track_id.as_str())).cloned();
+        if let (Some(t), None) = (&next, &kept) {
+            t.media.abort();
+        }
+        if let Some(p) = playing {
+            p.queue.abort();
+        }
+        self.vlc.stop();
+        self.native.stop();
+        *self.output.lock().unwrap() = None;
+        kept
+    }
+
+    fn show_track(&self, track: &QueuedTrack) {
+        let info = track.info.lock().unwrap().clone();
+        *self.snapshot.lock().unwrap() = PlaybackSnapshot {
+            state: "playing".into(),
+            track_id: Some(track.track_id.clone()),
+            title: info.title,
+            artist: info.artist,
+            album: info.album,
+            artwork_url: info.artwork_url,
+            duration_ms: info.duration_ms,
+            format: info.format,
+            ..Default::default()
+        };
+        self.emit();
+    }
+
+    /// Called on every clock poll: switches to the next track when the output reaches it, and
+    /// starts a next track that couldn't be joined because it needs another output format.
+    fn follow_queue(&self, out_state: &str) {
+        let now_ms = self.clock.lock().unwrap().now_ms(std::time::Instant::now());
+        let started = {
+            let mut t = self.transport.lock().unwrap();
+            let Some(p) = t.playing.as_mut() else { return };
+            let segment = p.queue.at((now_ms * p.rate() / 1000.0) as u64);
+            if segment.start <= p.start {
+                None
+            } else {
+                p.start = segment.start;
+                p.track = Arc::clone(&segment.track);
+                p.queue.forget_before(segment.start);
+                t.next = None;
+                t.handoff = if t.handoff == Handoff::CiderFirst { Handoff::Settled } else { Handoff::EngineFirst };
+                Some(segment.track)
+            }
+        };
+        if let Some(track) = started {
+            info!(track = %track.track_id, "Continued into the next track");
+            self.apply_track_loudness(&track.track_id);
+            self.show_track(&track);
+            self.wake_output_probe();
+        } else if out_state == "ended" {
+            self.start_unjoined_next();
+        }
+    }
+
+    fn start_unjoined_next(&self) {
+        // A play request is already changing the output; it decides what plays.
+        let Ok(_change) = self.output_change.try_lock() else { return };
+        let (track, handoff) = {
+            let mut t = self.transport.lock().unwrap();
+            // Only after a complete track: one cut short by an error has no known length.
+            let finished = t.playing.as_ref().is_some_and(|p| p.queue.at(p.start).frames.is_some());
+            let Some(track) = t.next.as_ref().filter(|_| finished).and_then(|n| n.track.clone()) else { return };
+            t.next = None;
+            let handoff = if t.handoff == Handoff::CiderFirst { Handoff::Settled } else { Handoff::EngineFirst };
+            (track, handoff)
+        };
+        if let Err(e) = self.begin(track, 0, handoff) {
+            warn!(error = %e, "Could not start the next track");
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<PlaybackSnapshot> {
@@ -376,7 +546,13 @@ impl PlaybackManager {
     pub fn snapshot(&self) -> PlaybackSnapshot {
         let (_, out_state) = self.out_status();
         let mut snap = self.snapshot.lock().unwrap().clone();
-        snap.position_ms = self.clock.lock().unwrap().now_ms(std::time::Instant::now()).round() as i64;
+        let queue_ms = self.clock.lock().unwrap().now_ms(std::time::Instant::now());
+        {
+            let t = self.transport.lock().unwrap();
+            let start_ms = t.playing.as_ref().map_or(0.0, Playing::start_ms);
+            snap.position_ms = (queue_ms - start_ms).max(0.0).round() as i64;
+            snap.next_track_id = t.next.as_ref().filter(|n| n.track.is_some()).map(|n| n.track_id.clone());
+        }
         snap.sampled_at_ms = unix_ms();
         snap.muted = if self.native.is_active() { self.native.muted() } else { self.vlc.status().muted };
         snap.output_busy = matches!(*self.output_fallback.lock().unwrap(), Some(OpenError::Busy(_)));
@@ -403,276 +579,273 @@ impl PlaybackManager {
         let _ = self.events_tx.send(snap);
     }
 
+    /// Whether `req` is Cider following the engine into the next track (or slightly ahead of it),
+    /// which needs no change to the audio.
+    fn continues(&self, req: &PlayTrackRequest) -> bool {
+        if req.start_ms.unwrap_or(0) > 0 {
+            return false;
+        }
+        let now_ms = self.clock.lock().unwrap().now_ms(std::time::Instant::now());
+        let playing_now = self.out_status().1 == "playing";
+        let mut t = self.transport.lock().unwrap();
+        let Some(p) = &t.playing else { return false };
+        if t.handoff == Handoff::EngineFirst && p.track.track_id == req.track_id {
+            t.handoff = Handoff::Settled;
+            return true;
+        }
+        let next_ready = t.next.as_ref().is_some_and(|n| n.track_id == req.track_id && n.track.is_some());
+        if next_ready && playing_now && p.is_ending(now_ms) {
+            t.handoff = Handoff::CiderFirst;
+            return true;
+        }
+        false
+    }
+
     pub async fn play_track(self: &Arc<Self>, req: PlayTrackRequest) -> anyhow::Result<PlaybackSnapshot> {
-        let local = self.download_index.get().and_then(|idx| idx.get(&req.track_id));
-        if local.is_none() && !self.drm.is_ready() {
-            anyhow::bail!("FairPlay DRM is not ready — sign in with Apple ID first");
+        if self.continues(&req) {
+            return Ok(PlaybackSnapshot { continued: true, ..self.snapshot() });
         }
-
-        let gen = self.gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        // Abort any in-flight decryptor before starting the next track
-        if let Some(prev) = self.active_job.lock().unwrap().take() {
-            prev.stream.abort();
-        }
-        self.vlc.stop();
-        self.native.stop();
-        *self.output.lock().unwrap() = None;
-        self.clock.lock().unwrap().restart(req.start_ms.unwrap_or(0), std::time::Instant::now());
-
-        let settings = self.settings.get();
-        let storefront = req.storefront.as_deref().unwrap_or(&settings.storefront);
-        let language = req.language.as_deref().unwrap_or(&settings.language);
-        let hi_res = req.hi_res.unwrap_or(settings.hi_res);
-
-        {
-            let mut snap = self.snapshot.lock().unwrap();
-            *snap = PlaybackSnapshot {
+        let start_ms = req.start_ms.unwrap_or(0).max(0);
+        let (gen, prepared) = {
+            let _change = self.output_change.lock().unwrap();
+            let gen = self.gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let prepared = self.halt(Some(&req.track_id));
+            self.clock.lock().unwrap().restart(start_ms, std::time::Instant::now());
+            *self.snapshot.lock().unwrap() = PlaybackSnapshot {
                 state: "loading".into(),
                 track_id: Some(req.track_id.clone()),
                 ..Default::default()
             };
-        }
-        self.emit();
-
-        if let Some((_, entry)) = local {
-            return self.play_local_file(gen, &req, storefront, language, entry).await;
-        }
-
-        // 1. Fetch song catalog metadata + enhancedHls URL
-        let song = self
-            .catalog
-            .fetch_song(storefront, &req.track_id, language, req.developer_token.as_deref())
-            .await?;
-
-        self.load_track_loudness(gen, &req.track_id, song.preview_url.clone());
-
-        let enhanced_hls = song
-            .enhanced_hls
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("Track {} has no lossless enhancedHls stream", req.track_id))?;
-
-        // 2. Fetch HLS master playlist and select ALAC variant
-        let master = MasterPlaylist::fetch(self.catalog.http(), &enhanced_hls).await?;
-        let variant = master.select_alac(hi_res)?;
-
-        let is_hi_res = variant.sample_rate > 48_000;
-        let tier = if is_hi_res {
-            "Hi-Res Lossless"
-        } else {
-            "Lossless"
+            (gen, prepared)
         };
-        let initial_bitrate = variant.bitrate_kbps();
-
-        let cache_key = format!(
-            "{}-alac-{}-{}",
-            req.track_id, variant.sample_rate, variant.bit_depth
-        );
-
-        // 3. Check disk cache first for instant playback
-        if let Some((cached_stream, file_len)) = ProgressiveStream::open_cached(&self.config.cache_dir, &cache_key) {
-            let measured_kbps = if song.duration_ms > 0 {
-                ((file_len * 8) / song.duration_ms) as u32
-            } else {
-                initial_bitrate
-            };
-
-            self.start_output(
-                Media::Stream(Arc::clone(&cached_stream)),
-                variant.sample_rate,
-                variant.bit_depth,
-                variant.channels,
-                req.start_ms,
-            )?;
-
-            *self.active_job.lock().unwrap() = Some(ActiveJob {
-                stream: cached_stream,
-            });
-
-            {
-                let mut snap = self.snapshot.lock().unwrap();
-                snap.state = "playing".into();
-                snap.track_id = Some(req.track_id.clone());
-                snap.title = Some(song.name);
-                snap.artist = Some(song.artist_name);
-                snap.album = Some(song.album_name);
-                snap.artwork_url = song.artwork_url;
-                snap.duration_ms = song.duration_ms;
-                snap.format = Some(AudioFormatInfo {
-                    codec: "ALAC".into(),
-                    tier: tier.into(),
-                    sample_rate: variant.sample_rate,
-                    bit_depth: variant.bit_depth,
-                    bitrate_kbps: measured_kbps,
-                    channels: variant.channels,
-                    is_hi_res,
-                    is_apple_digital_master: song.is_apple_digital_master,
-                    cached: true,
-                    local_file: false,
-                });
-                snap.error = None;
-            }
-            self.emit();
-            info!(
-                track = %req.track_id,
-                sr = variant.sample_rate,
-                bd = variant.bit_depth,
-                kbps = measured_kbps,
-                "Playing cached ALAC track"
-            );
-            return Ok(self.snapshot());
-        }
-
-        // 4. Fetch CBCS media playlist for the selected ALAC variant
-        let media = CbcsMediaPlaylist::fetch(self.catalog.http(), &variant.url).await?;
-
-        let (stream, writer) = ProgressiveStream::create(&self.config.cache_dir, &cache_key)?;
-
-        *self.active_job.lock().unwrap() = Some(ActiveJob {
-            stream: Arc::clone(&stream),
-        });
-
-        {
-            let mut snap = self.snapshot.lock().unwrap();
-            snap.state = "loading".into();
-            snap.track_id = Some(req.track_id.clone());
-            snap.title = Some(song.name.clone());
-            snap.artist = Some(song.artist_name.clone());
-            snap.album = Some(song.album_name.clone());
-            snap.artwork_url = song.artwork_url.clone();
-            snap.duration_ms = song.duration_ms;
-            snap.format = Some(AudioFormatInfo {
-                codec: "ALAC".into(),
-                tier: tier.into(),
-                sample_rate: variant.sample_rate,
-                bit_depth: variant.bit_depth,
-                bitrate_kbps: initial_bitrate,
-                channels: variant.channels,
-                is_hi_res,
-                is_apple_digital_master: song.is_apple_digital_master,
-                cached: false,
-                local_file: false,
-            });
-            snap.error = None;
-        }
         self.emit();
 
-        // Start output immediately on the progressive stream (it blocks on the first bytes until init+frag0 land)
-        self.start_output(
-            Media::Stream(Arc::clone(&stream)),
-            variant.sample_rate,
-            variant.bit_depth,
-            variant.channels,
-            req.start_ms,
-        )?;
-
-        // Spawn blocking decryptor thread to download + FairPlay-decrypt the fMP4 fragments
-        let mgr = Arc::clone(self);
-        let track_id = req.track_id.clone();
-        let duration_ms = song.duration_ms;
-        let cache_dir = self.config.cache_dir.clone();
-        let max_cache = settings.max_cache_bytes();
-
-        tokio::task::spawn_blocking(move || {
-            let result = run_cbcs_decrypt_loop(
-                &mgr,
-                gen,
-                &track_id,
-                &media,
-                duration_ms,
-                writer,
-            );
-            match result {
-                Ok(total_bytes) => {
-                    if mgr.gen_counter.load(Ordering::SeqCst) == gen {
-                        if duration_ms > 0 {
-                            let measured_kbps = ((total_bytes * 8) / duration_ms) as u32;
-                            let mut snap = mgr.snapshot.lock().unwrap();
-                            if let Some(ref mut fmt) = snap.format {
-                                fmt.bitrate_kbps = measured_kbps;
-                                fmt.cached = true;
-                            }
-                        }
-                        mgr.emit();
-                    }
-                    enforce_cache_limit(&cache_dir, max_cache);
-                }
-                Err(e) => {
-                    if mgr.gen_counter.load(Ordering::SeqCst) == gen {
-                        error!(track = %track_id, error = %e, "ALAC decryption failed");
-                        let mut snap = mgr.snapshot.lock().unwrap();
-                        snap.state = "error".into();
-                        snap.error = Some(e.to_string());
-                        drop(snap);
-                        mgr.emit();
-                    }
-                }
-            }
-        });
-
+        let track = match prepared {
+            Some(track) => track,
+            None => self.prepare(&req).await?,
+        };
+        let _change = self.output_change.lock().unwrap();
+        if self.gen_counter.load(Ordering::SeqCst) != gen {
+            track.media.abort(); // a newer play or stop request won
+        } else {
+            self.begin(track, start_ms, Handoff::Settled)?;
+        }
         Ok(self.snapshot())
     }
 
-    /// Plays a downloaded FLAC/WAV. Catalog metadata (artwork, Sound Check) is used when the
-    /// network allows; the file plays either way.
-    async fn play_local_file(
-        self: &Arc<Self>,
-        gen: u64,
-        req: &PlayTrackRequest,
-        storefront: &str,
-        language: &str,
-        entry: IndexEntry,
-    ) -> anyhow::Result<PlaybackSnapshot> {
-        let song = self
-            .catalog
-            .fetch_song(storefront, &req.track_id, language, req.developer_token.as_deref())
-            .await
-            .ok();
-        if let Some(ref song) = song {
-            self.load_track_loudness(gen, &req.track_id, song.preview_url.clone());
+    /// Prepares `req` to follow the current track without a gap; `None` means nothing follows.
+    /// Has no effect once the next track has been joined or this one is about to end.
+    pub async fn set_next(self: &Arc<Self>, req: Option<PlayTrackRequest>) -> anyhow::Result<PlaybackSnapshot> {
+        let now_ms = self.clock.lock().unwrap().now_ms(std::time::Instant::now());
+        let gen = {
+            let mut t = self.transport.lock().unwrap();
+            let Some(p) = &t.playing else { return Ok(self.snapshot_after(t)) };
+            let wanted = req.as_ref().map(|r| r.track_id.as_str()).filter(|id| *id != p.track.track_id);
+            let unchanged = t.next.as_ref().map(|n| n.track_id.as_str()) == wanted;
+            let ending = t.next.is_some() && p.is_ending(now_ms);
+            if unchanged || ending || p.queue.joined_after(p.start) {
+                return Ok(self.snapshot_after(t));
+            }
+            p.queue.set_next(None);
+            if p.queue.joined_after(p.start) {
+                return Ok(self.snapshot_after(t)); // joined just now
+            }
+            let replaced = t.next.take();
+            if let Some(track) = replaced.and_then(|n| n.track) {
+                track.media.abort();
+            }
+            let Some(id) = wanted else { return Ok(self.snapshot_after(t)) };
+            t.next = Some(NextTrack { track_id: id.to_string(), track: None });
+            self.gen_counter.load(Ordering::SeqCst)
+        };
+        let Some(req) = req else { return Ok(self.snapshot()) };
+
+        let prepared = self.prepare(&req).await;
+        let mut t = self.transport.lock().unwrap();
+        let still_wanted = self.gen_counter.load(Ordering::SeqCst) == gen
+            && t.next.as_ref().is_some_and(|n| n.track_id == req.track_id && n.track.is_none());
+        match prepared {
+            Ok(track) if still_wanted => {
+                if let Some(p) = &t.playing {
+                    p.queue.set_next(Some(Arc::clone(&track)));
+                }
+                t.next = Some(NextTrack { track_id: req.track_id, track: Some(track) });
+                drop(t);
+                self.emit();
+            }
+            Ok(track) => track.media.abort(),
+            Err(e) => {
+                if still_wanted {
+                    t.next = None;
+                }
+                return Err(e);
+            }
         }
-        if self.gen_counter.load(Ordering::SeqCst) != gen {
-            return Ok(self.snapshot()); // a newer play request won
+        Ok(self.snapshot())
+    }
+
+    fn snapshot_after(&self, held: std::sync::MutexGuard<'_, Transport>) -> PlaybackSnapshot {
+        drop(held);
+        self.snapshot()
+    }
+
+    /// Finds the track's lossless audio (downloaded file, cache or stream) and reads its header.
+    /// A stream keeps downloading in the background.
+    async fn prepare(self: &Arc<Self>, req: &PlayTrackRequest) -> anyhow::Result<Arc<QueuedTrack>> {
+        let local = self.download_index.get().and_then(|idx| idx.get(&req.track_id));
+        if local.is_none() && !self.drm.is_ready() {
+            anyhow::bail!("FairPlay DRM is not ready — sign in with Apple ID first");
+        }
+        let settings = self.settings.get();
+        let storefront = req.storefront.as_deref().unwrap_or(&settings.storefront);
+        let language = req.language.as_deref().unwrap_or(&settings.language);
+        let song = self.catalog.fetch_song(storefront, &req.track_id, language, req.developer_token.as_deref()).await;
+        if let Ok(song) = &song {
+            self.fetch_track_loudness(&req.track_id, song.preview_url.clone());
         }
 
+        if let Some((_, entry)) = local {
+            // Catalog metadata is used when the network allows; the file plays either way.
+            return Self::prepare_file(&req.track_id, song.ok(), entry).await;
+        }
+        self.prepare_stream(req, song?, &settings).await
+    }
+
+    async fn prepare_file(track_id: &str, song: Option<SongInfo>, entry: IndexEntry) -> anyhow::Result<Arc<QueuedTrack>> {
         let path = std::path::PathBuf::from(&entry.path);
-        self.start_output(
-            Media::File { path: path.clone(), bit_depth: entry.bit_depth },
-            entry.sample_rate,
-            entry.bit_depth,
-            2,
-            req.start_ms,
-        )?;
-
         let duration_ms = song.as_ref().map(|s| s.duration_ms).unwrap_or(0);
         let file_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let bitrate_kbps = (file_len * 8).checked_div(duration_ms).unwrap_or(0) as u32;
         let is_hi_res = entry.sample_rate > 48_000;
-        {
-            let mut snap = self.snapshot.lock().unwrap();
-            snap.state = "playing".into();
-            snap.track_id = Some(req.track_id.clone());
-            snap.title = song.as_ref().map(|s| s.name.clone()).or(entry.title.clone());
-            snap.artist = song.as_ref().map(|s| s.artist_name.clone()).or(entry.artist.clone());
-            snap.album = song.as_ref().map(|s| s.album_name.clone()).or(entry.album.clone());
-            snap.artwork_url = song.as_ref().and_then(|s| s.artwork_url.clone());
-            snap.duration_ms = duration_ms;
-            snap.format = Some(AudioFormatInfo {
-                codec: entry.format.clone(),
+        let info = TrackInfo {
+            title: song.as_ref().map(|s| s.name.clone()).or(entry.title),
+            artist: song.as_ref().map(|s| s.artist_name.clone()).or(entry.artist),
+            album: song.as_ref().map(|s| s.album_name.clone()).or(entry.album),
+            artwork_url: song.as_ref().and_then(|s| s.artwork_url.clone()),
+            duration_ms,
+            format: Some(AudioFormatInfo {
+                codec: entry.format,
                 tier: if is_hi_res { "Hi-Res Lossless" } else { "Lossless" }.into(),
                 sample_rate: entry.sample_rate,
                 bit_depth: entry.bit_depth,
-                bitrate_kbps,
+                bitrate_kbps: (file_len * 8).checked_div(duration_ms).unwrap_or(0) as u32,
                 channels: 2,
                 is_hi_res,
                 is_apple_digital_master: song.as_ref().is_some_and(|s| s.is_apple_digital_master),
                 cached: true,
                 local_file: true,
-            });
-            snap.error = None;
+            }),
+        };
+        open_track(track_id, Media::File { path, bit_depth: entry.bit_depth }, info).await
+    }
+
+    async fn prepare_stream(
+        self: &Arc<Self>,
+        req: &PlayTrackRequest,
+        song: SongInfo,
+        settings: &EngineSettings,
+    ) -> anyhow::Result<Arc<QueuedTrack>> {
+        let enhanced_hls = song
+            .enhanced_hls
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("Track {} has no lossless enhancedHls stream", req.track_id))?;
+        let master = MasterPlaylist::fetch(self.catalog.http(), enhanced_hls).await?;
+        let variant = master.select_alac(req.hi_res.unwrap_or(settings.hi_res))?;
+        let cache_key = format!("{}-alac-{}-{}", req.track_id, variant.sample_rate, variant.bit_depth);
+        let is_hi_res = variant.sample_rate > 48_000;
+        let mut info = TrackInfo {
+            title: Some(song.name),
+            artist: Some(song.artist_name),
+            album: Some(song.album_name),
+            artwork_url: song.artwork_url,
+            duration_ms: song.duration_ms,
+            format: Some(AudioFormatInfo {
+                codec: "ALAC".into(),
+                tier: if is_hi_res { "Hi-Res Lossless" } else { "Lossless" }.into(),
+                sample_rate: variant.sample_rate,
+                bit_depth: variant.bit_depth,
+                bitrate_kbps: variant.bitrate_kbps(),
+                channels: variant.channels,
+                is_hi_res,
+                is_apple_digital_master: song.is_apple_digital_master,
+                cached: false,
+                local_file: false,
+            }),
+        };
+
+        if let Some((stream, file_len)) = ProgressiveStream::open_cached(&self.config.cache_dir, &cache_key) {
+            info.mark_cached(file_len);
+            return open_track(&req.track_id, Media::Stream(stream), info).await;
+        }
+
+        let media = CbcsMediaPlaylist::fetch(self.catalog.http(), &variant.url).await?;
+        let (stream, writer) = ProgressiveStream::create(&self.config.cache_dir, &cache_key)?;
+        let mgr = Arc::clone(self);
+        let track_id = req.track_id.clone();
+        let duration_ms = song.duration_ms;
+        let max_cache = settings.max_cache_bytes();
+        let download = Arc::clone(&stream);
+        tokio::task::spawn_blocking(move || {
+            let result = decrypt_cbcs_stream(
+                &mgr.drm,
+                mgr.catalog.http().clone(),
+                &track_id,
+                &media,
+                duration_ms,
+                writer,
+                || download.is_aborted(),
+            );
+            match result {
+                Ok(total_bytes) => {
+                    if !download.is_aborted() {
+                        mgr.update_info(&download, |info| info.mark_cached(total_bytes));
+                    }
+                    enforce_cache_limit(&mgr.config.cache_dir, max_cache);
+                }
+                Err(e) if !download.is_aborted() => {
+                    error!(track = %track_id, error = %e, "ALAC decryption failed");
+                    mgr.stream_failed(&download, e.to_string());
+                }
+                Err(_) => {}
+            }
+        });
+        open_track(&req.track_id, Media::Stream(stream), info).await
+    }
+
+    /// Changes what is known about the current or next track, if it plays from `stream`.
+    fn update_info(&self, stream: &Arc<ProgressiveStream>, change: impl FnOnce(&mut TrackInfo)) {
+        let t = self.transport.lock().unwrap();
+        let current = t.playing.as_ref().map(|p| &p.track);
+        let next = t.next.as_ref().and_then(|n| n.track.as_ref());
+        let Some(track) = current.into_iter().chain(next).find(|t| t.plays(stream)) else { return };
+        let mut info = track.info.lock().unwrap();
+        change(&mut info);
+        if current.is_some_and(|c| Arc::ptr_eq(c, track)) {
+            self.snapshot.lock().unwrap().format = info.format.clone();
+            drop(info);
+            drop(t);
+            self.emit();
+        }
+    }
+
+    fn stream_failed(&self, stream: &Arc<ProgressiveStream>, message: String) {
+        {
+            let mut t = self.transport.lock().unwrap();
+            let is_next = t.next.as_ref().and_then(|n| n.track.as_ref()).is_some_and(|t| t.plays(stream));
+            match &t.playing {
+                Some(p) if p.track.plays(stream) => {
+                    let mut snap = self.snapshot.lock().unwrap();
+                    snap.state = "error".into();
+                    snap.error = Some(message);
+                }
+                // Cider's own play request will try it again, or fall back to Cider's stream.
+                Some(p) if is_next && !p.queue.joined_after(p.start) => {
+                    p.queue.set_next(None);
+                    t.next = None;
+                }
+                _ => return,
+            }
         }
         self.emit();
-        info!(track = %req.track_id, path = %entry.path, "Playing downloaded file");
-        Ok(self.snapshot())
     }
 
     pub fn pause(&self) {
@@ -689,25 +862,31 @@ impl PlaybackManager {
     }
 
     pub fn stop(&self) {
-        self.gen_counter.fetch_add(1, Ordering::SeqCst);
-        if let Some(prev) = self.active_job.lock().unwrap().take() {
-            prev.stream.abort();
-        }
-        self.vlc.stop();
-        self.native.stop();
-        *self.output_fallback.lock().unwrap() = None;
-        *self.output.lock().unwrap() = None;
         {
-            let mut snap = self.snapshot.lock().unwrap();
-            *snap = PlaybackSnapshot::default();
+            let _change = self.output_change.lock().unwrap();
+            self.gen_counter.fetch_add(1, Ordering::SeqCst);
+            self.halt(None);
+            *self.output_fallback.lock().unwrap() = None;
+            *self.snapshot.lock().unwrap() = PlaybackSnapshot::default();
         }
         self.emit();
     }
 
+    /// Seeks within the current track.
     pub fn seek_ms(&self, pos_ms: i64) {
-        self.clock.lock().unwrap().restart(pos_ms, std::time::Instant::now());
-        self.vlc.seek_ms(pos_ms);
-        self.native.seek_ms(pos_ms);
+        let queue_ms = {
+            let t = self.transport.lock().unwrap();
+            match &t.playing {
+                Some(p) => {
+                    let known_end = p.queue.at(p.start).frames.map(|f| f as f64 * 1000.0 / p.rate());
+                    (p.start_ms() + (pos_ms.max(0) as f64).min(known_end.unwrap_or(f64::MAX))).floor() as i64
+                }
+                None => pos_ms,
+            }
+        };
+        self.clock.lock().unwrap().restart(queue_ms, std::time::Instant::now());
+        self.vlc.seek_ms(queue_ms);
+        self.native.seek_ms(queue_ms);
         self.emit();
     }
 
@@ -739,13 +918,17 @@ impl PlaybackManager {
         self.wake_output_probe();
     }
 
-    /// Reads the track's Sound Check gain from its preview (cached per track) and applies it
-    /// once known, unless another track started meanwhile.
-    fn load_track_loudness(self: &Arc<Self>, gen: u64, track_id: &str, preview_url: Option<String>) {
-        let cached = self.loudness_cache.lock().unwrap().get(track_id).copied();
-        self.level.lock().unwrap().track_original_gain_db = cached.flatten();
+    /// Applies the track's Sound Check gain, or none until it is known.
+    fn apply_track_loudness(&self, track_id: &str) {
+        let gain = self.loudness_cache.lock().unwrap().get(track_id).copied().flatten();
+        self.level.lock().unwrap().track_original_gain_db = gain;
         self.apply_level();
-        if cached.is_some() {
+    }
+
+    /// Reads the track's Sound Check gain from its preview (cached per track) and applies it
+    /// once known if the track is playing.
+    fn fetch_track_loudness(self: &Arc<Self>, track_id: &str, preview_url: Option<String>) {
+        if self.loudness_cache.lock().unwrap().contains_key(track_id) {
             return;
         }
         let Some(url) = preview_url else {
@@ -765,11 +948,10 @@ impl PlaybackManager {
                     return;
                 }
             };
+            info!(track = %track_id, original_gain_db = ?gain, "Sound Check gain");
             mgr.loudness_cache.lock().unwrap().insert(track_id.clone(), gain);
-            if mgr.gen_counter.load(Ordering::SeqCst) == gen {
-                info!(track = %track_id, original_gain_db = ?gain, "Sound Check gain");
-                mgr.level.lock().unwrap().track_original_gain_db = gain;
-                mgr.apply_level();
+            if mgr.current_track_id().as_deref() == Some(track_id.as_str()) {
+                mgr.apply_track_loudness(&track_id);
                 mgr.emit();
             }
         });
@@ -783,24 +965,47 @@ impl PlaybackManager {
     }
 }
 
+impl TrackInfo {
+    /// The whole track is on disk, so its real bitrate is known.
+    fn mark_cached(&mut self, bytes: u64) {
+        if let Some(format) = &mut self.format {
+            format.cached = true;
+            if let Some(kbps) = (bytes * 8).checked_div(self.duration_ms) {
+                format.bitrate_kbps = kbps as u32;
+            }
+        }
+    }
+}
+
+/// Reads the track's header off the async runtime. The header is the authority on the format.
+async fn open_track(track_id: &str, media: Media, mut info: TrackInfo) -> anyhow::Result<Arc<QueuedTrack>> {
+    let track_id = track_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        let track = QueuedTrack::open(track_id, media, Default::default())?;
+        if let Some(f) = &mut info.format {
+            f.sample_rate = track.format.sample_rate;
+            f.bit_depth = track.format.bits;
+            f.channels = track.format.channels;
+            f.is_hi_res = f.sample_rate > 48_000;
+            f.tier = if f.is_hi_res { "Hi-Res Lossless" } else { "Lossless" }.into();
+        }
+        *track.info.lock().unwrap() = info;
+        Ok(Arc::new(track))
+    })
+    .await?
+}
+
 /// Downloads the encrypted fMP4 from `media.file_url` over a synchronous streaming HTTP body,
 /// decrypts each fragment in-place with FairPlay CBCS, and appends it to `writer`.
-pub(crate) fn decrypt_cbcs_stream<FStop, FInit, FFirst>(
+pub(crate) fn decrypt_cbcs_stream(
     drm: &Arc<DrmManager>,
     http: reqwest::Client,
     track_id: &str,
     media: &CbcsMediaPlaylist,
     duration_ms: u64,
     mut writer: crate::cache::StreamWriter,
-    should_stop: FStop,
-    on_init: FInit,
-    on_first_fragment: FFirst,
-) -> anyhow::Result<u64>
-where
-    FStop: Fn() -> bool,
-    FInit: Fn(&crate::alac::mp4::InitInfo),
-    FFirst: Fn(),
-{
+    should_stop: impl Fn() -> bool,
+) -> anyhow::Result<u64> {
     let mut fp_session = drm.open_session()?;
 
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<bytes::Bytes, String>>(16);
@@ -847,8 +1052,6 @@ where
             return Err(e.into());
         }
     };
-
-    on_init(&init);
 
     let mut total_written = init.init_bytes.len() as u64;
     if let Err(e) = writer.append(&init.init_bytes) {
@@ -909,10 +1112,6 @@ where
             return Err(e.into());
         }
 
-        if seq_num == 0 {
-            on_first_fragment();
-        }
-
         accumulated_tfdt = next_tfdt;
         seq_num += 1;
     }
@@ -920,53 +1119,6 @@ where
     writer.finish()?;
     info!(track = %track_id, fragments = seq_num, bytes = total_written, "ALAC track decrypted and cached");
     Ok(total_written)
-}
-
-fn run_cbcs_decrypt_loop(
-    mgr: &Arc<PlaybackManager>,
-    gen: u64,
-    track_id: &str,
-    media: &CbcsMediaPlaylist,
-    duration_ms: u64,
-    writer: crate::cache::StreamWriter,
-) -> anyhow::Result<u64> {
-    decrypt_cbcs_stream(
-        &mgr.drm,
-        mgr.catalog.http().clone(),
-        track_id,
-        media,
-        duration_ms,
-        writer,
-        || mgr.gen_counter.load(Ordering::SeqCst) != gen,
-        |init| {
-            // Update snapshot with exact ALAC cookie metadata if HLS omitted sample_rate/bit_depth
-            if init.sample_rate.is_some() || init.bit_depth.is_some() {
-                let mut snap = mgr.snapshot.lock().unwrap();
-                if let Some(ref mut fmt) = snap.format {
-                    if let Some(sr) = init.sample_rate {
-                        if fmt.sample_rate == 0 {
-                            fmt.sample_rate = sr;
-                            fmt.is_hi_res = sr > 48_000;
-                            fmt.tier = if fmt.is_hi_res {
-                                "Hi-Res Lossless".into()
-                            } else {
-                                "Lossless".into()
-                            };
-                        }
-                    }
-                    if let Some(bd) = init.bit_depth {
-                        if fmt.bit_depth == 0 {
-                            fmt.bit_depth = bd;
-                        }
-                    }
-                    if let Some(ch) = init.channels {
-                        fmt.channels = ch;
-                    }
-                }
-            }
-        },
-        || mgr.emit(),
-    )
 }
 
 struct ChannelReader {

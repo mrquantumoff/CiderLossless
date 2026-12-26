@@ -1,4 +1,4 @@
-//! Decoded PCM for the native player: the decrypted ALAC stream, or a downloaded FLAC/WAV.
+//! Decoded PCM of one track: the decrypted ALAC stream, or a downloaded FLAC/WAV.
 
 use std::fs::File;
 use std::path::PathBuf;
@@ -7,12 +7,20 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use symphonia::core::codecs::{Decoder, DecoderOptions};
-use symphonia::core::formats::FormatReader;
+use symphonia::core::formats::{FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::probe::Hint;
 
 use crate::cache::{ProgressiveStream, StreamReader};
 use crate::transcode::{extract_right_aligned_samples, AlacPcmDecoder};
+
+/// Interleaved integer PCM, `bits` significant bits per sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcmFormat {
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub bits: u32,
+}
 
 pub enum Media {
     /// Decrypted fragmented ALAC MP4, possibly still downloading.
@@ -23,7 +31,7 @@ pub enum Media {
 
 impl Media {
     /// Opens a fresh decoder at the start of the track.
-    pub(super) fn open(&self) -> anyhow::Result<Box<dyn PcmSource>> {
+    pub fn open(&self) -> anyhow::Result<Box<dyn PcmSource>> {
         match self {
             Self::Stream(stream) => {
                 let reader = stream.open_reader()?;
@@ -32,31 +40,54 @@ impl Media {
             Self::File { path, bit_depth } => Ok(Box::new(FileSource::open(path, *bit_depth)?)),
         }
     }
+
+    /// Ends blocked reads of a track that is still downloading, and its download.
+    pub fn abort(&self) {
+        if let Self::Stream(stream) = self {
+            stream.abort();
+        }
+    }
 }
 
 /// Interleaved samples, right-aligned at the track's bit depth.
-pub(super) trait PcmSource: Send {
+pub trait PcmSource: Send {
+    fn format(&self) -> PcmFormat;
+
     /// Appends up to `max_frames` frames to `out`; 0 at the end of the track.
     fn read(&mut self, max_frames: usize, out: &mut Vec<i32>) -> anyhow::Result<usize>;
 
-    /// Decodes and drops `frames` frames; stops early once `cancelled` returns true.
-    fn skip(&mut self, mut frames: u64, cancelled: &dyn Fn() -> bool) -> anyhow::Result<()> {
-        let mut scratch = Vec::new();
-        while frames > 0 && !cancelled() {
-            scratch.clear();
-            let n = self.read(frames.min(16384) as usize, &mut scratch)?;
-            if n == 0 {
-                break;
-            }
-            frames -= n as u64;
+    /// Moves a freshly opened source `frames` frames in and returns how far it got: less than
+    /// asked at the end of the track, or once `cancelled` returns true.
+    fn skip(&mut self, frames: u64, cancelled: &dyn Fn() -> bool) -> anyhow::Result<u64>;
+}
+
+/// Decodes and drops `frames` frames.
+fn read_past(src: &mut dyn PcmSource, frames: u64, cancelled: &dyn Fn() -> bool) -> anyhow::Result<u64> {
+    let mut scratch = Vec::new();
+    let mut done = 0;
+    while done < frames && !cancelled() {
+        scratch.clear();
+        let n = src.read((frames - done).min(16384) as usize, &mut scratch)?;
+        if n == 0 {
+            break;
         }
-        Ok(())
+        done += n as u64;
     }
+    Ok(done)
 }
 
 struct AlacSource(AlacPcmDecoder<StreamReader>);
 
 impl PcmSource for AlacSource {
+    fn format(&self) -> PcmFormat {
+        PcmFormat { sample_rate: self.0.sample_rate(), channels: self.0.channels(), bits: self.0.bit_depth() }
+    }
+
+    fn skip(&mut self, frames: u64, cancelled: &dyn Fn() -> bool) -> anyhow::Result<u64> {
+        let skipped = self.0.skip_packets(frames, cancelled)?;
+        Ok(skipped + read_past(self, frames - skipped, cancelled)?)
+    }
+
     fn read(&mut self, max_frames: usize, out: &mut Vec<i32>) -> anyhow::Result<usize> {
         // An aborted stream reads as end of file, so there is nothing else to cancel.
         static NEVER: AtomicBool = AtomicBool::new(false);
@@ -65,6 +96,8 @@ impl PcmSource for AlacSource {
 }
 
 struct FileSource {
+    path: PathBuf,
+    sample_rate: u32,
     format: Box<dyn FormatReader>,
     decoder: Box<dyn Decoder>,
     track_id: u32,
@@ -87,7 +120,10 @@ impl FileSource {
         let track = format.default_track().context("no audio track")?;
         let decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
         let channels = track.codec_params.channels.map(|c| c.count()).unwrap_or(2);
+        let sample_rate = track.codec_params.sample_rate.context("no sample rate")?;
         Ok(Self {
+            path: path.clone(),
+            sample_rate,
             track_id: track.id,
             format,
             decoder,
@@ -100,6 +136,24 @@ impl FileSource {
 }
 
 impl PcmSource for FileSource {
+    fn format(&self) -> PcmFormat {
+        PcmFormat { sample_rate: self.sample_rate, channels: self.channels as u32, bits: self.bit_depth }
+    }
+
+    fn skip(&mut self, frames: u64, cancelled: &dyn Fn() -> bool) -> anyhow::Result<u64> {
+        // Seeking lands on the packet at or before `frames`. It fails past the end of the file.
+        let to = SeekTo::TimeStamp { ts: frames, track_id: self.track_id };
+        let landed = match self.format.seek(SeekMode::Accurate, to) {
+            Ok(s) if s.actual_ts <= frames => s.actual_ts,
+            _ => {
+                *self = Self::open(&self.path, self.bit_depth)?;
+                0
+            }
+        };
+        self.decoder.reset();
+        Ok(landed + read_past(self, frames - landed, cancelled)?)
+    }
+
     fn read(&mut self, max_frames: usize, out: &mut Vec<i32>) -> anyhow::Result<usize> {
         let want = max_frames * self.channels;
         let mut got = 0;

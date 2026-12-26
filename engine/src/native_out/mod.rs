@@ -1,6 +1,6 @@
 //! Bit-perfect output on Windows that bypasses libVLC and the Windows mixer.
 //!
-//! A worker thread decodes the track into a ring of right-aligned `i32` samples. A sink
+//! A worker thread decodes the queued tracks into a ring of right-aligned `i32` samples. A sink
 //! (WASAPI exclusive or ASIO) drains the ring from its own render thread at the track's sample
 //! rate, converting each sample into the device's format. With unity gain and a device format
 //! at least as wide as the source, the samples reach the driver unchanged.
@@ -15,16 +15,14 @@ use std::thread::JoinHandle;
 use serde::Serialize;
 use tracing::{error, info};
 
+use crate::gapless::{PcmQueue, QueueReader};
 use crate::output::OutputInfo;
 use crate::settings::OutputMode;
 
 #[cfg(windows)]
 mod asio;
-mod source;
 #[cfg(windows)]
 mod wasapi;
-
-pub use source::Media;
 
 /// How a sample is laid out in the device buffer, little-endian throughout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,7 +192,7 @@ pub struct Shared {
     mark: AtomicU64,
     /// The epoch the worker last wrote for; only the worker touches it.
     writer_epoch: AtomicU64,
-    /// `epoch + 1` of an epoch whose track has been fully decoded, 0 when none.
+    /// `epoch + 1` of an epoch whose tracks have been fully decoded, 0 when none.
     eof: AtomicU64,
     paused: AtomicBool,
     stopped: AtomicBool,
@@ -355,7 +353,7 @@ impl Shared {
         epoch
     }
 
-    /// Whether the current epoch's track has been decoded to the end and fully played.
+    /// Whether the current epoch's tracks have been decoded to the end and fully played.
     fn ended(&self) -> bool {
         let cur = self.epoch();
         self.eof.load(Ordering::Acquire) == cur + 1
@@ -399,7 +397,7 @@ pub struct NativeStatus {
     pub state: &'static str,
 }
 
-/// Plays one track at a time through a native sink.
+/// Plays one queue of tracks at a time through a native sink.
 pub struct NativePlayer {
     session: Mutex<Option<Session>>,
     gain: Mutex<f64>,
@@ -412,38 +410,26 @@ impl Default for NativePlayer {
     }
 }
 
-/// A track for the native player. The format comes from the catalog or download index, so the
-/// device opens before any audio has been decoded.
-pub struct NativeTrack {
-    pub media: Media,
-    pub sample_rate: u32,
-    pub bit_depth: u32,
-    pub channels: u32,
-    pub start_ms: i64,
-}
-
 impl NativePlayer {
-    /// Opens the device in `mode` and starts playing `track`. On error nothing is playing and
-    /// the media is handed back for another output.
-    pub fn load(&self, track: NativeTrack, mode: OutputMode, device: &str) -> Result<SinkInfo, (OpenError, Media)> {
+    /// Opens the device in `mode` and plays `queue` from `start_ms` until it runs out of tracks.
+    /// On error nothing is playing.
+    pub fn load(&self, queue: &Arc<PcmQueue>, start_ms: i64, mode: OutputMode, device: &str) -> Result<SinkInfo, OpenError> {
         self.stop();
-        let shared = Shared::new(track.sample_rate, track.channels, track.bit_depth);
+        let format = queue.format();
+        let shared = Shared::new(format.sample_rate, format.channels, format.bits);
         shared.gain.store(self.gain.lock().unwrap().to_bits(), Ordering::Relaxed);
         shared.muted.store(self.muted.load(Ordering::Relaxed), Ordering::Relaxed);
-        let sink = match open_sink(mode, device, track.sample_rate, track.channels, track.bit_depth, Arc::clone(&shared)) {
-            Ok(sink) => sink,
-            Err(e) => return Err((e, track.media)),
-        };
+        let sink = open_sink(mode, device, format.sample_rate, format.channels, format.bits, Arc::clone(&shared))?;
         let info = sink.info().clone();
 
         let commands: Arc<(Mutex<Option<Command>>, Condvar)> = Arc::new((Mutex::new(None), Condvar::new()));
         let error = Arc::new(Mutex::new(None));
-        let start_frame = ms_to_frames(track.start_ms, track.sample_rate);
+        let start_frame = ms_to_frames(start_ms, format.sample_rate);
         let worker = {
             let shared = Arc::clone(&shared);
             let commands = Arc::clone(&commands);
             let error = Arc::clone(&error);
-            let media = track.media;
+            let reader = queue.reader();
             std::thread::Builder::new()
                 .name("native-decode".into())
                 .spawn(move || {
@@ -453,7 +439,7 @@ impl NativePlayer {
                         use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
                         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                     }
-                    if let Err(e) = decode_loop(&media, &shared, &commands, start_frame) {
+                    if let Err(e) = decode_loop(reader, &shared, &commands, start_frame) {
                         error!(error = %e, "Native output decode failed");
                         *error.lock().unwrap() = Some(e.to_string());
                     }
@@ -466,8 +452,8 @@ impl NativePlayer {
             sink,
             worker: Some(worker),
             commands,
-            base_ms: track.start_ms.max(0),
-            sample_rate: track.sample_rate,
+            base_ms: start_ms.max(0),
+            sample_rate: format.sample_rate,
             error,
         });
         Ok(info)
@@ -584,7 +570,7 @@ fn ms_to_frames(ms: i64, rate: u32) -> u64 {
 }
 
 fn decode_loop(
-    media: &Media,
+    mut reader: QueueReader,
     shared: &Shared,
     commands: &(Mutex<Option<Command>>, Condvar),
     start_frame: u64,
@@ -593,8 +579,7 @@ fn decode_loop(
     // A newer seek or stop makes the current skip pointless.
     let superseded = || stopped() || commands.0.lock().unwrap().is_some();
     let mut epoch = shared.epoch();
-    let mut source = media.open()?;
-    source.skip(start_frame, &superseded)?;
+    reader.seek(start_frame, &superseded)?;
     let mut chunk = Vec::with_capacity(4096 * shared.channels);
     loop {
         if stopped() {
@@ -603,11 +588,10 @@ fn decode_loop(
         let command = commands.0.lock().unwrap().take();
         if let Some(Command::Seek { epoch: e, frame }) = command {
             epoch = e;
-            source = media.open()?;
-            source.skip(frame, &superseded)?;
+            reader.seek(frame, &superseded)?;
         }
         chunk.clear();
-        let n = source.read(4096, &mut chunk)?;
+        let n = reader.read(4096, &mut chunk)?;
         if n == 0 {
             shared.set_eof(epoch);
             // Ended: wait for a seek back into the track, or for stop.
@@ -701,13 +685,17 @@ mod tests {
     #[test]
     #[ignore]
     fn hardware_play_file() {
+        use crate::gapless::QueuedTrack;
+        use crate::pcm::Media;
         let path = std::env::var("CL_TEST_FLAC").expect("CL_TEST_FLAC");
         let rate: u32 = std::env::var("CL_TEST_RATE").unwrap().parse().unwrap();
         let bits: u32 = std::env::var("CL_TEST_BITS").unwrap().parse().unwrap();
         let player = NativePlayer::default();
         player.set_mute(true);
-        let track = NativeTrack { media: Media::File { path: path.into(), bit_depth: bits }, sample_rate: rate, bit_depth: bits, channels: 2, start_ms: 10_000 };
-        let info = player.load(track, OutputMode::WasapiExclusive, "").map_err(|(e, _)| e).unwrap();
+        let media = Media::File { path: path.into(), bit_depth: bits };
+        let track = QueuedTrack::open("test".into(), media, Default::default()).unwrap();
+        let queue = PcmQueue::new(Arc::new(track), bits);
+        let info = player.load(&queue, 10_000, OutputMode::WasapiExclusive, "").unwrap();
         println!("{info:?}");
         std::thread::sleep(std::time::Duration::from_millis(1500));
         let st = player.status();

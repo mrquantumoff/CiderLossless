@@ -3,7 +3,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
-/// Shared state between the single decryptor writer and a libVLC callback reader.
+/// Shared state between the single decryptor writer and a track's readers.
 struct StreamState {
     written: u64,
     finished: bool,
@@ -11,7 +11,7 @@ struct StreamState {
     error: Option<String>,
 }
 
-/// Progressive file-backed stream that allows libVLC to read and seek while the
+/// Progressive file-backed stream that can be read while the
 /// decryptor is still appending fragments. When finished, commits the temp file
 /// to the cache path for instant future replays.
 pub struct ProgressiveStream {
@@ -75,7 +75,8 @@ impl ProgressiveStream {
     }
 
     pub fn open_reader(self: &Arc<Self>) -> std::io::Result<StreamReader> {
-        let file = File::open(&self.path)?;
+        // The temp file moves to `final_path` once the download completes.
+        let file = File::open(&self.path).or_else(|_| File::open(&self.final_path))?;
         Ok(StreamReader {
             shared: Arc::clone(self),
             file,
@@ -89,13 +90,8 @@ impl ProgressiveStream {
         self.cond.notify_all();
     }
 
-    pub fn total_size(&self) -> Option<u64> {
-        let st = self.state.lock().unwrap();
-        if st.finished {
-            Some(st.written)
-        } else {
-            None
-        }
+    pub fn is_aborted(&self) -> bool {
+        self.state.lock().unwrap().aborted
     }
 }
 
@@ -160,14 +156,6 @@ pub struct StreamReader {
 }
 
 impl StreamReader {
-    pub fn abort(&self) {
-        self.shared.abort();
-    }
-
-    pub fn known_size(&self) -> Option<u64> {
-        self.shared.total_size()
-    }
-
     pub fn read_blocking(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let mut st = self.shared.state.lock().unwrap();
         loop {
@@ -188,20 +176,6 @@ impl StreamReader {
                     return Err(std::io::Error::other(e.clone()));
                 }
                 return Ok(0);
-            }
-            st = self.shared.cond.wait(st).unwrap();
-        }
-    }
-
-    pub fn seek_blocking(&mut self, offset: u64) -> std::io::Result<()> {
-        let mut st = self.shared.state.lock().unwrap();
-        loop {
-            if st.aborted {
-                return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "aborted"));
-            }
-            if offset <= st.written || st.finished {
-                self.pos = offset.min(st.written);
-                return Ok(());
             }
             st = self.shared.cond.wait(st).unwrap();
         }

@@ -781,8 +781,6 @@ impl StreamManager {
                         duration_ms,
                         writer,
                         move || decrypt_cancel.load(Ordering::SeqCst),
-                        |_| {},
-                        || {},
                     );
                     match res {
                         Ok(_) => enforce_cache_limit(&cache_dir, max_cache),

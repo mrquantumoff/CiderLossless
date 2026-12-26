@@ -129,9 +129,6 @@ pub struct InitInfo {
     pub init_bytes: Vec<u8>,
     pub tenc: Option<TencInfo>,
     pub default_sample_duration: u32,
-    pub sample_rate: Option<u32>,
-    pub bit_depth: Option<u32>,
-    pub channels: Option<u32>,
 }
 
 /// Reads the `ftyp` + `moov` init segment from `r`, extracts CBCS `tenc` encryption info,
@@ -160,9 +157,6 @@ pub fn read_and_transform_init<R: Read>(r: &mut R, duration_ms: u64) -> Result<I
     let mut tenc_out: Option<TencInfo> = None;
     let mut track_id: u32 = 1;
     let mut mvhd_timescale: u32 = 1000;
-    let mut sample_rate: Option<u32> = None;
-    let mut bit_depth: Option<u32> = None;
-    let mut channels: Option<u32> = None;
 
     // 1. Patch mvhd duration
     for child in &mut moov_children {
@@ -191,14 +185,9 @@ pub fn read_and_transform_init<R: Read>(r: &mut R, duration_ms: u64) -> Result<I
                                     stbl_children.retain(|b| !is_encryption_sample_group(b));
                                     for sc in &mut stbl_children {
                                         if &sc.box_type == b"stsd" {
-                                            let (tenc, alac_meta) = transform_stsd(&mut sc.payload)?;
+                                            let tenc = transform_stsd(&mut sc.payload)?;
                                             if tenc.is_some() {
                                                 tenc_out = tenc;
-                                            }
-                                            if let Some((sr, bd, ch)) = alac_meta {
-                                                sample_rate = Some(sr);
-                                                bit_depth = Some(bd);
-                                                channels = Some(ch);
                                             }
                                         }
                                     }
@@ -248,9 +237,6 @@ pub fn read_and_transform_init<R: Read>(r: &mut R, duration_ms: u64) -> Result<I
         init_bytes,
         tenc: tenc_out,
         default_sample_duration,
-        sample_rate,
-        bit_depth,
-        channels,
     })
 }
 
@@ -264,7 +250,7 @@ fn is_encryption_sample_group(b: &RawBox) -> bool {
 
 /// Transforms `stsd`: extracts `sinf`/`tenc`, renames `enca` -> `alac` (via `frma`),
 /// strips `sinf`, deduplicates 2 identical entries to 1, and reads ALAC magic cookie metadata.
-fn transform_stsd(payload: &mut Vec<u8>) -> Result<(Option<TencInfo>, Option<(u32, u32, u32)>), Mp4Error> {
+fn transform_stsd(payload: &mut Vec<u8>) -> Result<Option<TencInfo>, Mp4Error> {
     if payload.len() < 8 {
         return Err(Mp4Error::Malformed("stsd too short".into()));
     }
@@ -276,7 +262,6 @@ fn transform_stsd(payload: &mut Vec<u8>) -> Result<(Option<TencInfo>, Option<(u3
     }
 
     let mut tenc_out: Option<TencInfo> = None;
-    let mut alac_meta: Option<(u32, u32, u32)> = None;
 
     for entry in &mut entries {
         // AudioSampleEntry has 28-byte fixed header before child boxes:
@@ -304,8 +289,6 @@ fn transform_stsd(payload: &mut Vec<u8>) -> Result<(Option<TencInfo>, Option<(u3
                 if tenc.is_some() {
                     tenc_out = tenc;
                 }
-            } else if &sb.box_type == b"alac" {
-                alac_meta = parse_alac_cookie(&sb.payload);
             }
         }
 
@@ -329,7 +312,7 @@ fn transform_stsd(payload: &mut Vec<u8>) -> Result<(Option<TencInfo>, Option<(u3
     new_stsd.extend_from_slice(&encode_children(&entries));
     *payload = new_stsd;
 
-    Ok((tenc_out, alac_meta))
+    Ok(tenc_out)
 }
 
 fn parse_sinf(payload: &[u8]) -> Result<(Option<[u8; 4]>, Option<[u8; 4]>, Option<TencInfo>), Mp4Error> {
@@ -936,6 +919,11 @@ impl<R: Read> Mp4AlacReader<R> {
         &self.config
     }
 
+    /// Frames in every packet but the last (`frameLength` in the magic cookie).
+    pub fn frames_per_packet(&self) -> u32 {
+        self.config.magic_cookie.get(..4).map_or(0, |b| u32::from_be_bytes(b.try_into().unwrap()))
+    }
+
     pub fn next_packet(&mut self) -> Result<Option<Vec<u8>>, Mp4Error> {
         loop {
             if let Some(pkt) = self.pending_packets.pop_front() {
@@ -1172,9 +1160,6 @@ mod tests {
         let mut cursor = Cursor::new(stream);
         let init = read_and_transform_init(&mut cursor, 180_000).unwrap();
         assert!(init.tenc.is_some());
-        assert_eq!(init.sample_rate, Some(44100));
-        assert_eq!(init.bit_depth, Some(24));
-        assert_eq!(init.channels, Some(2));
         // Ensure enca was converted to alac and mvex was injected
         assert!(init.init_bytes.windows(4).any(|w| w == b"mvex"));
         assert!(!init.init_bytes.windows(4).any(|w| w == b"sinf"));

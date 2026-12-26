@@ -1,10 +1,11 @@
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use thiserror::Error;
+use tracing::warn;
 
-use crate::cache::StreamReader;
+use crate::gapless::{PcmQueue, QueueBytes};
 
 #[repr(C)]
 struct LibVlcInstance {
@@ -56,7 +57,7 @@ extern "C" {
         opaque: *mut c_void,
     ) -> *mut LibVlcMedia;
     fn libvlc_media_release(media: *mut LibVlcMedia);
-    fn libvlc_media_new_path(instance: *mut LibVlcInstance, path: *const c_char) -> *mut LibVlcMedia;
+    fn libvlc_media_add_option(media: *mut LibVlcMedia, options: *const c_char);
 
     fn libvlc_media_player_new(instance: *mut LibVlcInstance) -> *mut LibVlcMediaPlayer;
     fn libvlc_media_player_release(mp: *mut LibVlcMediaPlayer);
@@ -96,17 +97,19 @@ pub enum VlcError {
     PlayFailed(i32),
 }
 
+/// How far libVLC reads ahead of its decoder.
+const PREFETCH_KIB: u32 = 256;
+
 struct CallbackBox {
-    reader: StreamReader,
+    reader: QueueBytes,
 }
 
 unsafe extern "C" fn vlc_open_cb(opaque: *mut c_void, datap: *mut *mut c_void, sizep: *mut u64) -> c_int {
     if opaque.is_null() {
         return -1;
     }
-    let cb = &mut *(opaque as *mut CallbackBox);
     *datap = opaque;
-    *sizep = cb.reader.known_size().unwrap_or(u64::MAX);
+    *sizep = u64::MAX; // unknown: tracks are added while it plays
     0
 }
 
@@ -116,9 +119,12 @@ unsafe extern "C" fn vlc_read_cb(opaque: *mut c_void, buf: *mut u8, len: usize) 
     }
     let cb = &mut *(opaque as *mut CallbackBox);
     let slice = std::slice::from_raw_parts_mut(buf, len);
-    match cb.reader.read_blocking(slice) {
+    match cb.reader.read(slice) {
         Ok(n) => n as isize,
-        Err(_) => -1,
+        Err(e) => {
+            warn!(error = %e, "Reading the track failed");
+            -1
+        }
     }
 }
 
@@ -127,9 +133,12 @@ unsafe extern "C" fn vlc_seek_cb(opaque: *mut c_void, offset: u64) -> c_int {
         return -1;
     }
     let cb = &mut *(opaque as *mut CallbackBox);
-    match cb.reader.seek_blocking(offset) {
+    match cb.reader.seek(offset) {
         Ok(()) => 0,
-        Err(_) => -1,
+        Err(e) => {
+            warn!(error = %e, "Seeking the track failed");
+            -1
+        }
     }
 }
 
@@ -201,11 +210,12 @@ impl VlcPlayer {
         })
     }
 
-    pub fn load_stream(&self, reader: StreamReader, start_ms: Option<i64>) -> Result<(), VlcError> {
+    /// Plays `queue` from `start_ms` until it runs out of tracks.
+    pub fn load(&self, queue: &Arc<PcmQueue>, start_ms: i64) -> Result<(), VlcError> {
         let mut inner = self.inner.lock().unwrap();
         Self::detach_locked(&mut inner);
 
-        let mut cb_box = Box::new(CallbackBox { reader });
+        let mut cb_box = Box::new(CallbackBox { reader: QueueBytes::new(queue) });
         let opaque = (&mut *cb_box as *mut CallbackBox) as *mut c_void;
 
         let media = unsafe {
@@ -220,6 +230,20 @@ impl VlcPlayer {
         };
         if media.is_null() {
             return Err(VlcError::MediaFailed);
+        }
+        let format = queue.format();
+        for option in [
+            ":demux=rawaud".to_string(),
+            ":rawaud-fourcc=s32l".to_string(),
+            format!(":rawaud-channels={}", format.channels),
+            format!(":rawaud-samplerate={}", format.sample_rate),
+            // libVLC reads 16 MiB ahead by default, up to 48 s of audio. What it has read can't
+            // change any more, so that would settle what comes next far too early.
+            format!(":prefetch-buffer-size={PREFETCH_KIB}"),
+            format!(":prefetch-read-size={}", PREFETCH_KIB * 1024 / 4),
+        ] {
+            let option = CString::new(option).unwrap();
+            unsafe { libvlc_media_add_option(media, option.as_ptr()) };
         }
 
         unsafe {
@@ -236,34 +260,8 @@ impl VlcPlayer {
             return Err(VlcError::PlayFailed(ret));
         }
 
-        if let Some(ms) = start_ms.filter(|&m| m > 0) {
-            unsafe { libvlc_media_player_set_time(inner.mp, ms) };
-        }
-        Ok(())
-    }
-
-    /// Plays a local audio file (downloaded FLAC/WAV).
-    pub fn load_file(&self, path: &std::path::Path, start_ms: Option<i64>) -> Result<(), VlcError> {
-        let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes()).map_err(|_| VlcError::MediaFailed)?;
-        let mut inner = self.inner.lock().unwrap();
-        Self::detach_locked(&mut inner);
-        let media = unsafe { libvlc_media_new_path(inner.inst, c_path.as_ptr()) };
-        if media.is_null() {
-            return Err(VlcError::MediaFailed);
-        }
-        unsafe {
-            libvlc_media_player_set_media(inner.mp, media);
-            libvlc_media_release(media);
-            libvlc_audio_set_volume(inner.mp, inner.volume);
-            libvlc_audio_set_mute(inner.mp, if inner.muted { 1 } else { 0 });
-        }
-        let ret = unsafe { libvlc_media_player_play(inner.mp) };
-        if ret != 0 {
-            Self::detach_locked(&mut inner);
-            return Err(VlcError::PlayFailed(ret));
-        }
-        if let Some(ms) = start_ms.filter(|&m| m > 0) {
-            unsafe { libvlc_media_player_set_time(inner.mp, ms) };
+        if start_ms > 0 {
+            unsafe { libvlc_media_player_set_time(inner.mp, start_ms) };
         }
         Ok(())
     }
@@ -365,7 +363,7 @@ impl VlcPlayer {
 
     fn detach_locked(inner: &mut VlcInner) {
         if let Some(ref cb) = inner.current_cb {
-            cb.reader.abort();
+            cb.reader.queue().abort();
         }
         unsafe {
             libvlc_media_player_stop(inner.mp);
@@ -389,6 +387,10 @@ impl Drop for VlcPlayer {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::gapless::QueuedTrack;
+    use crate::pcm::Media;
+
     /// `CL_TEST_FLAC=<file> cargo test -- --ignored vlc_switches_device`
     #[test]
     #[ignore]
@@ -398,7 +400,9 @@ mod tests {
         println!("{devices:?}");
         vlc.set_mute(true);
         vlc.set_device("");
-        vlc.load_file(std::path::Path::new(&std::env::var("CL_TEST_FLAC").unwrap()), None).unwrap();
+        let media = Media::File { path: std::env::var("CL_TEST_FLAC").unwrap().into(), bit_depth: 24 };
+        let track = QueuedTrack::open("test".into(), media, Default::default()).unwrap();
+        vlc.load(&PcmQueue::new(Arc::new(track), QueueBytes::BITS), 0).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(1000));
         let before = vlc.status();
         for (id, _) in devices.iter().rev() {

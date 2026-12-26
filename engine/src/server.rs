@@ -102,6 +102,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/cache/clear", post(handle_cache_clear))
         .route("/api/v1/track/{id}/info", get(handle_track_info))
         .route("/api/v1/playback/play", post(handle_play))
+        .route("/api/v1/playback/next", put(handle_next))
         .route("/api/v1/playback/pause", post(handle_pause))
         .route("/api/v1/playback/resume", post(handle_resume))
         .route("/api/v1/playback/stop", post(handle_stop))
@@ -328,6 +329,20 @@ async fn handle_track_info(
 async fn handle_play(State(state): State<AppState>, Json(req): Json<PlayTrackRequest>) -> Response {
     info!(track_id = %req.track_id, "Playback play requested");
     match state.playback.play_track(req).await {
+        Ok(snap) => Json(snap).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct NextReq {
+    /// The track to join to the current one, or null if nothing follows it.
+    track: Option<PlayTrackRequest>,
+}
+
+/// Replies once the track is ready to be joined.
+async fn handle_next(State(state): State<AppState>, Json(req): Json<NextReq>) -> Response {
+    match state.playback.set_next(req.track).await {
         Ok(snap) => Json(snap).into_response(),
         Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
     }
