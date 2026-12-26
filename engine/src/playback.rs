@@ -352,7 +352,7 @@ impl PlaybackManager {
                 let active = matches!(out_state, "playing" | "paused");
                 let format = mgr.snapshot.lock().unwrap().format.clone();
                 let info = match (active, format) {
-                    (true, Some(_)) if mgr.native.is_active() => mgr.native.output_info(mgr.settings.get().output_mode),
+                    (true, Some(_)) if mgr.native.is_active() => mgr.native.output_info(),
                     (true, Some(_)) if cfg!(windows) => Some(mgr.shared_output_info()),
                     (true, Some(f)) => {
                         let unity = mgr.level.lock().unwrap().vlc_volume() == 100;

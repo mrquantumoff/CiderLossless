@@ -376,6 +376,7 @@ enum Command {
 }
 
 struct Session {
+    mode: OutputMode,
     shared: Arc<Shared>,
     sink: Box<dyn Sink>,
     worker: Option<JoinHandle<()>>,
@@ -465,6 +466,7 @@ impl NativePlayer {
         };
         info!(device = %info.device, rate = info.sample_rate, format = %info.format.label(), ?mode, "Native output opened");
         *self.session.lock().unwrap() = Some(Session {
+            mode,
             shared,
             sink,
             worker: Some(worker),
@@ -557,7 +559,7 @@ impl NativePlayer {
     }
 
     /// Where the audio goes and whether it is bit-perfect, for the quality badge.
-    pub fn output_info(&self, mode: OutputMode) -> Option<OutputInfo> {
+    pub fn output_info(&self) -> Option<OutputInfo> {
         let guard = self.session.lock().unwrap();
         let s = guard.as_ref()?;
         let info = s.sink.info();
@@ -568,7 +570,7 @@ impl NativePlayer {
         if info.format.precision() < s.shared.src_bits {
             reasons.push(format!("Output is {}-bit", info.format.precision()));
         }
-        let label = match mode {
+        let label = match s.mode {
             OutputMode::Asio => "ASIO",
             OutputMode::AlsaExclusive => "ALSA exclusive",
             OutputMode::WasapiExclusive | OutputMode::System => "WASAPI exclusive",
