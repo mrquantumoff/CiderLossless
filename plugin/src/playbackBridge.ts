@@ -50,6 +50,8 @@ const NEW_SONG_SYNC_HOLD_MS = 5000;
 const USER_SEEK_WINDOW_MS = 3000;
 /** How long the engine may take to reach the position it was started at. */
 const PENDING_START_MS = 4000;
+/** How far behind the ended engine Cider must be to count as playing the song again. */
+const REPLAY_BEHIND_MS = 3000;
 const NATIVE_RATE = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "playbackRate")!;
 
 /**
@@ -101,6 +103,7 @@ export class PlaybackBridge {
   private lastCiderTime = -1;
   private currentId: string | null = null;
   private engineWasReady = false;
+  private replaying = false;
   private readonly webAudio: WebAudioBridge;
 
   private readonly onPlay = () => this.ciderTransport("play");
@@ -174,6 +177,11 @@ export class PlaybackBridge {
     } else if (this.routeLossless) {
       if (this.useWebAudio) {
         this.webAudio.tick();
+      } else if (this.ciderIsReplaying()) {
+        this.replaying = true;
+        this.routeTrack(item, id, wantWebAudio)
+          .catch((e) => console.error("[CiderLossless] replay failed", e))
+          .finally(() => (this.replaying = false));
       } else {
         this.muteCider();
         this.syncAudioLevel();
@@ -358,6 +366,19 @@ export class PlaybackBridge {
       this.sentNormalization = normKey;
       await this.engine.setNormalization(norm.enabled, norm.targetLufs).catch(() => {});
     }
+  }
+
+  /**
+   * Whether Cider went back into a song the engine has already finished: Repeat One, or a seek
+   * just after the end. The song's ID stays the same, and an ended engine ignores seeks and
+   * resumes, so it has to be started again.
+   */
+  private ciderIsReplaying(): boolean {
+    const pb = losslessState.playback;
+    if (this.replaying || pb?.state !== "ended" || pb.track_id !== this.currentId) return false;
+    const el = ciderAudioElement();
+    if (!el || el.paused || el.seeking || el.readyState < 3) return false;
+    return ciderPositionMs() < pb.position_ms - REPLAY_BEHIND_MS;
   }
 
   /** The engine's position for the track Cider is on, or null if it is playing something else. */
