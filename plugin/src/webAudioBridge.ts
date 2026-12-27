@@ -20,10 +20,18 @@ import { followSource, knownSource, unfollowSource } from "./sourceGraph";
 import { emptyWebAudioState, losslessState } from "./state";
 
 const SYNC_INTERVAL_MS = 50;
-const PRIMARY_HARD_SEEK_SEC = 0.25;
-const PRIMARY_DEADBAND_SEC = 0.015;
-const NEXT_HARD_SEEK_SEC = 0.2;
-const NEXT_DEADBAND_SEC = 0.012;
+/** How far a playing deck may drift from Cider before its speed is adjusted, and before it seeks. */
+interface DriftLimits {
+  adjustSec: number;
+  seekSec: number;
+}
+const PRIMARY_LIMITS: DriftLimits = { adjustSec: 0.04, seekSec: 0.25 };
+const NEXT_LIMITS: DriftLimits = { adjustSec: 0.025, seekSec: 0.2 };
+/** An adjustment ends once the deck is this close. */
+const IN_STEP_SEC = 0.005;
+const CATCH_UP_SPEED = 0.03;
+/** Media clocks advance in steps of 10 ms and more, so drift is averaged over about five syncs. */
+const DRIFT_SMOOTHING = 0.2;
 const SEEK_COOLDOWN_MS = 450;
 const PRELOAD_DELAY_MS = 3000;
 
@@ -41,15 +49,15 @@ interface LosslessDeck {
   /** The Cider source whose connections `gain` mirrors, when they are known (Cider 4.1). */
   followedSource: AudioNode | null;
   lastSeekAt: number;
+  /** Smoothed seconds ahead of Cider since the last start or seek. */
+  drift: number;
+  /** The running speed adjustment, as a fraction of Cider's rate; 0 when in step. */
+  adjustment: number;
 }
 
 interface HijackedSourceInfo {
   target: AudioNode | null;
   analyser: AnalyserNode | null;
-}
-
-function clamp(v: number, lo: number, hi: number): number {
-  return Math.max(lo, Math.min(hi, v));
 }
 
 function copyPreservesPitch(from: HTMLAudioElement, to: HTMLAudioElement): void {
@@ -270,6 +278,7 @@ export class WebAudioBridge {
     deck.trackId = trackId;
     deck.info = prepared;
     deck.lastSeekAt = 0;
+    this.resetDrift(deck);
 
     const streamUrl = this.engine.resolveStreamUrl(prepared.stream_url);
     deck.el.src = streamUrl;
@@ -397,6 +406,8 @@ export class WebAudioBridge {
       connectedAnalyser: null,
       followedSource: null,
       lastSeekAt: 0,
+      drift: 0,
+      adjustment: 0,
     };
   }
 
@@ -438,6 +449,7 @@ export class WebAudioBridge {
     deck.trackId = null;
     deck.info = null;
     deck.lastSeekAt = 0;
+    this.resetDrift(deck);
   }
 
   private disconnectDeck(deck: LosslessDeck): void {
@@ -847,6 +859,7 @@ export class WebAudioBridge {
         deck.trackId = catalogId;
         deck.info = prepared;
         deck.lastSeekAt = 0;
+        this.resetDrift(deck);
 
         const streamUrl = this.engine.resolveStreamUrl(prepared.stream_url);
         deck.el.src = streamUrl;
@@ -961,13 +974,24 @@ export class WebAudioBridge {
           // ignore
         }
       }
+      this.resetDrift(deck);
       deck.el.playbackRate = targetRate;
       deck.el.play().catch(() => {});
       return;
     }
 
-    const drift = deck.el.currentTime - targetTime;
-    if (Math.abs(drift) > PRIMARY_HARD_SEEK_SEC) {
+    this.keepInStep(deck, targetTime, targetRate, PRIMARY_LIMITS);
+  }
+
+  /**
+   * Keeps a playing deck on Cider's clock. Chromium drops audio at every rate change while it
+   * preserves pitch, so one adjustment runs until the deck has caught up instead of following
+   * each clock reading.
+   */
+  private keepInStep(deck: LosslessDeck, targetTime: number, targetRate: number, limits: DriftLimits): void {
+    const reading = deck.el.currentTime - targetTime;
+    if (Math.abs(reading) > limits.seekSec) {
+      this.resetDrift(deck);
       deck.el.playbackRate = targetRate;
       if (Date.now() - deck.lastSeekAt > SEEK_COOLDOWN_MS) {
         deck.lastSeekAt = Date.now();
@@ -980,12 +1004,20 @@ export class WebAudioBridge {
       return;
     }
 
-    if (Math.abs(drift) > PRIMARY_DEADBAND_SEC) {
-      const nudge = clamp(drift * 0.6, -0.04, 0.04);
-      deck.el.playbackRate = targetRate * (1 - nudge);
-    } else if (Math.abs(deck.el.playbackRate - targetRate) > 0.002) {
-      deck.el.playbackRate = targetRate;
+    deck.drift += (reading - deck.drift) * DRIFT_SMOOTHING;
+    if (deck.adjustment === 0) {
+      if (Math.abs(deck.drift) > limits.adjustSec) deck.adjustment = -Math.sign(deck.drift) * CATCH_UP_SPEED;
+    } else if (deck.drift * -Math.sign(deck.adjustment) < IN_STEP_SEC) {
+      deck.adjustment = 0;
     }
+
+    const rate = targetRate * (1 + deck.adjustment);
+    if (Math.abs(deck.el.playbackRate - rate) > 0.002) deck.el.playbackRate = rate;
+  }
+
+  private resetDrift(deck: LosslessDeck): void {
+    deck.drift = 0;
+    deck.adjustment = 0;
   }
 
   private syncNextDeck(player: any): void {
@@ -1028,31 +1060,13 @@ export class WebAudioBridge {
           // ignore
         }
       }
+      this.resetDrift(deck);
       deck.el.playbackRate = targetRate;
       deck.el.play().catch(() => {});
       return;
     }
 
-    const drift = deck.el.currentTime - targetTime;
-    if (Math.abs(drift) > NEXT_HARD_SEEK_SEC) {
-      deck.el.playbackRate = targetRate;
-      if (Date.now() - deck.lastSeekAt > SEEK_COOLDOWN_MS) {
-        deck.lastSeekAt = Date.now();
-        try {
-          deck.el.currentTime = targetTime;
-        } catch {
-          // ignore
-        }
-      }
-      return;
-    }
-
-    if (Math.abs(drift) > NEXT_DEADBAND_SEC) {
-      const nudge = clamp(drift * 0.8, -0.05, 0.05);
-      deck.el.playbackRate = targetRate * (1 - nudge);
-    } else if (Math.abs(deck.el.playbackRate - targetRate) > 0.002) {
-      deck.el.playbackRate = targetRate;
-    }
+    this.keepInStep(deck, targetTime, targetRate, NEXT_LIMITS);
   }
 
   private waitForCanPlay(el: HTMLAudioElement, timeoutMs: number, cancelled: () => boolean): Promise<void> {
