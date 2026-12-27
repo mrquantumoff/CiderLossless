@@ -441,17 +441,10 @@ impl LyricSyncManager {
         let manifest_path = dir.0.join("manifest.json");
         std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
 
-        let mut command = Command::new(&program);
-        // The engine has no console, so a console program would open a window of its own.
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        let mut child = command
+        let mut child = soloveyko_command(&program)
             .args(["batch", "--jsonl", "--overwrite", "--manifest"])
             .arg(&manifest_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
+            .args(model_args(&installed_models(&program).await))
             .spawn()
             .with_context(|| format!("failed to start {}", program.display()))?;
 
@@ -586,6 +579,43 @@ pub fn find_soloveyko() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+fn soloveyko_command(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    // The engine has no console, so a console program would open a window of its own.
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    command
+}
+
+/// The models Soloveyko has downloaded, or none if it can't list them.
+async fn installed_models(program: &Path) -> Vec<Model> {
+    let listed = async {
+        let output = soloveyko_command(program).args(["models", "list", "--json"]).output().await?;
+        anyhow::Ok(serde_json::from_slice::<Vec<Model>>(&output.stdout)?)
+    };
+    let mut models = listed.await.unwrap_or_else(|e| {
+        warn!(error = %e, "Could not list Soloveyko's models");
+        Vec::new()
+    });
+    models.retain(|m| m.installed);
+    models
+}
+
+/// Names the installed models that suit this computer best. Left to itself, Soloveyko only uses the ones
+/// it recommends and fails without them. A role with nothing installed is left out, so that Soloveyko
+/// says what to download.
+fn model_args(installed: &[Model]) -> Vec<String> {
+    [(ModelRole::Aligner, "--aligner"), (ModelRole::Separator, "--separator")]
+        .into_iter()
+        .filter_map(|(role, flag)| {
+            let model = installed.iter().filter(|m| m.role == role).min_by_key(|m| m.fit)?;
+            Some([flag.to_string(), model.id.clone()])
+        })
+        .flatten()
+        .collect()
+}
+
 /// The message of the last `error: …` line Soloveyko printed.
 fn last_error(stderr: &str) -> Option<String> {
     stderr.lines().rev().find_map(|l| l.trim().strip_prefix("error: ")).map(str::to_string)
@@ -626,6 +656,35 @@ struct SongInfo<'a> {
     title: &'a str,
     artists: [&'a str; 1],
     album: &'a str,
+}
+
+/// An entry of `soloveyko models list --json`.
+#[derive(Deserialize)]
+struct Model {
+    id: String,
+    role: ModelRole,
+    installed: bool,
+    fit: ModelFit,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+enum ModelRole {
+    Aligner,
+    Separator,
+    #[serde(other)]
+    Other,
+}
+
+/// How well a model runs on this computer, best first.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "kebab-case")]
+enum ModelFit {
+    Recommended,
+    Good,
+    Slow,
+    #[serde(other)]
+    TooBig,
 }
 
 /// The lines of `soloveyko batch --jsonl` that matter here.

@@ -86,7 +86,7 @@ The quality badge shows Bit-perfect while Cider's volume is at 100% and Sound Ch
 
 ## Sync lyrics with Soloveyko
 
-Some songs only have plain-text lyrics, or lyrics that are timed line by line. [Soloveyko](https://github.com/mrquantumoff/soloveyko) listens to the song on your computer and times each word. Install it, open it once and download the models it recommends. Then:
+Some songs only have plain-text lyrics, or lyrics that are timed line by line. [Soloveyko](https://github.com/mrquantumoff/soloveyko) listens to the song on your computer and times each word. Install it, open it once and download the models it recommends. If you downloaded others instead, the best of those for your computer are used. Then:
 
 - **For the song that is playing**, choose *Sync lyrics* on the volume menu's Lossless page (Cider 4.0: in the quality badge's dialog). The word-by-word lyrics replace the others in Cider when they are ready.
 - **In Cider's lyrics editor**, choose *Sync with Soloveyko* next to *Open a TTML file*. It times the words in the editor, or the song's Apple Music lyrics if the editor is empty, and opens the result there. Nothing is saved or submitted until you do it.
