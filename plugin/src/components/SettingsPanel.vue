@@ -9,6 +9,7 @@ import {
   CacheUsage,
   formatBytes,
   losslessState,
+  LyricModels,
   MAX_PARALLEL_DOWNLOADS,
   OutputChoice,
   OutputDevices,
@@ -246,6 +247,40 @@ async function refreshUnsynced() {
   unsyncedDownloads.value = (await engine()?.unsyncedDownloads().catch(() => 0)) ?? 0;
 }
 watch(() => [state.connected, state.lyricSync.remaining], refreshUnsynced);
+const lyricModels = ref<LyricModels | null>(null);
+async function refreshLyricModels() {
+  lyricModels.value = (await engine()?.lyricModels().catch(() => null)) ?? null;
+}
+watch(() => state.connected, refreshLyricModels);
+/** The chosen timing models that are still installed, the main one first. Empty when Automatic. */
+const chosenAligners = computed(() => {
+  const installed = lyricModels.value?.aligners ?? [];
+  return (state.engineSettings?.lyrics_aligners ?? []).flatMap((id) => installed.find((m) => m.id === id) ?? []);
+});
+/** Automatic uses the first installed model. */
+const usedAligners = computed(() =>
+  chosenAligners.value.length ? chosenAligners.value : (lyricModels.value?.aligners.slice(0, 1) ?? [])
+);
+const secondOpinions = computed(() =>
+  (lyricModels.value?.aligners ?? [])
+    .filter((m) => m.id !== usedAligners.value[0]?.id)
+    .map((m) => ({ ...m, asked: usedAligners.value.some((u) => u.id === m.id) }))
+);
+const chosenSeparator = computed(() => {
+  const id = state.engineSettings?.lyrics_separator ?? "";
+  return id === "none" || lyricModels.value?.separators.some((m) => m.id === id) ? id : "";
+});
+
+function setMainAligner(id: string) {
+  const others = usedAligners.value.slice(1).filter((m) => m.id !== id);
+  setDownloadSetting({ lyrics_aligners: id ? [id, ...others.map((m) => m.id)] : [] });
+}
+
+function toggleSecondOpinion(id: string) {
+  const used = usedAligners.value.map((m) => m.id);
+  setDownloadSetting({ lyrics_aligners: used.includes(id) ? used.filter((u) => u !== id) : [...used, id] });
+}
+
 const syncingLyrics = computed(() => state.lyricSync.remaining > 0);
 const lyricSyncDesc = computed(() => {
   if (!state.engineSettings?.soloveyko_available) {
@@ -367,6 +402,7 @@ onMounted(() => {
   engine()?.refreshInfo().catch(() => {});
   refreshCache();
   refreshUnsynced();
+  refreshLyricModels();
   if (cfg.checkForUpdates) checkForUpdate();
   loadOutputDevices();
   // Cider's own output setting can change while this panel is open.
@@ -737,24 +773,6 @@ onMounted(() => {
         </div>
         <div class="st-tile">
           <div class="st-text">
-            <div class="st-title">Sync lyrics with Soloveyko</div>
-            <div class="st-desc">{{ lyricSyncDesc }}</div>
-          </div>
-          <button
-            v-if="!state.engineSettings?.soloveyko_available"
-            class="cl-btn"
-            :disabled="!state.engineSettings"
-            @click="openExternal('https://github.com/mrquantumoff/soloveyko')"
-          >
-            Get Soloveyko
-          </button>
-          <button v-else-if="syncingLyrics" class="cl-btn" :disabled="busy" @click="cancelLyricSync">Stop</button>
-          <button v-else class="cl-btn" :disabled="busy || !unsyncedDownloads" @click="syncDownloadedLyrics">
-            Sync downloads
-          </button>
-        </div>
-        <div class="st-tile">
-          <div class="st-text">
             <div class="st-title">Playlist auto-sync</div>
             <div class="st-desc">How often synced playlists check for added or removed songs.</div>
           </div>
@@ -794,6 +812,85 @@ onMounted(() => {
             </button>
           </div>
         </div>
+      </div>
+
+      <div class="st-head">Word-by-word lyrics</div>
+      <div class="st-group">
+        <div class="st-tile">
+          <div class="st-text">
+            <div class="st-title">Sync downloads</div>
+            <div class="st-desc">{{ lyricSyncDesc }}</div>
+          </div>
+          <button
+            v-if="!state.engineSettings?.soloveyko_available"
+            class="cl-btn"
+            :disabled="!state.engineSettings"
+            @click="openExternal('https://github.com/mrquantumoff/soloveyko')"
+          >
+            Get Soloveyko
+          </button>
+          <button v-else-if="syncingLyrics" class="cl-btn" :disabled="busy" @click="cancelLyricSync">Stop</button>
+          <button v-else class="cl-btn" :disabled="busy || !unsyncedDownloads" @click="syncDownloadedLyrics">
+            Sync
+          </button>
+        </div>
+        <template v-if="lyricModels?.aligners.length">
+          <div class="st-tile">
+            <div class="st-text">
+              <div class="st-title">Timing model</div>
+              <div class="st-desc">Listens to the song and times each word. Download other models in Soloveyko.</div>
+            </div>
+            <select
+              class="cl-select"
+              aria-label="Timing model"
+              :value="chosenAligners[0]?.id ?? ''"
+              :disabled="busy"
+              @change="setMainAligner(($event.target as HTMLSelectElement).value)"
+            >
+              <option value="">Automatic ({{ lyricModels.aligners[0].name }})</option>
+              <option v-for="m in lyricModels.aligners" :key="m.id" :value="m.id">{{ m.name }}</option>
+            </select>
+          </div>
+          <div v-if="lyricModels.aligners.length > 1" class="st-tile cl-tile--stack">
+            <div class="st-text">
+              <div class="st-title">Second opinions</div>
+              <div class="st-desc">
+                Also ask these models and settle on the middle time. Two of them give the best timing, and each one makes a song
+                take longer. Needs Soloveyko 0.9 or newer.
+              </div>
+            </div>
+            <div class="cl-inline">
+              <button
+                v-for="m in secondOpinions"
+                :key="m.id"
+                class="cl-btn"
+                :class="{ 'cl-btn--primary': m.asked }"
+                :aria-pressed="m.asked"
+                :disabled="busy"
+                @click="toggleSecondOpinion(m.id)"
+              >
+                {{ m.name }}
+              </button>
+            </div>
+          </div>
+          <div class="st-tile">
+            <div class="st-text">
+              <div class="st-title">Vocal separation</div>
+              <div class="st-desc">Takes the music away before the words are timed. Without it, the timing model hears the full song.</div>
+            </div>
+            <select
+              class="cl-select"
+              aria-label="Vocal separation"
+              :value="chosenSeparator"
+              :disabled="busy"
+              @change="setDownloadSetting({ lyrics_separator: ($event.target as HTMLSelectElement).value })"
+            >
+              <option value="">Automatic ({{ lyricModels.separators[0]?.name ?? "none downloaded" }})</option>
+              <option value="none">Off</option>
+              <option v-for="m in lyricModels.separators" :key="m.id" :value="m.id">{{ m.name }}</option>
+            </select>
+          </div>
+        </template>
       </div>
 
       <div class="st-head">Cache</div>

@@ -32,7 +32,7 @@ use crate::drm::{DrmManager, DrmStatusSnapshot};
 use crate::ffmpeg::FfmpegFetcher;
 use crate::libs::{FetchStatus, LibFetcher};
 use crate::lyric_sync::{
-    find_soloveyko, LyricSyncError, LyricSyncManager, LyricSyncStatus, SyncDraftRequest, SyncSongRequest,
+    find_soloveyko, LyricModels, LyricSyncError, LyricSyncManager, LyricSyncStatus, SyncDraftRequest, SyncSongRequest,
 };
 use crate::playback::{PlayTrackRequest, PlaybackManager, PlaybackSnapshot};
 use crate::playlist_sync::{AddSyncedPlaylistRequest, PlaylistSyncManager, PlaylistSyncStatus};
@@ -144,6 +144,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/lyrics/cancel", post(handle_lyrics_cancel))
         .route("/api/v1/lyrics/downloads", get(handle_lyrics_downloads))
         .route("/api/v1/lyrics/downloads/sync", post(handle_lyrics_sync_downloads))
+        .route("/api/v1/lyrics/models", get(handle_lyrics_models))
         .route("/api/v1/lyrics/song/{id}", get(handle_lyrics_song))
         .route("/api/v1/diagnostics", get(handle_diagnostics))
         .route("/api/v1/output/devices", get(handle_output_devices))
@@ -777,6 +778,10 @@ struct LyricsDownloadsResp {
 
 async fn handle_lyrics_downloads(State(state): State<AppState>) -> Json<LyricsDownloadsResp> {
     Json(LyricsDownloadsResp { unsynced: state.lyric_sync.count_unsynced_downloads() })
+}
+
+async fn handle_lyrics_models() -> Json<LyricModels> {
+    Json(LyricModels::installed().await)
 }
 
 #[derive(Serialize)]

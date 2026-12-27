@@ -92,6 +92,10 @@ export interface EngineSettings {
   output_device: string;
   /** Minutes between background checks of synced playlists (0 = manual only). */
   playlist_sync_interval_mins?: number;
+  /** Soloveyko models that time lyrics: the main one, then second opinions. Empty for the best installed one. */
+  lyrics_aligners?: string[];
+  /** Soloveyko model that separates the vocals; "" for the best installed one, "none" for the full mix. */
+  lyrics_separator?: string;
   /** Reported by the engine: whether `ffmpeg` is on its PATH. */
   ffmpeg_available?: boolean;
   /** Reported by the engine: it can download FFmpeg itself (Windows). */
@@ -99,6 +103,17 @@ export interface EngineSettings {
   ffmpeg_fetch?: LibsFetchStatus;
   /** Reported by the engine: Soloveyko is installed. */
   soloveyko_available?: boolean;
+}
+
+export interface LyricModel {
+  id: string;
+  name: string;
+}
+
+/** Soloveyko's downloaded models, the best for this computer first. */
+export interface LyricModels {
+  aligners: LyricModel[];
+  separators: LyricModel[];
 }
 
 export const MAX_PARALLEL_DOWNLOADS = 8;

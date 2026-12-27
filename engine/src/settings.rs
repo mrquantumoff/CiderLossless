@@ -99,6 +99,11 @@ pub struct EngineSettings {
     pub output_device: String,
     /// How often synced playlists are checked in the background, in minutes (0 = manual only).
     pub playlist_sync_interval_mins: u32,
+    /// Soloveyko models that time lyrics: the main one, then any asked for a second opinion. Empty for
+    /// the best one installed.
+    pub lyrics_aligners: Vec<String>,
+    /// Soloveyko model that separates the vocals; empty for the best one installed, `none` for the full mix.
+    pub lyrics_separator: String,
 }
 
 pub const MAX_PARALLEL_DOWNLOADS: u8 = 8;
@@ -120,6 +125,8 @@ impl Default for EngineSettings {
             output_mode: OutputMode::System,
             output_device: String::new(),
             playlist_sync_interval_mins: 15,
+            lyrics_aligners: Vec::new(),
+            lyrics_separator: String::new(),
         }
     }
 }
@@ -151,6 +158,8 @@ pub struct SettingsPatch {
     pub output_mode: Option<OutputMode>,
     pub output_device: Option<String>,
     pub playlist_sync_interval_mins: Option<u32>,
+    pub lyrics_aligners: Option<Vec<String>>,
+    pub lyrics_separator: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -269,6 +278,12 @@ impl SettingsStore {
             }
             next.playlist_sync_interval_mins = mins;
         }
+        if let Some(aligners) = patch.lyrics_aligners {
+            next.lyrics_aligners = aligners;
+        }
+        if let Some(separator) = patch.lyrics_separator {
+            next.lyrics_separator = separator;
+        }
 
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -316,11 +331,14 @@ mod tests {
                 flac_compression_level: Some(8),
                 download_lyrics: Some(false),
                 max_parallel_downloads: Some(5),
+                lyrics_aligners: Some(vec!["omni-1b".into()]),
+                lyrics_separator: Some("none".into()),
                 ..Default::default()
             })
             .unwrap();
         assert_eq!(saved.max_parallel_downloads, 5);
         assert_eq!(saved.storefront, "gb");
+        assert_eq!((saved.lyrics_aligners.len(), saved.lyrics_separator.as_str()), (1, "none"));
         assert!(!saved.hi_res);
         assert_eq!(saved.download_dir, dl_target.to_string_lossy());
         assert!(dl_target.is_dir());

@@ -10,6 +10,7 @@ import {
   LibraryPlaylistInfo,
   OutputDevices,
   LibsFetchStatus,
+  LyricModels,
   LyricSyncStatus,
   losslessState,
   PlaybackSnapshot,
@@ -425,6 +426,10 @@ export class EngineClient {
 
   async cancelLyricSync(): Promise<void> {
     losslessState.lyricSync = await this.post<LyricSyncStatus>("/api/v1/lyrics/cancel");
+  }
+
+  lyricModels(): Promise<LyricModels> {
+    return this.request<LyricModels>("/api/v1/lyrics/models");
   }
 
   /** How many downloaded songs only have untimed lyrics. */

@@ -24,7 +24,7 @@ use crate::config::EngineConfig;
 use crate::download::write_atomic;
 use crate::download_index::DownloadIndex;
 use crate::drm::DrmManager;
-use crate::settings::SettingsStore;
+use crate::settings::{EngineSettings, SettingsStore};
 use crate::stream::StreamManager;
 
 /// Songs given to one Soloveyko process. It loads its models once per process, but a song the user
@@ -33,6 +33,8 @@ const SONGS_PER_RUN: usize = 10;
 const MAX_FAILURES_SHOWN: usize = 5;
 /// BCP 47 for "undetermined": plain `.txt` lyrics don't say what language they are in.
 const UNKNOWN_LANGUAGE: &str = "und";
+/// Has Soloveyko listen to the whole mix.
+const NO_SEPARATOR: &str = "none";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SyncSongRequest {
@@ -444,7 +446,7 @@ impl LyricSyncManager {
         let mut child = soloveyko_command(&program)
             .args(["batch", "--jsonl", "--overwrite", "--manifest"])
             .arg(&manifest_path)
-            .args(model_args(&installed_models(&program).await))
+            .args(LyricModels::installed().await.args(&self.settings.get()))
             .spawn()
             .with_context(|| format!("failed to start {}", program.display()))?;
 
@@ -588,32 +590,66 @@ fn soloveyko_command(program: &Path) -> Command {
     command
 }
 
-/// The models Soloveyko has downloaded, or none if it can't list them.
-async fn installed_models(program: &Path) -> Vec<Model> {
-    let listed = async {
-        let output = soloveyko_command(program).args(["models", "list", "--json"]).output().await?;
-        anyhow::Ok(serde_json::from_slice::<Vec<Model>>(&output.stdout)?)
-    };
-    let mut models = listed.await.unwrap_or_else(|e| {
-        warn!(error = %e, "Could not list Soloveyko's models");
-        Vec::new()
-    });
-    models.retain(|m| m.installed);
-    models
+/// The downloaded models Soloveyko can time lyrics with, the best for this computer first.
+#[derive(Debug, Default, Serialize)]
+pub struct LyricModels {
+    aligners: Vec<LyricModel>,
+    separators: Vec<LyricModel>,
 }
 
-/// Names the installed models that suit this computer best. Left to itself, Soloveyko only uses the ones
-/// it recommends and fails without them. A role with nothing installed is left out, so that Soloveyko
-/// says what to download.
-fn model_args(installed: &[Model]) -> Vec<String> {
-    [(ModelRole::Aligner, "--aligner"), (ModelRole::Separator, "--separator")]
-        .into_iter()
-        .filter_map(|(role, flag)| {
-            let model = installed.iter().filter(|m| m.role == role).min_by_key(|m| m.fit)?;
-            Some([flag.to_string(), model.id.clone()])
+#[derive(Debug, Serialize)]
+struct LyricModel {
+    id: String,
+    name: String,
+}
+
+impl LyricModels {
+    /// The models of the installed Soloveyko, or none if it can't list them.
+    pub async fn installed() -> Self {
+        let Some(program) = find_soloveyko() else { return Self::default() };
+        Self::list(&program).await.unwrap_or_else(|e| {
+            warn!(error = %e, "Could not list Soloveyko's models");
+            Self::default()
         })
-        .flatten()
-        .collect()
+    }
+
+    async fn list(program: &Path) -> anyhow::Result<Self> {
+        let output = soloveyko_command(program).args(["models", "list", "--json"]).output().await?;
+        let mut listed: Vec<ListedModel> = serde_json::from_slice(&output.stdout)?;
+        listed.sort_by_key(|m| m.fit);
+        let mut models = Self::default();
+        for ListedModel { id, name, role, .. } in listed.into_iter().filter(|m| m.installed) {
+            match role {
+                ModelRole::Aligner => models.aligners.push(LyricModel { id, name }),
+                ModelRole::Separator => models.separators.push(LyricModel { id, name }),
+                ModelRole::Other => {}
+            }
+        }
+        Ok(models)
+    }
+
+    /// Names the models to use: the chosen ones that are still installed, else the best. Left to itself,
+    /// Soloveyko only uses the ones it recommends and fails without them. A role with nothing installed
+    /// is left out, so that Soloveyko says what to download.
+    fn args(&self, settings: &EngineSettings) -> Vec<String> {
+        let mut args = Vec::new();
+        let chosen = settings.lyrics_aligners.iter().filter(|id| self.aligners.iter().any(|m| m.id == **id));
+        let mut aligners: Vec<&str> = chosen.map(String::as_str).collect();
+        if aligners.is_empty() {
+            aligners.extend(self.aligners.first().map(|m| m.id.as_str()));
+        }
+        if !aligners.is_empty() {
+            args.extend(["--aligner".into(), aligners.join(",")]);
+        }
+        let separator = match settings.lyrics_separator.as_str() {
+            NO_SEPARATOR => Some(NO_SEPARATOR),
+            id => self.separators.iter().find(|m| m.id == id).or(self.separators.first()).map(|m| m.id.as_str()),
+        };
+        if let Some(id) = separator {
+            args.extend(["--separator".into(), id.into()]);
+        }
+        args
+    }
 }
 
 /// The message of the last `error: …` line Soloveyko printed.
@@ -660,14 +696,15 @@ struct SongInfo<'a> {
 
 /// An entry of `soloveyko models list --json`.
 #[derive(Deserialize)]
-struct Model {
+struct ListedModel {
     id: String,
+    name: String,
     role: ModelRole,
     installed: bool,
     fit: ModelFit,
 }
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum ModelRole {
     Aligner,
@@ -713,7 +750,7 @@ struct SongResult {
 mod tests {
     use super::*;
     #[cfg(unix)]
-    use crate::{download_index::IndexEntry, settings::EngineSettings};
+    use crate::download_index::IndexEntry;
     #[cfg(unix)]
     use std::time::Duration;
 
@@ -732,16 +769,36 @@ mod tests {
         assert_eq!(last_error("a.flac: decoding (3%)\n"), None);
     }
 
+    #[test]
+    fn chosen_models_are_used_while_they_are_installed() {
+        let model = |id: &str| LyricModel { id: id.into(), name: id.into() };
+        let installed =
+            LyricModels { aligners: vec![model("a"), model("b")], separators: vec![model("s"), model("t")] };
+        let args = |models: &LyricModels, aligners: &[&str], separator: &str| {
+            let settings = EngineSettings {
+                lyrics_aligners: aligners.iter().map(|a| a.to_string()).collect(),
+                lyrics_separator: separator.into(),
+                ..Default::default()
+            };
+            models.args(&settings).join(" ")
+        };
+        assert_eq!(args(&installed, &[], ""), "--aligner a --separator s");
+        assert_eq!(args(&installed, &["b", "a"], "t"), "--aligner b,a --separator t");
+        assert_eq!(args(&installed, &["b", "deleted"], "none"), "--aligner b --separator none");
+        assert_eq!(args(&installed, &["deleted"], "deleted"), "--aligner a --separator s");
+        assert_eq!(args(&LyricModels::default(), &["a"], "s"), "");
+    }
+
     /// A stand-in that times every song but "2", writes nothing for "3", and dies on "4". Like the real
     /// one, it refuses to run when the separator it recommends is missing and no other is named.
     #[cfg(unix)]
     const FAKE_SOLOVEYKO: &str = r#"#!/bin/sh
 if [ "$1" = models ]; then
-  echo '[{"id":"big","role":"aligner","installed":true,"fit":"slow"},
-    {"id":"best","role":"aligner","installed":true,"fit":"recommended"},
-    {"id":"missing","role":"separator","installed":false,"fit":"recommended"},
-    {"id":"other","role":"separator","installed":true,"fit":"good"},
-    {"id":"writer","role":"transcriber","installed":true,"fit":"recommended"}]'
+  echo '[{"id":"big","name":"Big","role":"aligner","installed":true,"fit":"slow"},
+    {"id":"best","name":"Best","role":"aligner","installed":true,"fit":"recommended"},
+    {"id":"missing","name":"Missing","role":"separator","installed":false,"fit":"recommended"},
+    {"id":"other","name":"Other","role":"separator","installed":true,"fit":"good"},
+    {"id":"writer","name":"Writer","role":"transcriber","installed":true,"fit":"recommended"}]'
   exit
 fi
 case "$*" in
