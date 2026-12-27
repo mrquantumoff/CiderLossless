@@ -4,7 +4,7 @@ export default {
   name: "Cider Lossless",
   description:
     "Routes non-Atmos playback to the local Rust FairPlay/ALAC lossless engine and displays live bitrate, sample rate, and bit depth in Cider's UI.",
-  version: "0.12.1",
+  version: "0.13.0",
   author: "CiderLossless",
   repo: "https://github.com/mrquantumoff/CiderLossless",
   pluginKitVersion: "4",
