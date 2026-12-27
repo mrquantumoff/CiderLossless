@@ -673,9 +673,22 @@ mod tests {
         assert_eq!(last_error("a.flac: decoding (3%)\n"), None);
     }
 
-    /// A stand-in that times every song but "2", writes nothing for "3", and dies on "4".
+    /// A stand-in that times every song but "2", writes nothing for "3", and dies on "4". Like the real
+    /// one, it refuses to run when the separator it recommends is missing and no other is named.
     #[cfg(unix)]
     const FAKE_SOLOVEYKO: &str = r#"#!/bin/sh
+if [ "$1" = models ]; then
+  echo '[{"id":"big","role":"aligner","installed":true,"fit":"slow"},
+    {"id":"best","role":"aligner","installed":true,"fit":"recommended"},
+    {"id":"missing","role":"separator","installed":false,"fit":"recommended"},
+    {"id":"other","role":"separator","installed":true,"fit":"good"},
+    {"id":"writer","role":"transcriber","installed":true,"fit":"recommended"}]'
+  exit
+fi
+case "$*" in
+  *"--aligner best --separator other") ;;
+  *) echo "error: Recommended separator 'missing' is not downloaded yet." >&2; exit 1 ;;
+esac
 dir=$(dirname "$5")
 echo '{"event":"started","total":1}'
 i=0
