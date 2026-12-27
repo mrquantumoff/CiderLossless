@@ -42,6 +42,28 @@ async function preload(id: string) {
   return el;
 }
 
+/**
+ * Plays both elements for `seconds`. Their clocks jump in coarse steps, out of step with each
+ * other, as Chromium's do. Returns how often `el` changed rate.
+ */
+async function runClocks(ciderEl: HTMLAudioElement, el: HTMLAudioElement, seconds: number, startLag: number): Promise<number> {
+  let ciderTime = 10;
+  let time = 10 - startLag;
+  let changes = 0;
+  let rate = el.playbackRate;
+  for (let i = 0; i < seconds * 100; i++) {
+    ciderTime += 0.01;
+    time += 0.01 * el.playbackRate;
+    ciderEl.currentTime = Math.floor(ciderTime / 0.02) * 0.02;
+    el.currentTime = Math.floor(time / 0.03) * 0.03;
+    await vi.advanceTimersByTimeAsync(10);
+    if (el.playbackRate !== rate) changes++;
+    rate = el.playbackRate;
+  }
+  expect(Math.abs(ciderTime - time)).toBeLessThan(0.045);
+  return changes;
+}
+
 afterEach(() => {
   bridge.dispose();
   vi.useRealTimers();
@@ -66,6 +88,27 @@ describe.each(["4.0", "4.1"] as const)("Cider Audio on Cider %s", (version) => {
     await cider.audio.play();
     await vi.advanceTimersByTimeAsync(100);
     expect(deck("1").mediaElement.paused).toBe(false);
+  });
+
+  // Chromium drops audio at every rate change while it preserves pitch.
+  it("keeps a steady rate while in step with Cider", async () => {
+    await play(song("1"));
+    expect(await runClocks(cider.audio, deck("1").mediaElement, 10, 0.02)).toBe(0);
+  });
+
+  it("catches up with Cider in one correction", async () => {
+    await play(song("1"));
+    const el = deck("1").mediaElement;
+    expect(await runClocks(cider.audio, el, 10, 0.12)).toBe(2);
+    expect(el.playbackRate).toBe(1);
+  });
+
+  it("catches up in one correction during a crossfade", async () => {
+    await play(song("1"), song("2"));
+    const nextEl = await preload("2");
+    cider.startCrossfade("2");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await runClocks(nextEl, deck("2").mediaElement, 8, 0.12)).toBe(2);
   });
 
   it("crossfades into the next deck and keeps it playing after the promotion", async () => {
