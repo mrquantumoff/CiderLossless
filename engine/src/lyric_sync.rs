@@ -53,6 +53,9 @@ pub struct SyncSongRequest {
     /// The same lyrics as LRC, if Cider has a time for each line.
     #[serde(default)]
     pub lrc: Option<String>,
+    /// The TTML they came from, if Cider has a time for each word.
+    #[serde(default)]
+    pub timed_ttml: Option<String>,
     /// Mark which of two singers performs each line. Lyrics that are word by word already keep their times.
     #[serde(default)]
     pub singers: bool,
@@ -63,6 +66,8 @@ pub struct SyncSongRequest {
 enum LyricsInput {
     Plain(String),
     Lrc(String),
+    /// Apple's TTML of lyrics timed line by line that name the singers, which Soloveyko keeps.
+    Labelled(String),
     /// TTML with word times, which stay as they are.
     Timed(String),
 }
@@ -81,7 +86,7 @@ impl LyricsInput {
         match self {
             Self::Plain(text) => (text, "txt"),
             Self::Lrc(text) => (text, "lrc"),
-            Self::Timed(text) => (text, "ttml"),
+            Self::Labelled(text) | Self::Timed(text) => (text, "ttml"),
         }
     }
 }
@@ -190,6 +195,8 @@ struct SyncState {
     queue: VecDeque<SyncJob>,
     /// Keys of the current run's jobs that are not finished yet.
     running: Vec<String>,
+    /// Those of them that will also have their singers told apart.
+    running_singers: Vec<String>,
     status: LyricSyncStatus,
     /// Identifies the worker that owns this state; a cancelled one must not touch it any more.
     run: u64,
@@ -197,10 +204,6 @@ struct SyncState {
 }
 
 impl SyncState {
-    fn is_pending(&self, key: &str) -> bool {
-        self.running.iter().any(|k| k == key) || self.queue.iter().any(|j| j.key() == key)
-    }
-
     fn finish(&mut self, job: &SyncJob, result: Result<(), String>) {
         let key = job.key();
         self.running.retain(|k| *k != key);
@@ -274,15 +277,21 @@ impl LyricSyncManager {
             }
         }
         let saved = self.saved_ttml(&req.track_id).filter(|_| req.singers);
+        let word_synced = |ttml: &String| parse_ttml(ttml).is_some_and(|l| l.word_synced);
+        let ciders = req.timed_ttml.clone().filter(|ttml| req.singers && word_synced(ttml));
         let (apple_ttml, apple) = self.apple_lyrics(&req).await.unzip();
-        let apples = apple_ttml.filter(|_| apple.as_ref().is_some_and(|l| l.word_synced));
+        let (apples, apples_lines) = match apple_ttml {
+            Some(ttml) if apple.as_ref().is_some_and(|l| l.word_synced) => (Some(ttml), None),
+            ttml => (None, ttml),
+        };
         if apples.is_some() && !req.singers {
             return Err(LyricSyncError::AlreadySynced);
         }
         if saved.iter().chain(&apples).any(|ttml| names_singers(ttml)) {
             return Err(LyricSyncError::AlreadyLabelled);
         }
-        if let Some(timed) = apples.or(saved) {
+        // What the user sees comes first.
+        if let Some(timed) = ciders.or(apples).or(saved) {
             // Only who sings changes, which an `.lrc` file can't say.
             let job = SyncJob { keep_lrc: true, ..SyncJob::new(req, LyricsInput::Timed(timed), None) };
             self.enqueue(vec![job], true);
@@ -290,7 +299,10 @@ impl LyricSyncManager {
         }
         let keep_lrc = apple.as_ref().is_some_and(|l| l.synced);
         let ciders_lrc = req.lrc.clone().filter(|t| !keep_lrc && !t.trim().is_empty()).map(LyricsInput::Lrc);
-        let lyrics = ciders_lrc
+        let lyrics = apples_lines
+            .filter(|ttml| names_singers(ttml))
+            .map(LyricsInput::Labelled)
+            .or(ciders_lrc)
             .or_else(|| LyricsInput::new(apple.as_ref()?))
             .or_else(|| LyricsInput::plain(req.lyrics.clone()?))
             .ok_or(LyricSyncError::NoLyrics)?;
@@ -381,6 +393,7 @@ impl LyricSyncManager {
             st.run += 1;
             st.queue.clear();
             st.running.clear();
+            st.running_singers.clear();
             st.status.current = None;
         }
         self.status()
@@ -391,12 +404,15 @@ impl LyricSyncManager {
         if st.worker.is_none() {
             st.status = LyricSyncStatus::default();
         }
-        for job in jobs {
+        for mut job in jobs {
             let key = job.key();
             if first {
+                job.singers |= st.queue.iter().any(|j| j.singers && j.key() == key);
                 st.queue.retain(|j| j.key() != key);
             }
-            if st.is_pending(&key) {
+            // The run that is timing the song now may not have been asked for its singers.
+            let asks_more = job.singers && !st.running_singers.contains(&key);
+            if st.queue.iter().any(|j| j.key() == key) || (st.running.contains(&key) && !asks_more) {
                 continue;
             }
             if first {
@@ -420,9 +436,12 @@ impl LyricSyncManager {
     async fn work(self: Arc<Self>, run: u64) {
         loop {
             let next = self.update(run, |st| {
-                let n = st.queue.len().min(SONGS_PER_RUN);
+                // The user is waiting for the singers of a song they asked about, so it gets its own run.
+                let alone = st.queue.front().is_some_and(|j| j.singers);
+                let n = st.queue.len().min(if alone { 1 } else { SONGS_PER_RUN });
                 let jobs: Vec<SyncJob> = st.queue.drain(..n).collect();
                 st.running = jobs.iter().map(SyncJob::key).collect();
+                st.running_singers = jobs.iter().filter(|j| j.singers).map(SyncJob::key).collect();
                 if jobs.is_empty() {
                     st.worker = None;
                 }
@@ -462,8 +481,14 @@ impl LyricSyncManager {
             match self.streams.lossless_file(&job.track_id, job.storefront.as_deref()).await {
                 Ok(audio) => {
                     let (text, extension) = job.lyrics.file();
-                    if matches!(job.lyrics, LyricsInput::Timed(_)) {
-                        std::fs::write(dir.output(job), text)?;
+                    let already_timed = match &job.lyrics {
+                        LyricsInput::Timed(ttml) => Some(ttml.clone()),
+                        // The run before this one may have timed it.
+                        _ if job.singers => self.saved_ttml(&job.track_id),
+                        _ => None,
+                    };
+                    if let Some(ttml) = already_timed {
+                        std::fs::write(dir.output(job), ttml)?;
                         timed.push((job, audio));
                         continue;
                     }
@@ -489,6 +514,8 @@ impl LyricSyncManager {
         // The songs that were timed are fine even if Soloveyko stopped before the rest.
         for (job, audio) in timed {
             self.set_current(run, job, "identifying", 0.0);
+            // Naming the song again when it is done has Cider reload it.
+            self.update(run, |st| st.status.last_synced = None);
             let labelled = tell_singers(&program, &audio, &dir.output(job), models.singer_args(&settings))
                 .await
                 .map_err(|e| format!("Could not identify the performers: {e}"));
@@ -554,6 +581,7 @@ impl LyricSyncManager {
                         };
                         if saved.is_ok() && self.wants_singers(job, &settings, models).await {
                             to_label.push((*job, audio.clone()));
+                            self.update(run, |st| st.status.last_synced = Some(job.track_id.clone()));
                         } else {
                             self.finish(run, job, saved);
                         }
@@ -573,6 +601,9 @@ impl LyricSyncManager {
 
     /// Whether the user asked who sings in this song, or wants to know it of every song by two artists.
     async fn wants_singers(&self, job: &SyncJob, settings: &EngineSettings, models: &LyricModels) -> bool {
+        if matches!(job.lyrics, LyricsInput::Labelled(_)) {
+            return false;
+        }
         if job.singers {
             return true;
         }
@@ -709,7 +740,8 @@ fn featured_artists(title: &str) -> usize {
         .iter()
         .find_map(|mark| title.split_once(&format!("({mark}")).or(title.split_once(&format!("[{mark}"))));
     let Some((_, rest)) = named else { return 0 };
-    let names = rest.split([')', ']']).next().unwrap_or_default();
+    // "Tyler, The Creator" is one artist.
+    let names = rest.split([')', ']']).next().unwrap_or_default().replace(", the ", " the ");
     names.split([',', '&']).filter(|name| !name.trim().is_empty()).count()
 }
 
@@ -968,6 +1000,7 @@ mod tests {
             ("Creepin' (Remix) [feat. 21 Savage]", 1),
             ("Song (Feat. A, B & C) [Live]", 3),
             ("The Feat. of Strength", 0),
+            ("NOIZE (feat. Tyler, The Creator)", 1),
         ] {
             assert_eq!(featured_artists(title), count, "{title}");
         }
@@ -1000,6 +1033,7 @@ echo '{"event":"started","total":1}'
 i=0
 for id in $(grep -o '"output":"[^"]*"' "$5" | sed 's/.*\/\([^/]*\)\.ttml"/\1/'); do
   echo "{\"event\":\"song-stage\",\"index\":$i,\"audio\":\"a\",\"stage\":\"aligning\",\"progress\":0.5}"
+  [ "$id" = 11 ] && sleep 1
   case $id in
     2) echo "{\"event\":\"song-finished\",\"index\":$i,\"result\":{\"status\":\"failed\",\"error\":\"no vocals\"}}" ;;
     4) echo "error: out of memory" >&2; exit 1 ;;
@@ -1121,6 +1155,7 @@ done
                 storefront: None,
                 lyrics: None,
                 lrc: None,
+                timed_ttml: None,
                 singers: false,
             },
             ttml: "<tt><body><div><p>my own words</p></div></body></tt>".into(),
@@ -1159,6 +1194,22 @@ done
         assert_eq!(wait_for(&mgr, idle).await.synced, 1);
         let labelled = mgr.saved_ttml("1").unwrap();
         assert!(names_singers(&labelled) && labelled.contains("line 1"), "{labelled}");
+        // Word times that only Cider has are kept too.
+        let ciders =
+            r#"<tt><body><div><p begin="3" end="4"><span begin="3" end="4">community</span></p></div></body></tt>"#;
+        let shown = SyncSongRequest { timed_ttml: Some(ciders.into()), ..ask("10", "community") };
+        add_download(&mgr, &dir, "10");
+        mgr.sync_song(shown).await.unwrap();
+        wait_for(&mgr, idle).await;
+        let labelled = mgr.saved_ttml("10").unwrap();
+        assert!(names_singers(&labelled) && labelled.contains(r#"begin="3""#), "{labelled}");
+        // Asking while the song is being timed isn't lost.
+        add_download(&mgr, &dir, "11");
+        mgr.sync_song(SyncSongRequest { singers: false, ..ask("11", "slow duet") }).await.unwrap();
+        wait_for(&mgr, |s| s.current.as_ref().is_some_and(|c| c.stage == "aligning")).await;
+        assert_eq!(mgr.sync_song(ask("11", "slow duet")).await.unwrap().remaining, 2);
+        assert_eq!(wait_for(&mgr, idle).await.synced, 2);
+        assert!(names_singers(&mgr.saved_ttml("11").unwrap()));
         // When it can't tell, the timed lyrics stay.
         add_download(&mgr, &dir, "9");
         mgr.sync_song(ask("9", "a solo song")).await.unwrap();

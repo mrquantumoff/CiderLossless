@@ -60,7 +60,7 @@ export interface SyncLyricsPayload {
   /** The same lyrics as LRC, if Cider has a time for each line. */
   lrc?: string;
   /** The TTML they came from, if they are timed word by word. */
-  ttml?: string;
+  timed_ttml?: string;
   /** Mark which of two singers or rappers performs each line. */
   singers?: boolean;
 }

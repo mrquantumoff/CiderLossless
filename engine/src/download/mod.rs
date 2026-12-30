@@ -207,17 +207,16 @@ impl DownloadManager {
         let mut to_enqueue = Vec::new();
         {
             let st = self.state.lock().unwrap();
-            let pending_or_active: HashSet<&str> = st
-                .jobs
-                .iter()
+            // A song saved to a folder of its own still belongs in the library.
+            let library_jobs = || st.jobs.iter().filter(|j| j.snap.folder.is_none());
+            let pending_or_active: HashSet<&str> = library_jobs()
                 .filter(|j| j.snap.status.is_pending_or_active())
                 .flat_map(|j| [j.snap.track_id.as_str(), j.snap.source_id.as_str()])
                 .collect();
             let finished_bad: HashSet<&str> = if include_previously_failed {
                 HashSet::new()
             } else {
-                st.jobs
-                    .iter()
+                library_jobs()
                     .filter(|j| matches!(j.snap.status, DownloadItemStatus::Failed | DownloadItemStatus::Skipped))
                     .flat_map(|j| [j.snap.track_id.as_str(), j.snap.source_id.as_str()])
                     .collect()
@@ -229,7 +228,7 @@ impl DownloadManager {
                 if finished_bad.contains(t.track_id.as_str()) {
                     continue;
                 }
-                if self.index.get(&t.track_id).is_some() {
+                if self.index.in_library(&t.track_id).is_some() {
                     continue;
                 }
                 to_enqueue.push(t);
@@ -684,7 +683,9 @@ impl DownloadManager {
         let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
         let st = self.state.lock().unwrap();
         let mut found: HashMap<&str, &DownloadJob> = HashMap::new();
-        for job in &st.jobs {
+        // Once a song is in a folder of its own, what counts is whether the library has it.
+        let relevant = |j: &&DownloadJob| j.snap.folder.is_none() || j.snap.status.is_pending_or_active();
+        for job in st.jobs.iter().filter(relevant) {
             for key in [job.snap.source_id.as_str(), job.snap.track_id.as_str()] {
                 if wanted.contains(key) {
                     found.insert(key, job);
@@ -697,7 +698,7 @@ impl DownloadManager {
                 // A failed or cancelled retry must not hide a copy that is already on disk.
                 job.snap.status.is_pending_or_active()
                     || matches!(job.snap.status, DownloadItemStatus::Completed | DownloadItemStatus::Skipped)
-                    || self.index.get(id).is_none()
+                    || self.index.in_library(id).is_none()
             })
             .map(|(id, job)| DownloadLookupItem {
                 id: id.to_string(),
@@ -710,7 +711,7 @@ impl DownloadManager {
         drop(st);
         let answered: HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
         for id in ids.iter().filter(|id| !answered.contains(id.as_str())) {
-            if self.index.get(id).is_some() {
+            if self.index.in_library(id).is_some() {
                 items.push(DownloadLookupItem {
                     id: id.clone(),
                     job_id: String::new(),

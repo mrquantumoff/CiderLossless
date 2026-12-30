@@ -31,6 +31,9 @@ pub struct IndexEntry {
     /// Other IDs the song was requested by, e.g. a library `i.…` ID.
     #[serde(default)]
     pub aliases: Vec<String>,
+    /// Saved to a folder the user chose for that download, so the library doesn't have the song.
+    #[serde(default)]
+    pub own_folder: bool,
 }
 
 pub struct DownloadIndex {
@@ -62,6 +65,11 @@ impl DownloadIndex {
         drop(entries);
         self.save();
         None
+    }
+
+    /// Like [`get`](Self::get), but only for songs that are in the library's own folder.
+    pub fn in_library(&self, id: &str) -> Option<(String, IndexEntry)> {
+        self.get(id).filter(|(_, e)| !e.own_folder)
     }
 
     pub fn record(&self, catalog_id: &str, alias: Option<&str>, mut entry: IndexEntry) {
@@ -194,6 +202,7 @@ fn read_file(path: &Path, path_str: &str, ext: &str) -> Option<ScannedFile> {
             album,
             isrc,
             aliases: Vec::new(),
+            own_folder: false,
         },
     })
 }
@@ -213,6 +222,7 @@ mod tests {
             album: None,
             isrc: None,
             aliases: Vec::new(),
+            own_folder: false,
         }
     }
 

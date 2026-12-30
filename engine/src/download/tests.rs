@@ -418,5 +418,21 @@ async fn a_downloaded_song_is_copied_with_its_lyrics_and_stays_indexed_where_it_
     std::fs::remove_file(&saved).unwrap();
     mgr.record_in_index(&folder_job, "1", &song, &to.audio_path, DownloadFormat::Flac, 44_100, 16);
     assert_eq!(Path::new(&mgr.index().get("1").unwrap().1.path), to.audio_path);
+
+    // It doesn't count as downloaded, so the library can still get the song.
+    let shown_done = || !mgr.lookup(&["1".into()]).iter().all(|i| i.status == DownloadItemStatus::Queued);
+    mgr.state.lock().unwrap().jobs.retain(|j| j.snap.id == folder_job.snap.id);
+    mgr.mark_failed(&folder_job.snap.id, "stick was removed");
+    assert!(!shown_done());
+    assert!(!mgr.skip_if_indexed(&folder_job.snap.id, &["1"], None));
+    let wanted = || vec![ResolvedTrack { track_id: "1".into(), title: None, artist: None, album: None }];
+    assert_eq!(mgr.enqueue_sync_tracks(wanted(), None, None, None, false), 1);
+    let in_library = tmp.join("library.flac");
+    std::fs::write(&in_library, b"flac").unwrap();
+    mgr.record_in_index(&job(None), "1", &song, &in_library, DownloadFormat::Flac, 44_100, 16);
+    mgr.cancel_all();
+    mgr.clear_finished();
+    assert!(shown_done());
+    assert_eq!(mgr.enqueue_sync_tracks(wanted(), None, None, None, false), 0);
     let _ = std::fs::remove_dir_all(&tmp);
 }

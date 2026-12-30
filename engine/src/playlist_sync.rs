@@ -638,7 +638,7 @@ fn delete_orphaned_tracks(
     let canonical_root = std::fs::canonicalize(download_dir).ok();
 
     for candidate in candidates {
-        let Some((canonical_id, entry)) = index.get(candidate) else {
+        let Some((canonical_id, entry)) = index.in_library(candidate) else {
             continue;
         };
 
@@ -773,6 +773,7 @@ mod tests {
             album: Some("Album".into()),
             isrc: None,
             aliases: aliases.into_iter().map(String::from).collect(),
+            own_folder: false,
         }
     }
 
@@ -805,10 +806,15 @@ mod tests {
         index.record("500", None, make_entry(&f_shared, vec![]));
         index.record("501", None, make_entry(&f_shared, vec![]));
         index.record("600", None, make_entry(&outside, vec![]));
+        // Downloaded to a folder the user chose, which happens to be in the library's.
+        let f_own = dl_dir.join("Mix").join("06 Own.flac");
+        std::fs::create_dir_all(f_own.parent().unwrap()).unwrap();
+        std::fs::write(&f_own, b"data").unwrap();
+        index.record("700", None, IndexEntry { own_folder: true, ..make_entry(&f_own, vec![]) });
 
         let keep: HashSet<String> = ["200", "300_old", "501"].into_iter().map(String::from).collect();
         let candidates: Vec<String> =
-            ["100", "200", "300", "400", "500", "600"].into_iter().map(String::from).collect();
+            ["100", "200", "300", "400", "500", "600", "700"].into_iter().map(String::from).collect();
 
         let mut purged = Vec::new();
         let outcome = delete_orphaned_tracks(&candidates, &keep, Some("400"), &dl_dir, &index, |id, _| {
@@ -833,6 +839,7 @@ mod tests {
         assert!(f_playing.exists());
         assert!(f_shared.exists());
         assert!(outside.exists());
+        assert!(f_own.exists());
         assert!(index.get("200").is_some());
         assert!(index.get("300").is_some());
         assert!(index.get("400").is_some());

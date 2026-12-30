@@ -118,9 +118,11 @@ impl DownloadManager {
         let out_paths = build_output_paths(&download_dir, &song, format, job_id);
         let music_token = self.drm.music_user_token();
 
-        if job.snap.folder.is_some() && !job.overwrite && !out_paths.audio_path.exists() {
-            let saved = self.index.get(&track_id).filter(|(_, e)| e.format.eq_ignore_ascii_case(format.extension()));
-            if let Some((_, entry)) = saved {
+        // The song may be saved in another folder already.
+        if !job.overwrite && !out_paths.audio_path.exists() {
+            let ids = [Some(track_id.as_str()), Some(job.snap.source_id.as_str()), retired_id.as_deref()];
+            let saved = ids.into_iter().flatten().find_map(|id| self.index.get(id));
+            if let Some((_, entry)) = saved.filter(|(_, e)| e.format.eq_ignore_ascii_case(format.extension())) {
                 if let Err(e) = copy_song(Path::new(&entry.path), &out_paths, settings.download_lyrics).await {
                     self.mark_failed(job_id, &format!("Cannot copy {} to {}: {e}", entry.path, download_dir.display()));
                     return;
@@ -142,6 +144,18 @@ impl DownloadManager {
                     .await
                 };
                 info!(track = %track_id, from = %entry.path, to = %out_paths.audio_path.display(), "Copied downloaded track");
+                self.record_in_index(
+                    &job,
+                    &track_id,
+                    &song,
+                    &out_paths.audio_path,
+                    format,
+                    entry.sample_rate,
+                    entry.bit_depth,
+                );
+                if let Some(old) = retired_id.as_deref() {
+                    self.alias_in_index(&track_id, old);
+                }
                 self.update_job(job_id, |snap| {
                     snap.status = DownloadItemStatus::Completed;
                     snap.stage = Some("Done".into());

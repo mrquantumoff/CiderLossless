@@ -35,9 +35,10 @@ impl DownloadManager {
         sample_rate: u32,
         bit_depth: u32,
     ) {
+        let own_folder = job.snap.folder.as_ref().is_some_and(|f| *f != self.settings.get().resolved_download_dir());
         // The index holds one file per song. One in a folder of its own doesn't take the library's place.
-        if let Some((key, entry)) = job.snap.folder.as_ref().and_then(|_| self.index.get(catalog_id)) {
-            if Path::new(&entry.path) != path {
+        if let Some((key, entry)) = self.index.get(catalog_id).filter(|_| own_folder) {
+            if Path::new(&entry.path) != path || !entry.own_folder {
                 self.index.record(&key, Some(job.snap.source_id.as_str()), entry);
                 return;
             }
@@ -55,6 +56,7 @@ impl DownloadManager {
                 album: Some(song.album_name.clone()),
                 isrc: song.isrc.clone(),
                 aliases: Vec::new(),
+                own_folder,
             },
         );
     }
@@ -66,6 +68,7 @@ impl DownloadManager {
             let dir = mgr.settings.get().resolved_download_dir();
             let mut known = mgr.index.known_paths();
             known.extend(mgr.unmatched_paths.lock().unwrap().iter().cloned());
+            let root = dir.clone();
             let scanned = match tokio::task::spawn_blocking(move || scan_untracked(&dir, &known)).await {
                 Ok(s) => s,
                 Err(_) => return,
@@ -77,8 +80,12 @@ impl DownloadManager {
             let mut unmatched = Vec::new();
             for file in scanned {
                 match (file.apple_id, file.entry.isrc.clone()) {
-                    // Another copy of a song that is already known.
-                    (Some(id), _) if mgr.index.get(&id).is_some() => unmatched.push(file.entry.path),
+                    // Another copy of a song that the library has.
+                    (Some(id), _)
+                        if mgr.index.in_library(&id).is_some_and(|(_, e)| Path::new(&e.path).starts_with(&root)) =>
+                    {
+                        unmatched.push(file.entry.path)
+                    }
                     (Some(id), _) => mgr.index.record(&id, None, file.entry),
                     (None, Some(isrc)) => by_isrc.entry(isrc).or_default().push(file.entry),
                     (None, None) => unmatched.push(file.entry.path),
@@ -119,11 +126,11 @@ impl DownloadManager {
         });
     }
 
-    /// Marks the job skipped when the download index already has a file for any of `ids`,
-    /// wherever it is saved and in whichever format. `alias` (a library ID) is remembered
+    /// Marks the job skipped when the library already has a file for any of `ids`, wherever it is
+    /// saved and in whichever format. `alias` (a library ID) is remembered
     /// so later lookups by that ID find the file too.
     pub(super) fn skip_if_indexed(&self, job_id: &str, ids: &[&str], alias: Option<&str>) -> bool {
-        let Some((catalog_id, entry)) = ids.iter().find_map(|id| self.index.get(id)) else {
+        let Some((catalog_id, entry)) = ids.iter().find_map(|id| self.index.in_library(id)) else {
             return false;
         };
         if let Some(alias) = alias.filter(|a| *a != catalog_id && !entry.aliases.iter().any(|x| x == a)) {

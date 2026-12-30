@@ -667,13 +667,10 @@ struct PickFolderResp {
     settings: Option<EngineSettings>,
 }
 
-fn picker_err_response(err: FolderPickerError) -> Response {
+/// `unavailable` tells the user what to do when there is no program to pick a folder with.
+fn picker_err_response(err: FolderPickerError, unavailable: &str) -> Response {
     match err {
-        FolderPickerError::Unavailable => err_json_code(
-            StatusCode::NOT_IMPLEMENTED,
-            "picker_unavailable",
-            "No native folder picker (zenity, kdialog, or yad) found — enter the folder path directly",
-        ),
+        FolderPickerError::Unavailable => err_json_code(StatusCode::NOT_IMPLEMENTED, "picker_unavailable", unavailable),
         FolderPickerError::Failed(msg) => err_json(StatusCode::INTERNAL_SERVER_ERROR, msg),
     }
 }
@@ -695,7 +692,10 @@ async fn handle_downloads_pick_folder(State(state): State<AppState>) -> Response
             }
         }
         Ok(None) => Json(PickFolderResp { cancelled: true, path: None, settings: None }).into_response(),
-        Err(e) => picker_err_response(e),
+        Err(e) => picker_err_response(
+            e,
+            "No native folder picker (zenity, kdialog, or yad) found — enter the folder path directly",
+        ),
     }
 }
 
@@ -714,7 +714,7 @@ async fn handle_downloads_choose_folder(State(state): State<AppState>, req: Opti
             let path = chosen.map(|p| p.to_string_lossy().into_owned());
             Json(PickFolderResp { cancelled: path.is_none(), path, settings: None }).into_response()
         }
-        Err(e) => picker_err_response(e),
+        Err(e) => picker_err_response(e, "Install zenity, kdialog or yad to choose a folder"),
     }
 }
 
