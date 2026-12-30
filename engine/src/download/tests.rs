@@ -29,6 +29,7 @@ fn test_song(name: &str, artist: &str, album: &str, album_artist: Option<&str>) 
         record_label: None,
         artwork_url_hires: None,
         has_lyrics: false,
+        artist_count: 1,
     }
 }
 

@@ -1,3 +1,4 @@
+use quick_xml::events::attributes::Attribute;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use serde::Deserialize;
@@ -120,8 +121,6 @@ struct ApiLyricsAttributes {
     ttml: Option<String>,
 }
 
-/// Fetches Apple Music lyrics for a song, preferring syllable-synced TTML and falling back to
-/// line-synced / plain TTML lyrics.
 pub async fn fetch_track_lyrics(
     catalog: &CatalogClient,
     storefront: &str,
@@ -130,6 +129,20 @@ pub async fn fetch_track_lyrics(
     music_user_token: Option<&str>,
     override_dev_token: Option<&str>,
 ) -> Result<Option<TrackLyrics>, CatalogError> {
+    let found = fetch_track_ttml(catalog, storefront, song_id, language, music_user_token, override_dev_token).await?;
+    Ok(found.map(|(_, lyrics)| lyrics))
+}
+
+/// Fetches Apple Music lyrics for a song and the TTML they came from, preferring syllable-synced TTML and
+/// falling back to line-synced / plain TTML lyrics.
+pub async fn fetch_track_ttml(
+    catalog: &CatalogClient,
+    storefront: &str,
+    song_id: &str,
+    language: &str,
+    music_user_token: Option<&str>,
+    override_dev_token: Option<&str>,
+) -> Result<Option<(String, TrackLyrics)>, CatalogError> {
     let endpoints = [
         format!("https://amp-api.music.apple.com/v1/catalog/{storefront}/songs/{song_id}/syllable-lyrics?l={language}"),
         format!("https://amp-api.music.apple.com/v1/catalog/{storefront}/songs/{song_id}/lyrics?l={language}"),
@@ -150,7 +163,7 @@ pub async fn fetch_track_lyrics(
 
         if let Some(ttml) = ttml {
             if let Some(lyrics) = parse_ttml(&ttml) {
-                return Ok(Some(lyrics));
+                return Ok(Some((ttml, lyrics)));
             }
         }
     }
@@ -296,6 +309,23 @@ pub fn parse_ttml(ttml: &str) -> Option<TrackLyrics> {
     Some(TrackLyrics { synced, word_synced: synced && timed_words, language, lines })
 }
 
+/// Whether the lyrics say which of two singers sings each line, as `ttm:agent` `v1` and `v2`.
+pub fn names_singers(ttml: &str) -> bool {
+    let mut reader = Reader::from_str(ttml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) if e.local_name().as_ref() == b"p" => {
+                let second = |a: Attribute| a.key.local_name().as_ref() == b"agent" && a.value.as_ref() == b"v2";
+                if e.attributes().flatten().any(second) {
+                    return true;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => return false,
+            _ => {}
+        }
+    }
+}
+
 fn normalize_line_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -396,6 +426,19 @@ mod tests {
         assert!(lrc.contains("[00:12.34]Hello world & sky\n"));
         assert!(lrc.contains("[00:16.00]Sing (oh yeah)\n"));
         assert_eq!(parsed.sidecar_extension(), "lrc");
+    }
+
+    #[test]
+    fn tells_whether_lyrics_name_a_second_singer() {
+        let ttml = |agent: &str| {
+            format!(
+                r#"<tt xmlns:ttm="m"><head><ttm:agent xml:id="v1"/><ttm:agent xml:id="v2"/></head><body><p ttm:agent="v1">a</p><p ttm:agent="{agent}">b</p></body></tt>"#
+            )
+        };
+        assert!(names_singers(&ttml("v2")));
+        // Everyone together is not a second singer.
+        assert!(!names_singers(&ttml("v1000")));
+        assert!(!names_singers("<tt><body><p>a</p></body></tt>"));
     }
 
     #[test]

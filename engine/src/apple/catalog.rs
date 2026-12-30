@@ -48,6 +48,8 @@ pub struct SongInfo {
     pub record_label: Option<String>,
     pub artwork_url_hires: Option<String>,
     pub has_lyrics: bool,
+    /// How many artists the song is by. Featured ones are often only named in its title.
+    pub artist_count: usize,
 }
 
 impl SongInfo {
@@ -90,6 +92,8 @@ struct ApiSongData {
 
 #[derive(Default, Deserialize)]
 struct ApiSongRelationships {
+    #[serde(default)]
+    artists: Option<IdList>,
     #[serde(default)]
     albums: Option<ApiRelAlbums>,
 }
@@ -391,12 +395,10 @@ fn parse_song_resp(parsed: ApiSongResp, storefront: &str, song_id: &str) -> Resu
         .ok_or_else(|| CatalogError::NotFound { storefront: storefront.to_string(), id: song_id.to_string() })?;
 
     let attr = item.attributes;
-    let album_attr = item
-        .relationships
-        .and_then(|r| r.albums)
-        .and_then(|a| a.data.into_iter().next())
-        .map(|d| d.attributes)
-        .unwrap_or_default();
+    let relationships = item.relationships.unwrap_or_default();
+    let artist_count = relationships.artists.map_or(0, |a| a.data.len());
+    let album_attr =
+        relationships.albums.and_then(|a| a.data.into_iter().next()).map(|d| d.attributes).unwrap_or_default();
 
     let enhanced_hls = attr.extended_asset_urls.map(|e| e.enhanced_hls).filter(|s| !s.is_empty());
     let artwork_tmpl = attr.artwork.map(|a| a.url).filter(|s| !s.is_empty());
@@ -430,6 +432,7 @@ fn parse_song_resp(parsed: ApiSongResp, storefront: &str, song_id: &str) -> Resu
         record_label: non_empty(album_attr.record_label),
         artwork_url_hires,
         has_lyrics: attr.has_lyrics,
+        artist_count,
     })
 }
 
@@ -460,6 +463,7 @@ mod tests {
                     "extendedAssetUrls": { "enhancedHls": "https://example.com/master.m3u8" }
                 },
                 "relationships": {
+                    "artists": { "data": [{ "id": "1" }, { "id": "2" }] },
                     "albums": {
                         "data": [{
                             "attributes": {
@@ -488,6 +492,7 @@ mod tests {
         assert_eq!(song.artwork_url.as_deref(), Some("https://example.com/500x500bb.jpg"));
         assert_eq!(song.artwork_url_hires.as_deref(), Some("https://example.com/1200x1200bb.jpg"));
         assert!(song.has_lyrics);
+        assert_eq!(song.artist_count, 2);
         assert!(song.has_hi_res());
     }
 }

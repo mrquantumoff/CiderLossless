@@ -4,6 +4,8 @@
 //! Results are kept as word-synced TTML in `<config>/lyrics/<song id>.ttml`. The plugin shows them
 //! in Cider, and downloads use them for their `.lrc` files. Drafts from Cider's lyrics editor go back
 //! to the editor instead and are not kept.
+//!
+//! Soloveyko can also tell two singers or rappers apart, which marks each line of the TTML with one of them.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -19,7 +21,7 @@ use tokio::task::AbortHandle;
 use tracing::{info, warn};
 
 use crate::apple::catalog::CatalogClient;
-use crate::apple::lyrics::{fetch_track_lyrics, parse_ttml, TrackLyrics};
+use crate::apple::lyrics::{fetch_track_ttml, names_singers, parse_ttml, TrackLyrics};
 use crate::config::EngineConfig;
 use crate::download::write_atomic;
 use crate::download_index::DownloadIndex;
@@ -51,6 +53,9 @@ pub struct SyncSongRequest {
     /// The same lyrics as LRC, if Cider has a time for each line.
     #[serde(default)]
     pub lrc: Option<String>,
+    /// Mark which of two singers performs each line. Lyrics that are word by word already keep their times.
+    #[serde(default)]
+    pub singers: bool,
 }
 
 /// Lyrics as Soloveyko gets them. It places words better when it knows when each line starts.
@@ -58,6 +63,8 @@ pub struct SyncSongRequest {
 enum LyricsInput {
     Plain(String),
     Lrc(String),
+    /// TTML with word times, which stay as they are.
+    Timed(String),
 }
 
 impl LyricsInput {
@@ -74,6 +81,7 @@ impl LyricsInput {
         match self {
             Self::Plain(text) => (text, "txt"),
             Self::Lrc(text) => (text, "lrc"),
+            Self::Timed(text) => (text, "ttml"),
         }
     }
 }
@@ -100,6 +108,7 @@ struct SyncJob {
     lyrics: LyricsInput,
     /// Apple timed the lines. An `.lrc` file only has line times, so Apple's stay in it.
     keep_lrc: bool,
+    singers: bool,
     /// Takes the TTML of a draft. Without it the result is kept as the song's lyrics.
     draft: Option<mpsc::UnboundedSender<Result<String, String>>>,
 }
@@ -115,6 +124,7 @@ impl SyncJob {
             language: language.unwrap_or_else(|| UNKNOWN_LANGUAGE.into()),
             lyrics,
             keep_lrc: false,
+            singers: song.singers,
             draft: None,
         }
     }
@@ -165,6 +175,10 @@ pub enum LyricSyncError {
     InvalidTrack,
     #[error("Apple Music already has word-by-word lyrics for this song")]
     AlreadySynced,
+    #[error("These lyrics already show who performs each line")]
+    AlreadyLabelled,
+    #[error("{0}")]
+    CannotTellSingers(&'static str),
     #[error("No lyrics found for this song")]
     NoLyrics,
     #[error("{0}")]
@@ -202,11 +216,15 @@ impl SyncState {
                 if let Some(draft) = &job.draft {
                     let _ = draft.send(Err(error.clone()));
                 }
-                self.status.failed += 1;
-                self.status.failures.insert(0, SyncFailure { title: job.title.clone(), error });
-                self.status.failures.truncate(MAX_FAILURES_SHOWN);
+                self.note_failure(job, error);
             }
         }
+    }
+
+    fn note_failure(&mut self, job: &SyncJob, error: String) {
+        self.status.failed += 1;
+        self.status.failures.insert(0, SyncFailure { title: job.title.clone(), error });
+        self.status.failures.truncate(MAX_FAILURES_SHOWN);
     }
 }
 
@@ -250,9 +268,25 @@ impl LyricSyncManager {
         if !is_catalog_id(&req.track_id) {
             return Err(LyricSyncError::InvalidTrack);
         }
-        let apple = self.apple_lyrics(&req).await;
-        if apple.as_ref().is_some_and(|l| l.word_synced) {
+        if req.singers {
+            if let Some(problem) = LyricModels::installed().await.singers.problem() {
+                return Err(LyricSyncError::CannotTellSingers(problem));
+            }
+        }
+        let saved = self.saved_ttml(&req.track_id).filter(|_| req.singers);
+        let (apple_ttml, apple) = self.apple_lyrics(&req).await.unzip();
+        let apples = apple_ttml.filter(|_| apple.as_ref().is_some_and(|l| l.word_synced));
+        if apples.is_some() && !req.singers {
             return Err(LyricSyncError::AlreadySynced);
+        }
+        if saved.iter().chain(&apples).any(|ttml| names_singers(ttml)) {
+            return Err(LyricSyncError::AlreadyLabelled);
+        }
+        if let Some(timed) = apples.or(saved) {
+            // Only who sings changes, which an `.lrc` file can't say.
+            let job = SyncJob { keep_lrc: true, ..SyncJob::new(req, LyricsInput::Timed(timed), None) };
+            self.enqueue(vec![job], true);
+            return Ok(self.status());
         }
         let keep_lrc = apple.as_ref().is_some_and(|l| l.synced);
         let ciders_lrc = req.lrc.clone().filter(|t| !keep_lrc && !t.trim().is_empty()).map(LyricsInput::Lrc);
@@ -278,22 +312,23 @@ impl LyricSyncManager {
         let (lyrics, language) = match written {
             Some(lyrics) => (lyrics, None),
             None => {
-                let apple = self.apple_lyrics(&req.song).await.ok_or(LyricSyncError::NoLyrics)?;
+                let (_, apple) = self.apple_lyrics(&req.song).await.ok_or(LyricSyncError::NoLyrics)?;
                 (LyricsInput::new(&apple).ok_or(LyricSyncError::NoLyrics)?, apple.language)
             }
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
-        self.enqueue(vec![SyncJob { draft: Some(tx), ..SyncJob::new(req.song, lyrics, language) }], true);
+        let job = SyncJob { draft: Some(tx), singers: false, ..SyncJob::new(req.song, lyrics, language) };
+        self.enqueue(vec![job], true);
         // The sender goes away without an answer when the queue is cancelled.
         let result = rx.recv().await.unwrap_or_else(|| Err("Lyrics sync was stopped".into()));
         result.map_err(LyricSyncError::Failed)
     }
 
-    async fn apple_lyrics(&self, req: &SyncSongRequest) -> Option<TrackLyrics> {
+    async fn apple_lyrics(&self, req: &SyncSongRequest) -> Option<(String, TrackLyrics)> {
         let settings = self.settings.get();
         let storefront = req.storefront.as_deref().unwrap_or(&settings.storefront);
         let token = self.drm.music_user_token()?;
-        fetch_track_lyrics(&self.catalog, storefront, &req.track_id, &settings.language, Some(&token), None)
+        fetch_track_ttml(&self.catalog, storefront, &req.track_id, &settings.language, Some(&token), None)
             .await
             .unwrap_or_else(|e| {
                 warn!(track = %req.track_id, error = %e, "Could not fetch lyrics to sync");
@@ -326,6 +361,7 @@ impl LyricSyncManager {
                     language: UNKNOWN_LANGUAGE.into(),
                     lyrics: LyricsInput::plain(text)?,
                     keep_lrc: false,
+                    singers: false,
                     draft: None,
                 })
             })
@@ -416,37 +452,81 @@ impl LyricSyncManager {
         let program = find_soloveyko().ok_or(LyricSyncError::NotInstalled)?;
         let dir = WorkDir::create(&self.config.cache_dir)?;
 
-        let mut ready: Vec<&SyncJob> = Vec::new();
+        let settings = self.settings.get();
+        let models = LyricModels::installed().await;
+        let mut ready: Vec<(&SyncJob, PathBuf)> = Vec::new();
         let mut manifest = Vec::new();
+        let mut timed: Vec<(&SyncJob, PathBuf)> = Vec::new();
         for job in jobs {
             self.set_current(run, job, "preparing", 0.0);
             match self.streams.lossless_file(&job.track_id, job.storefront.as_deref()).await {
                 Ok(audio) => {
                     let (text, extension) = job.lyrics.file();
+                    if matches!(job.lyrics, LyricsInput::Timed(_)) {
+                        std::fs::write(dir.output(job), text)?;
+                        timed.push((job, audio));
+                        continue;
+                    }
                     let lyrics = dir.0.join(format!("{}.{extension}", job.key()));
                     std::fs::write(&lyrics, text)?;
                     manifest.push(ManifestItem {
-                        audio,
+                        audio: audio.clone(),
                         lyrics,
                         output: dir.output(job),
                         language: &job.language,
                         info: SongInfo { title: &job.title, artists: [&job.artist], album: &job.album },
                     });
-                    ready.push(job);
+                    ready.push((job, audio));
                 }
                 Err(e) => self.finish(run, job, Err(format!("Could not get the audio: {e}"))),
             }
         }
-        if ready.is_empty() {
-            return Ok(());
+        let result = if ready.is_empty() {
+            Ok(())
+        } else {
+            self.time_words(run, &program, &dir, &models, &ready, &manifest, &mut timed).await
+        };
+        // The songs that were timed are fine even if Soloveyko stopped before the rest.
+        for (job, audio) in timed {
+            self.set_current(run, job, "identifying", 0.0);
+            let labelled = tell_singers(&program, &audio, &dir.output(job), models.singer_args(&settings))
+                .await
+                .map_err(|e| format!("Could not identify the performers: {e}"));
+            match labelled {
+                Ok(()) => self.finish(run, job, self.save(job, &dir.output(job)).map_err(|e| e.to_string())),
+                Err(e) if matches!(job.lyrics, LyricsInput::Timed(_)) => self.finish(run, job, Err(e)),
+                // Its words are timed and saved, so it only lacks the names.
+                Err(e) => {
+                    warn!(track = %job.track_id, error = %e, "Synced lyrics stay unlabelled");
+                    self.finish(run, job, Ok(()));
+                    self.update(run, |st| st.note_failure(job, e));
+                }
+            }
         }
-        let manifest_path = dir.0.join("manifest.json");
-        std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        result
+    }
 
-        let mut child = soloveyko_command(&program)
+    /// Times `songs` in one Soloveyko process. The ones whose singers should be told apart are saved and
+    /// added to `to_label`; the others are finished.
+    #[allow(clippy::too_many_arguments)]
+    async fn time_words<'a>(
+        &self,
+        run: u64,
+        program: &Path,
+        dir: &WorkDir,
+        models: &LyricModels,
+        songs: &[(&'a SyncJob, PathBuf)],
+        manifest: &[ManifestItem<'_>],
+        to_label: &mut Vec<(&'a SyncJob, PathBuf)>,
+    ) -> anyhow::Result<()> {
+        let settings = self.settings.get();
+        let manifest_path = dir.0.join("manifest.json");
+        std::fs::write(&manifest_path, serde_json::to_vec(manifest)?)?;
+
+        let mut child = soloveyko_command(program)
             .args(["batch", "--jsonl", "--overwrite", "--manifest"])
             .arg(&manifest_path)
-            .args(LyricModels::installed().await.args(&self.settings.get()))
+            .args(models.args(&settings))
             .spawn()
             .with_context(|| format!("failed to start {}", program.display()))?;
 
@@ -461,18 +541,22 @@ impl LyricSyncManager {
         while let Some(line) = lines.next_line().await? {
             match serde_json::from_str::<BatchEvent>(&line) {
                 Ok(BatchEvent::SongStage { index, stage, progress }) => {
-                    if let Some(job) = ready.get(index) {
+                    if let Some((job, _)) = songs.get(index) {
                         self.set_current(run, job, &stage, progress);
                     }
                 }
                 Ok(BatchEvent::SongFinished { index, result }) => {
-                    if let Some(job) = ready.get(index) {
+                    if let Some((job, audio)) = songs.get(index) {
                         finished += 1;
                         let saved = match result.error {
                             Some(error) => Err(error),
                             None => self.save(job, &dir.output(job)).map_err(|e| e.to_string()),
                         };
-                        self.finish(run, job, saved);
+                        if saved.is_ok() && self.wants_singers(job, &settings, models).await {
+                            to_label.push((*job, audio.clone()));
+                        } else {
+                            self.finish(run, job, saved);
+                        }
                     }
                 }
                 Ok(BatchEvent::Other) | Err(_) => {}
@@ -480,11 +564,29 @@ impl LyricSyncManager {
         }
         // Soloveyko also exits with an error when single songs failed, which is reported above.
         let status = child.wait().await?;
-        if finished < ready.len() {
+        if finished < songs.len() {
             let errors = errors.await.unwrap_or_default();
             anyhow::bail!("{}", last_error(&errors).unwrap_or_else(|| format!("Soloveyko stopped early ({status})")));
         }
         Ok(())
+    }
+
+    /// Whether the user asked who sings in this song, or wants to know it of every song by two artists.
+    async fn wants_singers(&self, job: &SyncJob, settings: &EngineSettings, models: &LyricModels) -> bool {
+        if job.singers {
+            return true;
+        }
+        if job.draft.is_some() || !settings.lyrics_singers || models.singers != SingerSupport::Ready {
+            return false;
+        }
+        let storefront = job.storefront.as_deref().unwrap_or(&settings.storefront);
+        match self.catalog.fetch_song(storefront, &job.track_id, &settings.language, None).await {
+            Ok(song) => song.artist_count + featured_artists(&song.name) == 2,
+            Err(e) => {
+                warn!(track = %job.track_id, error = %e, "Could not look up how many artists a song has");
+                false
+            }
+        }
     }
 
     fn set_current(&self, run: u64, job: &SyncJob, stage: &str, progress: f64) {
@@ -590,11 +692,55 @@ fn soloveyko_command(program: &Path) -> Command {
     command
 }
 
+/// Marks in `lyrics` which of two singers sings each line. Soloveyko splits solo songs in two as well.
+async fn tell_singers(program: &Path, audio: &Path, lyrics: &Path, args: Vec<String>) -> anyhow::Result<()> {
+    let output = soloveyko_command(program).arg("singers").arg(audio).arg(lyrics).args(args).output().await?;
+    if !output.status.success() {
+        let error = last_error(&String::from_utf8_lossy(&output.stderr));
+        anyhow::bail!("{}", error.unwrap_or_else(|| format!("Soloveyko stopped early ({})", output.status)));
+    }
+    Ok(())
+}
+
+/// How many artists a title names, as in "Take Care (feat. Rihanna)" or "Song [feat. A, B & C]".
+fn featured_artists(title: &str) -> usize {
+    let title = title.to_lowercase();
+    let named = ["feat. ", "ft. ", "featuring "]
+        .iter()
+        .find_map(|mark| title.split_once(&format!("({mark}")).or(title.split_once(&format!("[{mark}"))));
+    let Some((_, rest)) = named else { return 0 };
+    let names = rest.split([')', ']']).next().unwrap_or_default();
+    names.split([',', '&']).filter(|name| !name.trim().is_empty()).count()
+}
+
+/// Whether Soloveyko can tell two singers apart.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum SingerSupport {
+    /// It is too old to know how.
+    #[default]
+    Unsupported,
+    /// It has to download the model that hears whose voice it is.
+    NeedsModel,
+    Ready,
+}
+
+impl SingerSupport {
+    fn problem(self) -> Option<&'static str> {
+        match self {
+            Self::Unsupported => Some("This needs a version of Soloveyko newer than 0.10"),
+            Self::NeedsModel => Some("Download ReDimNet-M in Soloveyko's Models panel first. It is 20 MB"),
+            Self::Ready => None,
+        }
+    }
+}
+
 /// The downloaded models Soloveyko can time lyrics with, the best for this computer first.
 #[derive(Debug, Default, Serialize)]
 pub struct LyricModels {
     aligners: Vec<LyricModel>,
     separators: Vec<LyricModel>,
+    singers: SingerSupport,
 }
 
 #[derive(Debug, Serialize)]
@@ -618,11 +764,17 @@ impl LyricModels {
         let mut listed: Vec<ListedModel> = serde_json::from_slice(&output.stdout)?;
         listed.sort_by_key(|m| m.fit);
         let mut models = Self::default();
+        let voice = listed.iter().find(|m| matches!(m.role, ModelRole::Voice));
+        models.singers = match voice.map(|m| m.installed) {
+            None => SingerSupport::Unsupported,
+            Some(false) => SingerSupport::NeedsModel,
+            Some(true) => SingerSupport::Ready,
+        };
         for ListedModel { id, name, role, .. } in listed.into_iter().filter(|m| m.installed) {
             match role {
                 ModelRole::Aligner => models.aligners.push(LyricModel { id, name }),
                 ModelRole::Separator => models.separators.push(LyricModel { id, name }),
-                ModelRole::Other => {}
+                ModelRole::Voice | ModelRole::Other => {}
             }
         }
         Ok(models)
@@ -649,6 +801,13 @@ impl LyricModels {
             args.extend(["--separator".into(), id.into()]);
         }
         args
+    }
+
+    /// Names the separator to hear the singers with. They can't be told apart in the full mix, so then
+    /// Soloveyko takes the best one installed.
+    fn singer_args(&self, settings: &EngineSettings) -> Vec<String> {
+        let chosen = self.separators.iter().find(|m| m.id == settings.lyrics_separator);
+        chosen.map(|m| vec!["--separator".into(), m.id.clone()]).unwrap_or_default()
     }
 }
 
@@ -709,6 +868,8 @@ struct ListedModel {
 enum ModelRole {
     Aligner,
     Separator,
+    /// Tells whose voice it is.
+    Voice,
     #[serde(other)]
     Other,
 }
@@ -772,8 +933,11 @@ mod tests {
     #[test]
     fn chosen_models_are_used_while_they_are_installed() {
         let model = |id: &str| LyricModel { id: id.into(), name: id.into() };
-        let installed =
-            LyricModels { aligners: vec![model("a"), model("b")], separators: vec![model("s"), model("t")] };
+        let installed = LyricModels {
+            aligners: vec![model("a"), model("b")],
+            separators: vec![model("s"), model("t")],
+            singers: SingerSupport::Ready,
+        };
         let args = |models: &LyricModels, aligners: &[&str], separator: &str| {
             let settings = EngineSettings {
                 lyrics_aligners: aligners.iter().map(|a| a.to_string()).collect(),
@@ -787,6 +951,26 @@ mod tests {
         assert_eq!(args(&installed, &["b", "deleted"], "none"), "--aligner b --separator none");
         assert_eq!(args(&installed, &["deleted"], "deleted"), "--aligner a --separator s");
         assert_eq!(args(&LyricModels::default(), &["a"], "s"), "");
+
+        let singers = |separator: &str| {
+            installed
+                .singer_args(&EngineSettings { lyrics_separator: separator.into(), ..Default::default() })
+                .join(" ")
+        };
+        assert_eq!((singers("t").as_str(), singers("none").as_str(), singers("").as_str()), ("--separator t", "", ""));
+    }
+
+    #[test]
+    fn counts_the_artists_a_title_features() {
+        for (title, count) in [
+            ("Rich Flex", 0),
+            ("Take Care (feat. Rihanna)", 1),
+            ("Creepin' (Remix) [feat. 21 Savage]", 1),
+            ("Song (Feat. A, B & C) [Live]", 3),
+            ("The Feat. of Strength", 0),
+        ] {
+            assert_eq!(featured_artists(title), count, "{title}");
+        }
     }
 
     /// A stand-in that times every song but "2", writes nothing for "3", and dies on "4". Like the real
@@ -798,7 +982,13 @@ if [ "$1" = models ]; then
     {"id":"best","name":"Best","role":"aligner","installed":true,"fit":"recommended"},
     {"id":"missing","name":"Missing","role":"separator","installed":false,"fit":"recommended"},
     {"id":"other","name":"Other","role":"separator","installed":true,"fit":"good"},
-    {"id":"writer","name":"Writer","role":"transcriber","installed":true,"fit":"recommended"}]'
+    {"id":"writer","name":"Writer","role":"transcriber","installed":true,"fit":"recommended"},
+    {"id":"voices","name":"Voices","role":"voice","installed":true,"fit":"recommended"}]'
+  exit
+fi
+if [ "$1" = singers ]; then
+  grep -q solo "$3" && { echo "error: too few lines have a clear voice to compare" >&2; exit 1; }
+  sed -i 's/<p /<p ttm:agent="v2" /' "$3"
   exit
 fi
 case "$*" in
@@ -931,6 +1121,7 @@ done
                 storefront: None,
                 lyrics: None,
                 lrc: None,
+                singers: false,
             },
             ttml: "<tt><body><div><p>my own words</p></div></body></tt>".into(),
         };
@@ -953,6 +1144,28 @@ done
         wait_for(&mgr, |s| s.current.as_ref().is_some_and(|c| c.stage == "aligning")).await;
         mgr.cancel();
         assert!(matches!(waiting.await.unwrap(), Err(LyricSyncError::Failed(_))));
+
+        // Asked who sings, Soloveyko times the lyrics first and marks them after.
+        let ask =
+            |id: &str, lyrics: &str| SyncSongRequest { lyrics: Some(lyrics.into()), singers: true, ..draft(id).song };
+        add_download(&mgr, &dir, "8");
+        mgr.sync_song(ask("8", "two of us")).await.unwrap();
+        let status = wait_for(&mgr, idle).await;
+        assert_eq!((status.synced, status.failed, status.last_synced.as_deref()), (1, 0, Some("8")));
+        assert!(names_singers(&mgr.saved_ttml("8").unwrap()));
+        assert!(matches!(mgr.sync_song(ask("8", "two of us")).await, Err(LyricSyncError::AlreadyLabelled)));
+        // Lyrics that are timed already keep their times.
+        mgr.sync_song(ask("1", "other words")).await.unwrap();
+        assert_eq!(wait_for(&mgr, idle).await.synced, 1);
+        let labelled = mgr.saved_ttml("1").unwrap();
+        assert!(names_singers(&labelled) && labelled.contains("line 1"), "{labelled}");
+        // When it can't tell, the timed lyrics stay.
+        add_download(&mgr, &dir, "9");
+        mgr.sync_song(ask("9", "a solo song")).await.unwrap();
+        let status = wait_for(&mgr, idle).await;
+        assert_eq!((status.synced, status.failed), (1, 1));
+        assert!(status.failures[0].error.contains("too few lines"), "{status:?}");
+        assert!(mgr.saved_ttml("9").unwrap().contains("a solo song"));
 
         let leftovers = std::fs::read_dir(dir.join("cache/lyric-sync")).unwrap().count();
         assert_eq!(leftovers, 0);

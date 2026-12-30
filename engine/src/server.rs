@@ -771,9 +771,9 @@ fn lyric_sync_response<T: Serialize>(result: Result<T, LyricSyncError>) -> Respo
         Ok(body) => (StatusCode::ACCEPTED, Json(body)).into_response(),
         Err(e) => {
             let status = match e {
-                LyricSyncError::NotInstalled => StatusCode::NOT_IMPLEMENTED,
+                LyricSyncError::NotInstalled | LyricSyncError::CannotTellSingers(_) => StatusCode::NOT_IMPLEMENTED,
                 LyricSyncError::InvalidTrack => StatusCode::BAD_REQUEST,
-                LyricSyncError::AlreadySynced => StatusCode::CONFLICT,
+                LyricSyncError::AlreadySynced | LyricSyncError::AlreadyLabelled => StatusCode::CONFLICT,
                 LyricSyncError::NoLyrics => StatusCode::NOT_FOUND,
                 LyricSyncError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };

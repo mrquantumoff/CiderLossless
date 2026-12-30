@@ -119,6 +119,8 @@ pub struct EngineSettings {
     pub lyrics_aligners: Vec<String>,
     /// Soloveyko model that separates the vocals; empty for the best one installed, `none` for the full mix.
     pub lyrics_separator: String,
+    /// After timing the lyrics of a song by two artists, have Soloveyko mark who performs each line.
+    pub lyrics_singers: bool,
 }
 
 pub const MAX_PARALLEL_DOWNLOADS: u8 = 8;
@@ -142,6 +144,7 @@ impl Default for EngineSettings {
             playlist_sync_interval_mins: 15,
             lyrics_aligners: Vec::new(),
             lyrics_separator: String::new(),
+            lyrics_singers: false,
         }
     }
 }
@@ -175,6 +178,7 @@ pub struct SettingsPatch {
     pub playlist_sync_interval_mins: Option<u32>,
     pub lyrics_aligners: Option<Vec<String>>,
     pub lyrics_separator: Option<String>,
+    pub lyrics_singers: Option<bool>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -238,6 +242,9 @@ impl SettingsStore {
                 return Err(SettingsError::Invalid("FLAC compression level must be between 0 and 8".into()));
             }
             next.flac_compression_level = level;
+        }
+        if let Some(singers) = patch.lyrics_singers {
+            next.lyrics_singers = singers;
         }
         if let Some(lyrics) = patch.download_lyrics {
             next.download_lyrics = lyrics;
@@ -326,12 +333,14 @@ mod tests {
                 max_parallel_downloads: Some(5),
                 lyrics_aligners: Some(vec!["omni-1b".into()]),
                 lyrics_separator: Some("none".into()),
+                lyrics_singers: Some(true),
                 ..Default::default()
             })
             .unwrap();
         assert_eq!(saved.max_parallel_downloads, 5);
         assert_eq!(saved.storefront, "gb");
         assert_eq!((saved.lyrics_aligners.len(), saved.lyrics_separator.as_str()), (1, "none"));
+        assert!(saved.lyrics_singers);
         assert!(!saved.hi_res);
         assert_eq!(saved.download_dir, dl_target.to_string_lossy());
         assert!(dl_target.is_dir());
