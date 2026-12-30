@@ -24,6 +24,7 @@ impl DownloadManager {
         }
     }
 
+    /// `written` says that this job made the file, rather than finding it there.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_in_index(
         &self,
@@ -34,6 +35,7 @@ impl DownloadManager {
         format: DownloadFormat,
         sample_rate: u32,
         bit_depth: u32,
+        written: bool,
     ) {
         let own_folder = job.snap.folder.as_ref().is_some_and(|f| *f != self.settings.get().resolved_download_dir());
         // The index holds one file per song. One in a folder of its own doesn't take the library's place.
@@ -43,11 +45,13 @@ impl DownloadManager {
                 return;
             }
         }
+        let path = path.to_string_lossy().into_owned();
+        let written = written || self.index.get(catalog_id).is_some_and(|(_, e)| e.written && e.path == path);
         self.index.record(
             catalog_id,
             Some(job.snap.source_id.as_str()),
             IndexEntry {
-                path: path.to_string_lossy().into_owned(),
+                path,
                 format: format.extension().to_uppercase(),
                 sample_rate,
                 bit_depth,
@@ -57,6 +61,7 @@ impl DownloadManager {
                 isrc: song.isrc.clone(),
                 aliases: Vec::new(),
                 own_folder,
+                written,
             },
         );
     }

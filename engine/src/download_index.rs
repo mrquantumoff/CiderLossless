@@ -34,6 +34,9 @@ pub struct IndexEntry {
     /// Saved to a folder the user chose for that download, so the library doesn't have the song.
     #[serde(default)]
     pub own_folder: bool,
+    /// The engine wrote the file. One it only found in the download folder may be the user's own.
+    #[serde(default)]
+    pub written: bool,
 }
 
 pub struct DownloadIndex {
@@ -203,8 +206,15 @@ fn read_file(path: &Path, path_str: &str, ext: &str) -> Option<ScannedFile> {
             isrc,
             aliases: Vec::new(),
             own_folder: false,
+            written: false,
         },
     })
+}
+
+/// Whether the file has the ID the engine puts in the FLAC files it writes. WAV files can't have it.
+pub fn has_apple_music_id(path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    read_file(path, "", ext).is_some_and(|f| f.apple_id.is_some())
 }
 
 #[cfg(test)]
@@ -223,6 +233,7 @@ mod tests {
             isrc: None,
             aliases: Vec::new(),
             own_folder: false,
+            written: false,
         }
     }
 

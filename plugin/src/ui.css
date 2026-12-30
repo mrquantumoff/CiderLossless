@@ -203,6 +203,10 @@ dialog.clossless-modal::backdrop {
   background: var(--st-accent);
   color: #fff;
 }
+.cl-ui .cl-unused {
+  max-height: 320px;
+  overflow-y: auto;
+}
 .cl-ui .cl-btn--danger {
   color: var(--st-danger);
 }

@@ -6,6 +6,7 @@ use thiserror::Error;
 use url::Url;
 
 use crate::apple::catalog::{CatalogClient, CatalogError};
+use crate::download_index::IndexEntry;
 
 #[derive(Debug, Error)]
 pub enum LibraryError {
@@ -21,6 +22,8 @@ pub enum LibraryError {
     Json(#[from] serde_json::Error),
     #[error("{0}")]
     InvalidInput(String),
+    #[error("Apple Music only listed part of the library")]
+    Incomplete,
 }
 
 impl From<reqwest::Error> for LibraryError {
@@ -47,6 +50,66 @@ pub struct LibraryPlaylist {
 pub struct ScanResult {
     pub tracks: Vec<ResolvedTrack>,
     pub skipped_unmatched: usize,
+    pub known: KnownSongs,
+}
+
+/// Every way to recognise the songs of a library or playlist among the downloads.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KnownSongs {
+    pub ids: HashSet<String>,
+    /// The same recording can be in the library under another ID, for example from a re-released album.
+    isrcs: HashSet<String>,
+    /// Titles and artists of songs that aren't on Apple Music, or no longer are.
+    unmatched: HashSet<(String, String)>,
+    /// Apple Music listed fewer songs than it says there are.
+    pub incomplete: bool,
+}
+
+impl KnownSongs {
+    fn note(&mut self, item: &ApiMediaItem) {
+        if item.item_type.contains("music-video") {
+            return;
+        }
+        let catalog = item.relationships.as_ref().and_then(|r| r.catalog.as_ref()).and_then(|c| c.data.first());
+        let isrcs = [item.attributes.isrc.as_deref(), catalog.and_then(|c| c.attributes.isrc.as_deref())];
+        self.isrcs.extend(isrcs.into_iter().flatten().map(str::to_ascii_uppercase));
+        match resolve_item(item) {
+            Some(track) => {
+                self.ids.insert(track.track_id);
+                self.ids.extend(catalog.map(|c| c.id.clone()).filter(|id| is_catalog_id(id)));
+            }
+            None => {
+                let ApiMediaAttributes { name, artist_name, .. } = &item.attributes;
+                self.unmatched.extend(title_and_artist(name.as_deref(), artist_name.as_deref()));
+            }
+        }
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.ids.extend(other.ids);
+        self.isrcs.extend(other.isrcs);
+        self.unmatched.extend(other.unmatched);
+        self.incomplete |= other.incomplete;
+    }
+
+    pub fn has(&self, id: &str, entry: &IndexEntry) -> bool {
+        self.ids.contains(id)
+            || entry.aliases.iter().any(|a| self.ids.contains(a))
+            || entry.isrc.as_deref().is_some_and(|isrc| self.isrcs.contains(&isrc.to_ascii_uppercase()))
+            || title_and_artist(entry.title.as_deref(), entry.artist.as_deref())
+                .is_some_and(|song| self.unmatched.contains(&song))
+    }
+}
+
+impl From<HashSet<String>> for KnownSongs {
+    fn from(ids: HashSet<String>) -> Self {
+        Self { ids, ..Self::default() }
+    }
+}
+
+fn title_and_artist(title: Option<&str>, artist: Option<&str>) -> Option<(String, String)> {
+    let clean = |s: &str| s.trim().to_lowercase();
+    Some((clean(title?), clean(artist?)))
 }
 
 #[derive(Deserialize)]
@@ -87,6 +150,8 @@ struct ApiMediaAttributes {
     #[serde(default)]
     album_name: Option<String>,
     #[serde(default)]
+    isrc: Option<String>,
+    #[serde(default)]
     play_params: Option<ApiPlayParams>,
 }
 
@@ -115,6 +180,8 @@ struct ApiCatalogRel {
 struct ApiCatalogRef {
     #[serde(default)]
     id: String,
+    #[serde(default)]
+    attributes: ApiMediaAttributes,
 }
 
 pub async fn fetch_library_songs(
@@ -323,6 +390,8 @@ async fn fetch_paginated_tracks(
     let mut tracks = Vec::new();
     let mut skipped_unmatched = 0usize;
     let mut total_hint: Option<usize> = None;
+    let mut known = KnownSongs::default();
+    let mut listed = 0usize;
 
     while let Some(cur_url) = url {
         if cancel.load(Ordering::SeqCst) {
@@ -343,7 +412,9 @@ async fn fetch_paginated_tracks(
             total_hint = page.meta.as_ref().and_then(|m| m.total);
         }
 
+        listed += page.data.len();
         for item in &page.data {
+            known.note(item);
             match resolve_item(item) {
                 Some(t) => {
                     if seen_ids.insert(t.track_id.clone()) {
@@ -358,7 +429,8 @@ async fn fetch_paginated_tracks(
         url = page.next.as_deref().and_then(|next| normalize_next_url(next, include_catalog, language));
     }
 
-    Ok(ScanResult { tracks, skipped_unmatched })
+    known.incomplete = total_hint.is_some_and(|total| listed < total);
+    Ok(ScanResult { tracks, skipped_unmatched, known })
 }
 
 fn resolve_item(item: &ApiMediaItem) -> Option<ResolvedTrack> {
@@ -460,7 +532,7 @@ mod tests {
                         "playParams": { "id": "i.abc2" }
                     },
                     "relationships": {
-                        "catalog": { "data": [{ "id": "333444", "type": "songs" }] }
+                        "catalog": { "data": [{ "id": "333444", "type": "songs", "attributes": { "isrc": "usaaa0000001" } }] }
                     }
                 },
                 {
@@ -476,6 +548,7 @@ mod tests {
                     "type": "library-songs",
                     "attributes": {
                         "name": "Personal Upload",
+                        "artistName": "Me",
                         "playParams": { "id": "i.upload" }
                     }
                 },
@@ -510,6 +583,21 @@ mod tests {
         assert_eq!(resolved[1].track_id, "333444");
         assert_eq!(resolved[2].track_id, "999888");
         assert_eq!(skipped, 1);
+
+        let mut known = KnownSongs::default();
+        page.data.iter().for_each(|item| known.note(item));
+        let entry = |title: &str, isrc: Option<&str>, aliases: &[&str]| IndexEntry {
+            title: Some(title.into()),
+            artist: Some("me".into()),
+            isrc: isrc.map(String::from),
+            aliases: aliases.iter().map(|a| a.to_string()).collect(),
+            ..Default::default()
+        };
+        assert!(known.has("111222", &entry("Song A", None, &[])));
+        assert!(known.has("7", &entry("Song A", None, &["999888"])));
+        assert!(known.has("7", &entry("Song B (Reissue)", Some("USAAA0000001"), &[])));
+        assert!(known.has("7", &entry("personal upload", None, &[])));
+        assert!(!known.has("7", &entry("Song A", Some("USAAA0000002"), &["8"])));
 
         let next = normalize_next_url(page.next.as_deref().unwrap(), true, "en-US").unwrap();
         assert!(next.starts_with("https://amp-api.music.apple.com/v1/me/library/songs?"));

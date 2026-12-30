@@ -400,7 +400,7 @@ async fn a_downloaded_song_is_copied_with_its_lyrics_and_stays_indexed_where_it_
         mgr.enqueue_resolved(vec![track], options);
         mgr.state.lock().unwrap().jobs.last().unwrap().clone()
     };
-    mgr.record_in_index(&job(None), "1", &song, &saved, DownloadFormat::Flac, 44_100, 16);
+    mgr.record_in_index(&job(None), "1", &song, &saved, DownloadFormat::Flac, 44_100, 16, true);
 
     let folder = tmp.join("chosen");
     let to = build_output_paths(&folder, &song, DownloadFormat::Flac, "job");
@@ -412,11 +412,11 @@ async fn a_downloaded_song_is_copied_with_its_lyrics_and_stays_indexed_where_it_
     assert_eq!(std::fs::read_dir(&to.album_dir).unwrap().count(), 2, "no part files are left");
 
     let folder_job = job(Some(&folder));
-    mgr.record_in_index(&folder_job, "1", &song, &to.audio_path, DownloadFormat::Flac, 44_100, 16);
+    mgr.record_in_index(&folder_job, "1", &song, &to.audio_path, DownloadFormat::Flac, 44_100, 16, true);
     assert_eq!(Path::new(&mgr.index().get("1").unwrap().1.path), saved);
     // Without a file in the library, the one in the folder is what plays.
     std::fs::remove_file(&saved).unwrap();
-    mgr.record_in_index(&folder_job, "1", &song, &to.audio_path, DownloadFormat::Flac, 44_100, 16);
+    mgr.record_in_index(&folder_job, "1", &song, &to.audio_path, DownloadFormat::Flac, 44_100, 16, true);
     assert_eq!(Path::new(&mgr.index().get("1").unwrap().1.path), to.audio_path);
 
     // It doesn't count as downloaded, so the library can still get the song.
@@ -429,7 +429,7 @@ async fn a_downloaded_song_is_copied_with_its_lyrics_and_stays_indexed_where_it_
     assert_eq!(mgr.enqueue_sync_tracks(wanted(), None, None, None, false), 1);
     let in_library = tmp.join("library.flac");
     std::fs::write(&in_library, b"flac").unwrap();
-    mgr.record_in_index(&job(None), "1", &song, &in_library, DownloadFormat::Flac, 44_100, 16);
+    mgr.record_in_index(&job(None), "1", &song, &in_library, DownloadFormat::Flac, 44_100, 16, true);
     mgr.cancel_all();
     mgr.clear_finished();
     assert!(shown_done());

@@ -3,8 +3,10 @@
 //! - Songs removed from a synced playlist are deleted from disk ONLY after verifying they are
 //!   not in any other synced playlist, not in any library playlist, and not anywhere else in
 //!   the user's Apple Music library.
+//! - On request or once a day, all other downloaded songs that are in no playlist and not in the
+//!   library are deleted too, after the same check.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -16,13 +18,19 @@ use tracing::{info, warn};
 
 use crate::apple::catalog::CatalogClient;
 use crate::apple::library::{
-    fetch_library_playlists, fetch_library_songs, fetch_playlist_tracks, LibraryError, LibraryPlaylist,
+    fetch_library_playlists, fetch_library_songs, fetch_playlist_tracks, KnownSongs, LibraryError, LibraryPlaylist,
 };
 use crate::download::{DownloadError, DownloadManager};
-use crate::download_index::DownloadIndex;
+use crate::download_index::{has_apple_music_id, DownloadIndex, IndexEntry};
 use crate::drm::DrmManager;
 use crate::playback::PlaybackManager;
 use crate::settings::SettingsStore;
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+/// How soon automatic cleaning tries again after Apple Music couldn't be reached.
+const CLEAN_RETRY: Duration = Duration::from_secs(60 * 60);
+/// Automatic cleaning never deletes more songs than this at once if they are over a tenth of all.
+const CLEAN_FREELY: usize = 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncedPlaylist {
@@ -62,6 +70,39 @@ pub struct PlaylistSyncStatus {
     pub last_removed: usize,
     pub last_error: Option<String>,
     pub playlists: Vec<SyncedPlaylistView>,
+    /// Looking for songs that are in no playlist and not in the library.
+    pub cleaning: bool,
+    pub last_cleaned_at_ms: Option<u64>,
+    /// How many songs the last cleaning deleted.
+    pub last_cleaned: usize,
+    /// Why automatic cleaning deleted nothing.
+    pub clean_error: Option<String>,
+}
+
+/// A downloaded song that is in no playlist and not in the library.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UnusedSong {
+    pub id: String,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct UnusedSongs {
+    pub songs: Vec<UnusedSong>,
+    /// Songs like them that the engine may not have written, so they may be the user's own.
+    pub foreign: usize,
+    /// How many songs the download folder has.
+    #[serde(skip)]
+    total: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CleanRequest {
+    /// The songs the user agreed to delete.
+    pub ids: HashSet<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -88,6 +129,10 @@ struct SavedSyncState {
     last_added: usize,
     #[serde(default)]
     last_removed: usize,
+    #[serde(default)]
+    last_cleaned_at_ms: Option<u64>,
+    #[serde(default)]
+    last_cleaned: usize,
 }
 
 struct SyncRuntimeState {
@@ -97,6 +142,10 @@ struct SyncRuntimeState {
     last_error: Option<String>,
     /// Set when an explicit sync was requested (e.g. Sync Now or newly added playlist).
     manual_requested: bool,
+    cleaning: bool,
+    clean_error: Option<String>,
+    /// Automatic cleaning waits until then after a failure.
+    clean_after_ms: u64,
 }
 
 pub struct PlaylistSyncManager {
@@ -107,6 +156,8 @@ pub struct PlaylistSyncManager {
     downloads: Arc<DownloadManager>,
     playback: Arc<PlaybackManager>,
     state: Mutex<SyncRuntimeState>,
+    /// Held while songs may be deleted, so that syncing and cleaning take turns.
+    turn: tokio::sync::Mutex<()>,
     save_lock: Mutex<()>,
     notify: Notify,
     events_tx: broadcast::Sender<PlaylistSyncStatus>,
@@ -137,6 +188,10 @@ fn build_status(st: &SyncRuntimeState) -> PlaylistSyncStatus {
         last_added: st.saved.last_added,
         last_removed: st.saved.last_removed,
         last_error: st.last_error.clone(),
+        cleaning: st.cleaning,
+        last_cleaned_at_ms: st.saved.last_cleaned_at_ms,
+        last_cleaned: st.saved.last_cleaned,
+        clean_error: st.clean_error.clone(),
         playlists: st
             .saved
             .playlists
@@ -182,7 +237,11 @@ impl PlaylistSyncManager {
                 message: None,
                 last_error: None,
                 manual_requested: false,
+                cleaning: false,
+                clean_error: None,
+                clean_after_ms: 0,
             }),
+            turn: tokio::sync::Mutex::new(()),
             save_lock: Mutex::new(()),
             notify: Notify::new(),
             events_tx,
@@ -330,10 +389,16 @@ impl PlaylistSyncManager {
                     let st = mgr.state.lock().unwrap();
                     !st.saved.playlists.is_empty() || !st.saved.pending_removals.is_empty()
                 };
+                let sync_due = has_work && (manual || interval_mins > 0);
 
-                if has_work && (manual || interval_mins > 0) {
+                if sync_due || mgr.cleaning_due() {
                     if mgr.drm.is_ready() {
-                        mgr.run_sync_cycle(manual).await;
+                        if sync_due {
+                            mgr.run_sync_cycle(manual).await;
+                        }
+                        if mgr.cleaning_due() {
+                            mgr.clean_automatically().await;
+                        }
                     } else if mgr.drm.is_signing_in() {
                         // Session is still resuming; check back shortly.
                         let _ = tokio::time::timeout(Duration::from_secs(3), mgr.notify.notified()).await;
@@ -346,18 +411,154 @@ impl PlaylistSyncManager {
                     continue;
                 }
 
-                let interval_mins = mgr.settings.get().playlist_sync_interval_mins;
-                if interval_mins == 0 {
-                    mgr.notify.notified().await;
-                } else {
-                    let wait = Duration::from_secs(u64::from(interval_mins) * 60);
-                    let _ = tokio::time::timeout(wait, mgr.notify.notified()).await;
-                }
+                let settings = mgr.settings.get();
+                let wait = match settings.playlist_sync_interval_mins {
+                    0 if settings.clean_downloads => CLEAN_RETRY,
+                    0 => {
+                        mgr.notify.notified().await;
+                        continue;
+                    }
+                    mins => Duration::from_secs(u64::from(mins) * 60),
+                };
+                let _ = tokio::time::timeout(wait, mgr.notify.notified()).await;
             }
         });
     }
 
+    fn cleaning_due(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        let next = st.saved.last_cleaned_at_ms.map_or(0, |last| last + DAY.as_millis() as u64);
+        self.settings.get().clean_downloads && unix_ms() >= next.max(st.clean_after_ms)
+    }
+
+    /// Lists the downloaded songs that are in no playlist and not in the library.
+    pub async fn list_unused(&self) -> Result<UnusedSongs, DownloadError> {
+        let _turn = self.turn.lock().await;
+        self.set_cleaning(true);
+        let found = self.find_unused(None).await;
+        self.set_cleaning(false);
+        found.map(|(unused, _)| unused).map_err(map_lib_err)
+    }
+
+    /// Deletes those of `ids` that still are in no playlist and not in the library.
+    pub async fn clean(&self, ids: &HashSet<String>) -> Result<PlaylistSyncStatus, DownloadError> {
+        let _turn = self.turn.lock().await;
+        self.set_cleaning(true);
+        let found = self.find_unused(None).await.map(|(mut unused, known)| {
+            unused.songs.retain(|s| ids.contains(&s.id));
+            self.delete_unused(&unused.songs, &known);
+        });
+        self.set_cleaning(false);
+        found.map(|()| self.status()).map_err(map_lib_err)
+    }
+
+    /// Leaves songs from the last day alone, which the user may still want to add to the library, and
+    /// asks first when there is a lot to delete. That can also mean something is wrong with the account.
+    async fn clean_automatically(&self) {
+        let _turn = self.turn.lock().await;
+        self.set_cleaning(true);
+        let found = self.find_unused(Some(DAY)).await;
+        let problem = match found {
+            Ok((unused, _)) if too_many_to_clean(unused.songs.len(), unused.total) => {
+                let n = unused.songs.len();
+                Some((DAY, format!("Automatic cleaning found {n} songs to delete, which is a lot. Check them first.")))
+            }
+            // The user may have turned it off in the meantime.
+            Ok(_) if !self.settings.get().clean_downloads => None,
+            Ok((unused, known)) => {
+                self.delete_unused(&unused.songs, &known);
+                None
+            }
+            Err(e) => {
+                warn!(error = %e, "Could not check which downloads to clean");
+                Some((CLEAN_RETRY, format!("Couldn't check for songs to delete: {e}")))
+            }
+        };
+        if let Some((wait, error)) = problem {
+            let mut st = self.state.lock().unwrap();
+            st.clean_after_ms = unix_ms() + wait.as_millis() as u64;
+            st.clean_error = Some(error);
+        }
+        self.set_cleaning(false);
+    }
+
+    fn set_cleaning(&self, cleaning: bool) {
+        self.state.lock().unwrap().cleaning = cleaning;
+        self.emit();
+    }
+
+    /// Finds the unused songs that were saved more than `min_age` ago, and what is in the library.
+    async fn find_unused(&self, min_age: Option<Duration>) -> Result<(UnusedSongs, KnownSongs), LibraryError> {
+        // Songs downloaded while the library is being read may be new in it.
+        let index = self.downloads.index();
+        let entries = index.entries();
+        let known = self.known_songs().await?;
+        let dir = self.settings.get().resolved_download_dir();
+        let search = move || (unused_songs(entries, &known, &dir, &index, min_age), known);
+        tokio::task::spawn_blocking(search).await.map_err(|e| LibraryError::InvalidInput(e.to_string()))
+    }
+
+    /// Everything in the library, its playlists and the synced playlists. Fails unless all of it is known.
+    async fn known_songs(&self) -> Result<KnownSongs, LibraryError> {
+        let settings = self.settings.get();
+        let default_sf =
+            self.drm.storefront_id().or_else(|| valid_storefront(&settings.storefront)).unwrap_or_else(|| "us".into());
+        let token = self.drm.music_user_token();
+        let cancel = AtomicBool::new(false);
+        let playlists = self.state.lock().unwrap().saved.playlists.clone();
+        let mut synced = KnownSongs::default();
+        for playlist in playlists {
+            synced.ids.extend(playlist.track_ids);
+            // The others are among the library's playlists.
+            if !playlist.is_library {
+                let sf = playlist.storefront.as_deref().and_then(valid_storefront);
+                let sf = sf.as_deref().unwrap_or(&default_sf);
+                let (id, language) = (&playlist.id, &settings.language);
+                let scan =
+                    fetch_playlist_tracks(&self.catalog, sf, id, false, token.as_deref(), None, language, &cancel)
+                        .await?;
+                synced.merge(scan.known);
+            }
+        }
+        let known = self
+            .collect_all_library_and_playlist_songs(
+                &default_sf,
+                &settings.language,
+                token.as_deref(),
+                synced,
+                &HashMap::new(),
+                &cancel,
+            )
+            .await?;
+        if known.incomplete || known.ids.is_empty() {
+            return Err(LibraryError::Incomplete);
+        }
+        Ok(known)
+    }
+
+    fn delete_unused(&self, songs: &[UnusedSong], known: &KnownSongs) {
+        let ids: Vec<String> = songs.iter().map(|s| s.id.clone()).collect();
+        let outcome = delete_orphaned_tracks(
+            &ids,
+            known,
+            self.playback.current_track_id().as_deref(),
+            &self.settings.get().resolved_download_dir(),
+            &self.downloads.index(),
+            |id, aliases| self.downloads.purge_track(id, aliases),
+        );
+        info!(deleted = outcome.removed, "Cleaned downloads that are in no playlist and not in the library");
+        let saved = {
+            let mut st = self.state.lock().unwrap();
+            st.clean_error = None;
+            st.saved.last_cleaned_at_ms = Some(unix_ms());
+            st.saved.last_cleaned = outcome.removed;
+            st.saved.clone()
+        };
+        self.save_locked(&saved);
+    }
+
     async fn run_sync_cycle(&self, include_previously_failed: bool) {
+        let _turn = self.turn.lock().await;
         let playlists = {
             let mut st = self.state.lock().unwrap();
             if st.syncing {
@@ -382,7 +583,7 @@ impl PlaylistSyncManager {
 
         let mut all_fetched = true;
         let mut total_added = 0usize;
-        let mut fetched_library_playlists: HashMap<String, Vec<String>> = HashMap::new();
+        let mut fetched_library_playlists: HashMap<String, KnownSongs> = HashMap::new();
         let mut newly_removed: Vec<String> = Vec::new();
         let mut active_in_synced: HashSet<String> = HashSet::new();
         let mut updated_playlists: HashMap<String, Result<(Vec<String>, usize), String>> = HashMap::new();
@@ -414,7 +615,7 @@ impl PlaylistSyncManager {
                         active_in_synced.insert(id.clone());
                     }
                     if playlist.is_library {
-                        fetched_library_playlists.insert(playlist.id.clone(), current_ids.clone());
+                        fetched_library_playlists.insert(playlist.id.clone(), scan.known.clone());
                     }
 
                     let prev_set: HashSet<&str> = playlist.track_ids.iter().map(String::as_str).collect();
@@ -522,23 +723,23 @@ impl PlaylistSyncManager {
                 self.emit();
 
                 match self
-                    .collect_all_library_and_playlist_track_ids(
+                    .collect_all_library_and_playlist_songs(
                         &default_sf,
                         &language,
                         music_token.as_deref(),
-                        &active_in_synced,
+                        active_in_synced.into(),
                         &fetched_library_playlists,
                         &cancel,
                     )
                     .await
                 {
-                    Ok(keep_ids) => {
+                    Ok(known) => {
                         let download_dir = self.settings.get().resolved_download_dir();
                         let playing_id = self.playback.current_track_id();
                         let index = self.downloads.index();
                         let outcome = delete_orphaned_tracks(
                             &pending_candidates,
-                            &keep_ids,
+                            &known,
                             playing_id.as_deref(),
                             &download_dir,
                             &index,
@@ -574,49 +775,41 @@ impl PlaylistSyncManager {
         self.emit();
     }
 
-    /// Collects every catalog song ID present in:
+    /// Collects every song in:
     /// 1) all synced playlists (catalog or library),
     /// 2) all Apple Music Library Songs, and
     /// 3) all Apple Music Library Playlists.
     ///
     /// Fails closed (returns Err) if any required fetch fails so no song is deleted on partial data.
-    async fn collect_all_library_and_playlist_track_ids(
+    async fn collect_all_library_and_playlist_songs(
         &self,
         storefront: &str,
         language: &str,
         music_token: Option<&str>,
-        synced_track_ids: &HashSet<String>,
-        already_fetched_library_playlists: &HashMap<String, Vec<String>>,
+        mut known: KnownSongs,
+        already_fetched_library_playlists: &HashMap<String, KnownSongs>,
         cancel: &AtomicBool,
-    ) -> Result<HashSet<String>, LibraryError> {
+    ) -> Result<KnownSongs, LibraryError> {
         let token = music_token.filter(|t| !t.trim().is_empty()).ok_or(LibraryError::AuthRequired)?;
-
-        let mut keep_ids = synced_track_ids.clone();
 
         // 1. All songs saved anywhere in the user's Apple Music library (songs + saved albums).
         let library_songs = fetch_library_songs(&self.catalog, token, None, language, cancel, |_, _| {}).await?;
-        for t in library_songs.tracks {
-            keep_ids.insert(t.track_id);
-        }
+        known.merge(library_songs.known);
 
         // 2. All songs in every playlist in the user's library (even playlists not synced).
         let lib_playlists = fetch_library_playlists(&self.catalog, token, None, language, cancel).await?;
         for pl in lib_playlists {
             if let Some(cached) = already_fetched_library_playlists.get(&pl.id) {
-                for id in cached {
-                    keep_ids.insert(id.clone());
-                }
+                known.merge(cached.clone());
                 continue;
             }
             let scan =
                 fetch_playlist_tracks(&self.catalog, storefront, &pl.id, true, Some(token), None, language, cancel)
                     .await?;
-            for t in scan.tracks {
-                keep_ids.insert(t.track_id);
-            }
+            known.merge(scan.known);
         }
 
-        Ok(keep_ids)
+        Ok(known)
     }
 }
 
@@ -625,9 +818,50 @@ struct OrphanCleanupOutcome {
     deferred: Vec<String>,
 }
 
+fn too_many_to_clean(unused: usize, total: usize) -> bool {
+    unused > CLEAN_FREELY && unused * 10 > total
+}
+
+/// The songs among `entries` that are not in `known`, one for each file.
+fn unused_songs(
+    entries: Vec<(String, IndexEntry)>,
+    known: &KnownSongs,
+    download_dir: &Path,
+    index: &DownloadIndex,
+    min_age: Option<Duration>,
+) -> UnusedSongs {
+    let canonical_root = std::fs::canonicalize(download_dir).ok();
+    let mut found = UnusedSongs::default();
+    let mut by_path = BTreeMap::new();
+    for (id, entry) in entries {
+        let path = PathBuf::from(&entry.path);
+        if entry.own_folder || !is_inside_download_dir(&path, download_dir, canonical_root.as_deref()) {
+            continue;
+        }
+        found.total += 1;
+        let used = known.has(&id, &entry)
+            || index.entries_sharing_path(&entry.path, &id).iter().any(|(other, e)| known.has(other, e));
+        let Some(meta) = std::fs::metadata(&path).ok().filter(|m| !used && m.is_file()) else { continue };
+        // A file whose age is unknown counts as new.
+        let age = meta.modified().ok().and_then(|t| t.elapsed().ok()).unwrap_or_default();
+        if min_age.is_none_or(|min| age >= min) {
+            by_path.insert(path, (id, entry, meta.len()));
+        }
+    }
+    for (path, (id, entry, bytes)) in by_path {
+        if entry.written || has_apple_music_id(&path) {
+            let IndexEntry { title, artist, album, .. } = entry;
+            found.songs.push(UnusedSong { id, title, artist, album, bytes });
+        } else {
+            found.foreign += 1;
+        }
+    }
+    found
+}
+
 fn delete_orphaned_tracks(
     candidates: &[String],
-    keep_ids: &HashSet<String>,
+    known: &KnownSongs,
     playing_track_id: Option<&str>,
     download_dir: &Path,
     index: &DownloadIndex,
@@ -642,10 +876,7 @@ fn delete_orphaned_tracks(
             continue;
         };
 
-        let is_kept = keep_ids.contains(&canonical_id)
-            || keep_ids.contains(candidate)
-            || entry.aliases.iter().any(|a| keep_ids.contains(a));
-        if is_kept {
+        if known.has(&canonical_id, &entry) || known.ids.contains(candidate) {
             continue;
         }
 
@@ -659,9 +890,7 @@ fn delete_orphaned_tracks(
 
         // If another kept catalog entry points at the exact same file on disk, keep the file.
         let shared_with_kept =
-            index.entries_sharing_path(&entry.path, &canonical_id).into_iter().any(|(other_id, other_entry)| {
-                keep_ids.contains(&other_id) || other_entry.aliases.iter().any(|a| keep_ids.contains(a))
-            });
+            index.entries_sharing_path(&entry.path, &canonical_id).iter().any(|(id, e)| known.has(id, e));
         if shared_with_kept {
             info!(
                 track = %canonical_id,
@@ -689,7 +918,7 @@ fn delete_orphaned_tracks(
                 info!(
                     track = %canonical_id,
                     path = %audio_path.display(),
-                    "Deleted orphaned track removed from synced playlist"
+                    "Deleted a song that is in no playlist and not in the library"
                 );
                 index.remove(&canonical_id);
                 on_purged(&canonical_id, &entry.aliases);
@@ -760,7 +989,6 @@ fn map_lib_err(err: LibraryError) -> DownloadError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::download_index::IndexEntry;
 
     fn make_entry(path: &Path, aliases: Vec<&str>) -> IndexEntry {
         IndexEntry {
@@ -774,7 +1002,64 @@ mod tests {
             isrc: None,
             aliases: aliases.into_iter().map(String::from).collect(),
             own_folder: false,
+            written: false,
         }
+    }
+
+    fn write_song(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        wav.extend(44_100u32.to_le_bytes());
+        wav.extend(88_200u32.to_le_bytes());
+        wav.extend(b"\x02\0\x10\0data\x04\0\0\0\0\0\0\0");
+        std::fs::write(path, wav).unwrap();
+    }
+
+    #[test]
+    fn finds_only_its_own_downloads_that_nothing_uses() {
+        let base = std::env::temp_dir().join(format!("cl-unused-test-{}", uuid::Uuid::new_v4()));
+        let dir = base.join("downloads");
+        let index = DownloadIndex::load(base.join("index.json"));
+        let add = |id: &str, name: &str, written: bool, own_folder: bool| {
+            let path = dir.join(name);
+            write_song(&path);
+            index.record(id, None, IndexEntry { own_folder, written, ..make_entry(&path, vec![]) });
+        };
+        add("1", "A/unused.wav", true, false);
+        add("2", "A/in library.wav", true, false);
+        add("3", "A/the user's own.wav", false, false);
+        add("4", "Mix/chosen folder.wav", true, true);
+        add("5", "../elsewhere.wav", true, false);
+        // Two IDs for one file: unused if both are, used if one is.
+        add("6", "B/shared.wav", true, false);
+        add("7", "B/shared.wav", true, false);
+        add("8", "B/shared with library.wav", true, false);
+        add("9", "B/shared with library.wav", true, false);
+
+        let known = KnownSongs::from(HashSet::from(["2", "9"].map(String::from)));
+        let found = unused_songs(index.entries(), &known, &dir, &index, None);
+        assert_eq!((found.songs.len(), found.foreign), (2, 1), "{found:?}");
+        assert_eq!(found.songs[0].id, "1");
+        assert!(found.songs[0].bytes > 40);
+        assert!(["6", "7"].contains(&found.songs[1].id.as_str()));
+        assert_eq!(unused_songs(index.entries(), &known, &dir, &index, Some(DAY)).songs, []);
+
+        let ids: Vec<String> = found.songs.iter().map(|s| s.id.clone()).collect();
+        assert_eq!(delete_orphaned_tracks(&ids, &known, None, &dir, &index, |_, _| {}).removed, 2);
+        assert!(!dir.join("A/unused.wav").exists() && !dir.join("B/shared.wav").exists());
+        for kept in ["A/in library.wav", "A/the user's own.wav", "Mix/chosen folder.wav", "B/shared with library.wav"] {
+            assert!(dir.join(kept).exists(), "{kept}");
+        }
+        assert!(base.join("elsewhere.wav").exists());
+        assert_eq!(unused_songs(index.entries(), &known, &dir, &index, None).songs, []);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn asks_before_cleaning_much_of_the_downloads() {
+        assert!(!too_many_to_clean(20, 20));
+        assert!(!too_many_to_clean(27, 2889));
+        assert!(too_many_to_clean(21, 200));
     }
 
     #[test]
@@ -812,7 +1097,7 @@ mod tests {
         std::fs::write(&f_own, b"data").unwrap();
         index.record("700", None, IndexEntry { own_folder: true, ..make_entry(&f_own, vec![]) });
 
-        let keep: HashSet<String> = ["200", "300_old", "501"].into_iter().map(String::from).collect();
+        let keep = KnownSongs::from(HashSet::from(["200", "300_old", "501"].map(String::from)));
         let candidates: Vec<String> =
             ["100", "200", "300", "400", "500", "600", "700"].into_iter().map(String::from).collect();
 

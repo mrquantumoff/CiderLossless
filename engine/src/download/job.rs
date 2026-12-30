@@ -152,6 +152,7 @@ impl DownloadManager {
                     format,
                     entry.sample_rate,
                     entry.bit_depth,
+                    true,
                 );
                 if let Some(old) = retired_id.as_deref() {
                     self.alias_in_index(&track_id, old);
@@ -221,6 +222,7 @@ impl DownloadManager {
                 format,
                 variant.sample_rate,
                 variant.bit_depth,
+                false,
             );
             if let Some(old) = retired_id.as_deref() {
                 self.alias_in_index(&track_id, old);
@@ -484,6 +486,7 @@ impl DownloadManager {
             format,
             transcode_info.sample_rate,
             transcode_info.bit_depth,
+            true,
         );
         if let Some(old) = retired_id.as_deref() {
             self.alias_in_index(&track_id, old);

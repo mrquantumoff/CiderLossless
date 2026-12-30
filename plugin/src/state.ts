@@ -92,6 +92,7 @@ export interface EngineSettings {
   output_device: string;
   /** Minutes between background checks of synced playlists (0 = manual only). */
   playlist_sync_interval_mins?: number;
+  clean_downloads?: boolean;
   /** Soloveyko models that time lyrics: the main one, then second opinions. Empty for the best installed one. */
   lyrics_aligners?: string[];
   /** Soloveyko model that separates the vocals; "" for the best installed one, "none" for the full mix. */
@@ -216,6 +217,28 @@ export interface PlaylistSyncStatus {
   last_removed: number;
   last_error: string | null;
   playlists: SyncedPlaylistView[];
+  /** The engine is looking for downloads that are in no playlist and not in the library. */
+  cleaning?: boolean;
+  last_cleaned_at_ms?: number | null;
+  /** How many songs the last cleaning deleted. */
+  last_cleaned?: number;
+  /** Why automatic cleaning deleted nothing. */
+  clean_error?: string | null;
+}
+
+/** A downloaded song that is in no playlist and not in the library. */
+export interface UnusedSong {
+  id: string;
+  title: string | null;
+  artist: string | null;
+  album: string | null;
+  bytes: number;
+}
+
+export interface UnusedSongs {
+  songs: UnusedSong[];
+  /** Files like them that the engine may not have written. It keeps them. */
+  foreign: number;
 }
 
 export interface LibraryPlaylistInfo {

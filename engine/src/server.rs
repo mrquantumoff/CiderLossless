@@ -36,7 +36,7 @@ use crate::lyric_sync::{
     find_soloveyko, LyricModels, LyricSyncError, LyricSyncManager, LyricSyncStatus, SyncDraftRequest, SyncSongRequest,
 };
 use crate::playback::{PlayTrackRequest, PlaybackManager, PlaybackSnapshot};
-use crate::playlist_sync::{AddSyncedPlaylistRequest, PlaylistSyncManager, PlaylistSyncStatus};
+use crate::playlist_sync::{AddSyncedPlaylistRequest, CleanRequest, PlaylistSyncManager, PlaylistSyncStatus};
 use crate::settings::{EngineSettings, SettingsError, SettingsPatch, SettingsStore};
 use crate::stream::{parse_byte_range, PrepareStreamRequest, StreamManager};
 
@@ -141,6 +141,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/downloads/sync/playlists/{id}", delete(handle_sync_remove_playlist))
         .route("/api/v1/downloads/sync/now", post(handle_sync_now))
         .route("/api/v1/downloads/sync/library-playlists", get(handle_sync_library_playlists))
+        .route("/api/v1/downloads/unused", get(handle_unused_downloads))
+        .route("/api/v1/downloads/unused/delete", post(handle_delete_unused_downloads))
         .route("/api/v1/lyrics/sync", post(handle_lyrics_sync))
         .route("/api/v1/lyrics/draft", post(handle_lyrics_draft))
         .route("/api/v1/lyrics/cancel", post(handle_lyrics_cancel))
@@ -763,6 +765,25 @@ async fn handle_sync_library_playlists(State(state): State<AppState>) -> Respons
     match state.playlist_sync.list_library_playlists().await {
         Ok(playlists) => Json(playlists).into_response(),
         Err(err) => download_err_response(err),
+    }
+}
+
+async fn handle_unused_downloads(State(state): State<AppState>) -> Response {
+    let sync = Arc::clone(&state.playlist_sync);
+    cleaning_response(tokio::spawn(async move { sync.list_unused().await }).await)
+}
+
+async fn handle_delete_unused_downloads(State(state): State<AppState>, Json(req): Json<CleanRequest>) -> Response {
+    let sync = Arc::clone(&state.playlist_sync);
+    cleaning_response(tokio::spawn(async move { sync.clean(&req.ids).await }).await)
+}
+
+/// Cleaning runs in a task of its own, so that it ends properly when Cider stops waiting for it.
+fn cleaning_response<T: Serialize>(result: Result<Result<T, DownloadError>, tokio::task::JoinError>) -> Response {
+    match result {
+        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err(err)) => download_err_response(err),
+        Err(err) => err_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
 

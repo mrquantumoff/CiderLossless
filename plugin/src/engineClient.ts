@@ -15,6 +15,7 @@ import {
   losslessState,
   PlaybackSnapshot,
   PlaylistSyncStatus,
+  UnusedSongs,
 } from "./state";
 
 export interface PlayTrackPayload {
@@ -486,6 +487,18 @@ export class EngineClient {
       `/api/v1/downloads/sync/playlists/${encodeURIComponent(playlistId)}`,
       { method: "DELETE" }
     );
+    losslessState.playlistSync = status;
+    return status;
+  }
+
+  /** Lists downloads that are in no playlist and not in the library. Reads the whole library, so it takes a while. */
+  listUnusedDownloads(): Promise<UnusedSongs> {
+    return this.request<UnusedSongs>("/api/v1/downloads/unused");
+  }
+
+  /** Deletes those of the songs that still are in no playlist and not in the library. */
+  async deleteUnusedDownloads(ids: string[]): Promise<PlaylistSyncStatus> {
+    const status = await this.post<PlaylistSyncStatus>("/api/v1/downloads/unused/delete", { ids });
     losslessState.playlistSync = status;
     return status;
   }

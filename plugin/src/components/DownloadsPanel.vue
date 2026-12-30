@@ -16,7 +16,9 @@ import {
   formatBytes,
   LibraryPlaylistInfo,
   losslessState,
+  type UnusedSongs,
 } from "../state";
+import StSwitch from "./StSwitch.vue";
 
 const state = losslessState;
 const rt = () => getPluginRuntime();
@@ -35,6 +37,7 @@ const nowTick = ref(0);
 const showPlaylistPicker = ref(false);
 const loadingPlaylists = ref(false);
 const libraryPlaylists = ref<LibraryPlaylistInfo[]>([]);
+const unused = ref<UnusedSongs | null>(null);
 let nowTimer: number | null = null;
 let listSeq = 0;
 
@@ -64,6 +67,22 @@ const syncSummaryText = computed(() => {
   return parts.length
     ? parts.join(" · ")
     : "Automatically downloads added songs and deletes removed ones not in your library.";
+});
+
+const songs = (n: number) => `${n} ${n === 1 ? "song" : "songs"}`;
+const unusedSize = computed(() => formatBytes((unused.value?.songs ?? []).reduce((sum, s) => sum + s.bytes, 0)));
+const cleanText = computed(() => {
+  if (sync.value.cleaning) return "Checking your playlists and library…";
+  const found = unused.value;
+  if (found) {
+    const kept = found.foreign ? ` ${songs(found.foreign)} may be your own, so nothing happens to ${found.foreign === 1 ? "it" : "them"}.` : "";
+    return found.songs.length
+      ? `${songs(found.songs.length)} (${unusedSize.value}) can be deleted.${kept}`
+      : `Every download is in a playlist or your library.${kept}`;
+  }
+  const at = sync.value.last_cleaned_at_ms;
+  const last = at ? ` Last cleaned ${new Date(at).toLocaleDateString()}, ${songs(sync.value.last_cleaned ?? 0)} deleted.` : "";
+  return `Finds downloads that are in none of your playlists and not in your library, and lists them before deleting anything.${last}`;
 });
 
 const statusBadge = computed(() => {
@@ -167,6 +186,17 @@ const onSyncNow = () => runAction(() => engine()!.syncPlaylistsNow());
 const onRemoveSyncedPlaylist = (id: string) => runAction(() => engine()!.removeSyncedPlaylist(id));
 const onToggleLibraryPlaylist = (pl: LibraryPlaylistInfo) =>
   runAction(() => toggleSyncedPlaylist(pl.id, true, pl.name));
+
+const onFindUnused = () =>
+  runAction(async () => {
+    unused.value = await engine()!.listUnusedDownloads();
+  });
+const onDeleteUnused = () =>
+  runAction(async () => {
+    await engine()!.deleteUnusedDownloads(unused.value!.songs.map((s) => s.id));
+    unused.value = null;
+  });
+const setCleanAutomatically = (clean_downloads: boolean) => runAction(() => engine()!.updateSettings({ clean_downloads }));
 
 async function onTogglePlaylistPicker() {
   showPlaylistPicker.value = !showPlaylistPicker.value;
@@ -410,6 +440,53 @@ onUnmounted(() => {
               </button>
             </div>
           </template>
+        </div>
+
+        <div class="st-head">Clean Up</div>
+        <div class="st-group">
+          <div class="st-tile">
+            <div class="st-text">
+              <div class="st-title">Songs Not in a Playlist or Your Library</div>
+              <div class="st-desc">{{ cleanText }}</div>
+            </div>
+            <div class="cl-inline">
+              <button v-if="unused" class="cl-btn" :disabled="busy" @click="unused = null">
+                {{ unused.songs.length ? "Keep Them" : "Done" }}
+              </button>
+              <button v-if="unused?.songs.length" class="cl-btn cl-btn--danger" :disabled="busy" @click="onDeleteUnused">
+                {{ sync.cleaning ? "Deleting…" : `Delete ${songs(unused.songs.length)}` }}
+              </button>
+              <button v-if="!unused" class="cl-btn" :disabled="busy || sync.cleaning" @click="onFindUnused">
+                {{ sync.cleaning ? "Checking…" : "Check…" }}
+              </button>
+            </div>
+          </div>
+          <div v-if="unused?.songs.length" class="cl-unused">
+            <div v-for="s in unused.songs" :key="s.id" class="st-tile">
+              <div class="st-text">
+                <div class="st-title">{{ s.title }}</div>
+                <div class="st-desc">{{ [s.artist, s.album].filter(Boolean).join(" · ") }}</div>
+              </div>
+              <span class="st-desc">{{ formatBytes(s.bytes) }}</span>
+            </div>
+          </div>
+          <div class="st-tile">
+            <div class="st-text">
+              <div class="st-title">Clean Automatically</div>
+              <div class="st-desc">
+                Deletes these songs once a day, but not ones downloaded in the last day. This includes songs you downloaded
+                without adding them to your library, unless you chose a folder for them. If it would delete a large share of
+                your downloads, it asks you to check first.
+              </div>
+              <div v-if="sync.clean_error" class="st-desc cl-error">{{ sync.clean_error }}</div>
+            </div>
+            <StSwitch
+              label="Clean automatically"
+              :model-value="state.engineSettings?.clean_downloads ?? false"
+              :disabled="busy || !state.engineSettings"
+              @update:model-value="setCleanAutomatically"
+            />
+          </div>
         </div>
       </template>
 

@@ -114,6 +114,8 @@ pub struct EngineSettings {
     pub output_device: String,
     /// How often synced playlists are checked in the background, in minutes (0 = manual only).
     pub playlist_sync_interval_mins: u32,
+    /// Once a day, delete downloaded songs that are in no playlist and not in the library.
+    pub clean_downloads: bool,
     /// Soloveyko models that time lyrics: the main one, then any asked for a second opinion. Empty for
     /// the best one installed.
     pub lyrics_aligners: Vec<String>,
@@ -142,6 +144,7 @@ impl Default for EngineSettings {
             output_mode: OutputMode::System,
             output_device: String::new(),
             playlist_sync_interval_mins: 15,
+            clean_downloads: false,
             lyrics_aligners: Vec::new(),
             lyrics_separator: String::new(),
             lyrics_singers: false,
@@ -176,6 +179,7 @@ pub struct SettingsPatch {
     pub output_mode: Option<OutputMode>,
     pub output_device: Option<String>,
     pub playlist_sync_interval_mins: Option<u32>,
+    pub clean_downloads: Option<bool>,
     pub lyrics_aligners: Option<Vec<String>>,
     pub lyrics_separator: Option<String>,
     pub lyrics_singers: Option<bool>,
@@ -277,6 +281,9 @@ impl SettingsStore {
                 return Err(SettingsError::Invalid("Playlist sync interval must be between 0 and 1440 minutes".into()));
             }
             next.playlist_sync_interval_mins = mins;
+        }
+        if let Some(clean) = patch.clean_downloads {
+            next.clean_downloads = clean;
         }
         if let Some(aligners) = patch.lyrics_aligners {
             next.lyrics_aligners = aligners;

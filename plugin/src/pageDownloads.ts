@@ -241,6 +241,7 @@ export class PageDownloads {
       () => [
         losslessState.playlistSync.syncing,
         losslessState.playlistSync.last_synced_at_ms,
+        losslessState.playlistSync.last_cleaned_at_ms,
         losslessState.playlistSync.playlists.map((p) => `${p.id}:${p.last_error ?? ""}`).join(","),
       ].join("|"),
       () => {
