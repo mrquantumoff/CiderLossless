@@ -145,6 +145,7 @@ export async function syncCurrentLyrics({ singers = false } = {}): Promise<void>
     storefront: ciderStorefront() ?? undefined,
     lyrics: shown?.text || undefined,
     lrc: shown?.lrc || undefined,
+    ttml: (shown?.wordTimed && shown.ttml) || undefined,
     singers,
   });
 }

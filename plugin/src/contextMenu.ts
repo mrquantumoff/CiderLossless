@@ -3,8 +3,8 @@ import { currentContainer } from "./cider";
 // Which song, album or playlist a menu of Cider belongs to. Cider 4.1 hands a plugin's menu entry the
 // entry itself instead of the item, and album cards carry no ID in the page. But whenever Cider opens
 // a menu, and already when the right button goes down, it asks Apple whether that item is a favorite
-// and in the library. So the item is the one Cider last asked about before the menu opened. Rows do
-// have their ID in the page, which helps when Cider still knew the answer and didn't ask again.
+// and in the library. So the item is the one Cider last asked about before the menu opened. A song's
+// row has its ID in the page, but the album and artist names in it open menus of their own.
 
 export interface MediaRef {
   type: string;
@@ -31,6 +31,9 @@ const GIVE_UP_MS = 2500;
 const POLL_MS = 50;
 
 const CARD = ".mediaitem-card, .ri-shelf-item, .hero-card, .powerswoosh, [data-item-id]";
+/** Names in a song's row that open the menu of the album or artist instead. */
+const LINK =
+  ".albumLink, .artist-text, .title-album, .album-section > .title-with-badges, .artist-section > .title-with-badges";
 const HEADER = ".album-playback-actions";
 
 const gestures: Gesture[] = [];
@@ -52,7 +55,7 @@ export function askedItem(href: string): MediaRef | null {
 }
 
 function anchor(target: Element): Element {
-  return target.closest(CARD) ?? target;
+  return target.closest(`${LINK}, ${CARD}`) ?? target;
 }
 
 function remember(gesture: Gesture) {
@@ -65,6 +68,8 @@ function noteRequest(href: string, time: number) {
   const gesture = item && [...gestures].reverse().find((g) => g.time <= time);
   if (!item || !gesture || time - gesture.time > ASKS_WITHIN_MS) return;
   const el = anchor(gesture.target);
+  // The press also makes the row around an album's name ask about its song.
+  if (el.matches(LINK) && /songs|music-videos/.test(item.type)) return;
   // Requests are reported when they finish. The one that started last is the menu's own.
   if ((askedAbout.get(el)?.time ?? -1) <= time) askedAbout.set(el, { ...item, time });
 }
@@ -103,16 +108,14 @@ export async function contextMenuItem(): Promise<MediaRef | null> {
   if (!gesture) return null;
   const el = anchor(gesture.target);
   const { itemId, itemType } = (el as HTMLElement).dataset;
+  if (itemId && itemType) return { type: itemType, id: itemId };
   for (let waited = 0; waited < GIVE_UP_MS; waited += POLL_MS) {
     const asked = askedAbout.get(el);
     const fresh = asked && asked.time >= gesture.time;
     if (fresh || (asked && waited >= SETTLE_MS && gesture.time - asked.time < REMEMBERED_MS)) {
       return { type: asked.type, id: asked.id };
     }
-    if (waited >= SETTLE_MS) {
-      if (itemId && itemType) return { type: itemType, id: itemId };
-      if (gesture.target.closest(HEADER)) return currentContainer();
-    }
+    if (waited >= SETTLE_MS && gesture.target.closest(HEADER)) return currentContainer();
     await new Promise((resolve) => setTimeout(resolve, POLL_MS));
   }
   return null;

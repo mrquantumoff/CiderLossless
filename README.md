@@ -99,7 +99,7 @@ Some songs only have plain-text lyrics, or lyrics that are timed line by line. [
 
 When two rappers or singers share a song, Soloveyko can tell their voices apart, and Cider then shows one on the left and the other on the right. This needs a version of Soloveyko newer than 0.10, a vocal separator, and ReDimNet-M (20 MB) from its Models panel.
 
-- **For the song that is playing**, choose *Identify rappers* on the volume menu's Lossless page. Lyrics that already have a time for each word keep their times; others are timed first.
+- **For the song that is playing**, choose *Identify rappers* on the volume menu's Lossless page. Lyrics that already have a time for each word keep their times, except those from Musixmatch; others are timed first.
 - **For every song by two artists** whose lyrics are being timed, turn on *Settings → Word-by-word lyrics → Identify rappers automatically*.
 
 Use it on songs with two performers. Soloveyko splits the lines of a solo song too, and gets about 1 line in 12 wrong. Whoever is heard first is on the left; names aren't shown. To go back, pick another lyrics source in Cider. `.lrc` files can't say who performs a line, so they stay the same.

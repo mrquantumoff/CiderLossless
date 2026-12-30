@@ -59,7 +59,7 @@ beforeEach(() => {
   document.body.innerHTML = `
     <div class="mediaitem-card" id="card" item-type="albums"><img></div>
     <div class="mediaitem-card" id="other" item-type="albums"><img></div>
-    <div class="ri-list-item" id="row" data-item-id="i.abc" data-item-type="library-songs"><span></span></div>
+    <div class="ri-list-item" id="row" data-item-id="i.abc" data-item-type="library-songs"><span></span><a class="albumLink"></a></div>
     <button id="entry"></button>`;
 });
 afterEach(() => vi.useRealTimers());
@@ -96,10 +96,24 @@ it("waits for an answer that is still on its way", async () => {
 });
 
 it("takes the menu's own item when the row around it was asked about too", async () => {
-  openMenu($("#row span"));
+  openMenu($("#row .albumLink"));
   asks("catalog/tr/albums/9", now + 40);
   asks("me/library/songs/i.abc", now + 2);
   expect(await settled(contextMenuItem())).toEqual({ type: "albums", id: "9" });
+});
+
+it("tells a song from the album named in its row, also when Cider still knows one of them", async () => {
+  openMenu($("#row .albumLink"));
+  asks("me/library/songs/i.abc", now + 2);
+  asks("catalog/tr/albums/9", now + 40);
+  now += 2000;
+  press($("#row span"));
+  contextMenuOpening();
+  expect(await settled(contextMenuItem())).toEqual({ type: "library-songs", id: "i.abc" });
+
+  openMenu($("#row .albumLink"));
+  asks("me/library/songs/i.abc", now + 2);
+  expect(await settled(contextMenuItem())).toBeNull();
 });
 
 it("remembers a card whose menu is reopened, but not for another card or for long", async () => {

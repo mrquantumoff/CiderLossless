@@ -12,7 +12,7 @@ const TTML = `<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org
 <p begin="1:05.250" end="1:07.000" ttm:agent="v2"><span begin="1:05.250" end="1:07.000">Bye</span></p>
 </div></body></tt>`;
 
-/** Cider's lyrics cache, as far as the plugin relies on it. */
+/** Cider's lyrics cache, as far as the plugin relies on it. Like Cider's, it keeps timed lyrics it has settled on. */
 function fakeLyricStore() {
   const listeners: ((action: { name: string; args: any[] }) => void)[] = [];
   const entries: Record<string, any> = {};
@@ -24,9 +24,13 @@ function fakeLyricStore() {
     $onAction: (fn: any) => listeners.push(fn),
     getLyrics: (id: string) => entries[id],
     addLyrics(entry: any, how: any) {
+      const settled = store.decisions[entry.songId];
+      const sameSearch = settled && (how.pick ? settled.provider === how.pref : settled.pref === how.pref);
+      if (!sameSearch || (entry.info.timingType !== "None" && settled.timingType === "None")) {
+        entries[entry.songId] = entry;
+        store.decisions[entry.songId] = { ...entry.info, pref: how.pref };
+      }
       listeners.forEach((fn) => fn({ name: "addLyrics", args: [entry, how] }));
-      entries[entry.songId] = entry;
-      store.decisions[entry.songId] = { ...entry.info, pref: how.pref };
     },
     recordMiss: (...args: any[]) => listeners.forEach((fn) => fn({ name: "recordMiss", args })),
   };
@@ -81,6 +85,7 @@ it.each(["None", "Line"])("replaces lyrics with %s timing once Cider settles on 
   expect(store.decisions["1"]).toMatchObject({ timingType: "Word", contributorName: "Soloveyko", pref: "Apple Music" });
   expect(store.refreshTrackId).toBe("1");
   expect(store.refreshNonce).toBe(1);
+  expect(engine.syncedLyrics).toHaveBeenCalledTimes(1);
 });
 
 it("fills in lyrics Cider could not find", async () => {
@@ -106,6 +111,7 @@ it("replaces word-by-word lyrics only when its own add who performs each line", 
   expect(store.decisions["1"].contributorName).toBe("Soloveyko");
   expect(store.refreshNonce).toBe(1);
 
+  delete store.decisions["1"];
   const duet = { ...lyrics("1", "Word"), lyrics: [{ text: "Hey", start: 1, isDuet: true }] };
   store.addLyrics(duet, { pref: "auto", retryable: [] });
   await settle();

@@ -750,10 +750,13 @@ export function ciderLyrics(songId: string): {
   text: string;
   /** The lines with their times as LRC, if Cider has them. */
   lrc: string | null;
+  /** The TTML they came from. Musixmatch's have none. */
+  ttml: string | null;
 } | null {
   const decision = lyricStore()?.decisions?.[songId];
   if (!decision) return null;
-  const lines = ((lyricStore()?.getLyrics?.(songId)?.lyrics ?? []) as AnyRecord[])
+  const entry = lyricStore()?.getLyrics?.(songId);
+  const lines = ((entry?.lyrics ?? []) as AnyRecord[])
     .filter((l) => !l.isCredit && l.text)
     .map((l) => ({ text: String(l.text).trim(), start: Number(l.start), duet: l.isDuet === true }));
   // LRC readers sort lines by their time, so times that are missing or out of order would jumble them.
@@ -764,6 +767,7 @@ export function ciderLyrics(songId: string): {
     preference: String(decision.pref),
     text: lines.map((l) => l.text).join("\n"),
     lrc: decision.timingType !== "None" && inOrder ? lines.map((l) => `[${lrcTime(l.start)}]${l.text}`).join("\n") : null,
+    ttml: typeof entry?.ttml === "string" && entry.ttml ? entry.ttml : null,
   };
 }
 
@@ -795,6 +799,8 @@ export function showTimedLyrics(
 ) {
   const store = lyricStore();
   if (typeof store?.addLyrics !== "function") return;
+  // Cider turns down lyrics from another source once it has settled on timed ones.
+  delete store.decisions?.[songId];
   store.addLyrics(
     {
       songId,
@@ -810,7 +816,7 @@ export function showTimedLyrics(
         contributorName: lyrics.credit,
       },
     },
-    { pref: preference, retryable: [] }
+    { pref: preference, pick: true, retryable: [] }
   );
   store.refreshTrackId = songId;
   store.refreshNonce++;
