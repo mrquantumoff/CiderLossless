@@ -64,9 +64,9 @@ pub struct KnownSongs {
     pub ids: HashSet<String>,
     /// The same recording can be in the library under another ID, for example from a re-released album.
     isrcs: HashSet<String>,
-    /// Titles and artists of songs that aren't on Apple Music, or no longer are.
+    /// Titles and artists of songs that aren't on Apple Music, or no longer are under the same ID.
     unmatched: HashSet<(String, String)>,
-    /// Apple Music listed fewer songs than it says there are.
+    /// Apple Music listed fewer songs or playlists than it says there are.
     pub incomplete: bool,
 }
 
@@ -78,15 +78,14 @@ impl KnownSongs {
         let catalog = item.relationships.as_ref().and_then(|r| r.catalog.as_ref()).and_then(|c| c.data.first());
         let isrcs = [item.attributes.isrc.as_deref(), catalog.and_then(|c| c.attributes.isrc.as_deref())];
         self.isrcs.extend(isrcs.into_iter().flatten().map(str::to_ascii_uppercase));
-        match resolve_item(item) {
-            Some(track) => {
-                self.ids.insert(track.track_id);
-                self.ids.extend(catalog.map(|c| c.id.clone()).filter(|id| is_catalog_id(id)));
-            }
-            None => {
-                let ApiMediaAttributes { name, artist_name, .. } = &item.attributes;
-                self.unmatched.extend(title_and_artist(name.as_deref(), artist_name.as_deref()));
-            }
+        self.ids.extend(resolve_item(item).map(|track| track.track_id));
+        self.ids.extend(
+            [Some(&item.id), catalog.map(|c| &c.id)].into_iter().flatten().filter(|id| !id.is_empty()).cloned(),
+        );
+        // Apple still lists songs whose ID it retired, but not which song has replaced them.
+        if catalog.is_none() {
+            let ApiMediaAttributes { name, artist_name, .. } = &item.attributes;
+            self.unmatched.extend(title_and_artist(name.as_deref(), artist_name.as_deref()));
         }
     }
 
@@ -265,13 +264,14 @@ pub async fn fetch_album_tracks(
     .await
 }
 
+/// The library's playlists, and whether that is all of them.
 pub async fn fetch_library_playlists(
     catalog: &CatalogClient,
     music_user_token: &str,
     override_dev_token: Option<&str>,
     language: &str,
     cancel: &AtomicBool,
-) -> Result<Vec<LibraryPlaylist>, LibraryError> {
+) -> Result<(Vec<LibraryPlaylist>, bool), LibraryError> {
     if music_user_token.trim().is_empty() {
         return Err(LibraryError::AuthRequired);
     }
@@ -279,7 +279,7 @@ pub async fn fetch_library_playlists(
     let mut seen_ids = HashSet::new();
     let mut playlists = Vec::new();
     let auth = Auth { music_user_token: Some(music_user_token), override_dev_token };
-    fetch_pages(catalog, start_url, auth, false, language, cancel, |page| {
+    let all = fetch_pages(catalog, start_url, auth, false, language, cancel, |page| {
         for item in page.data {
             let id = item.id.trim().to_string();
             if id.is_empty() || !seen_ids.insert(id.clone()) {
@@ -296,7 +296,7 @@ pub async fn fetch_library_playlists(
     })
     .await?;
 
-    Ok(playlists)
+    Ok((playlists, all == Some(true)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -391,12 +391,10 @@ async fn fetch_paginated_tracks(
     let mut skipped_unmatched = 0usize;
     let mut total_hint: Option<usize> = None;
     let mut known = KnownSongs::default();
-    let mut listed = 0usize;
 
     let auth = Auth { music_user_token, override_dev_token };
-    fetch_pages(catalog, start_url.to_string(), auth, include_catalog, language, cancel, |page| {
+    let all = fetch_pages(catalog, start_url.to_string(), auth, include_catalog, language, cancel, |page| {
         total_hint = total_hint.or(page.total());
-        listed += page.data.len();
         for item in &page.data {
             known.note(item);
             match resolve_item(item) {
@@ -412,7 +410,8 @@ async fn fetch_paginated_tracks(
     })
     .await?;
 
-    known.incomplete = total_hint.is_some_and(|total| listed < total);
+    // Only catalog playlists and albums come without a length.
+    known.incomplete = !all.unwrap_or(!include_catalog);
     Ok(ScanResult { tracks, skipped_unmatched, known })
 }
 
@@ -423,7 +422,8 @@ struct Auth<'a> {
 }
 
 /// Passes every page of a list to `on_page`, in order. The first page tells how long the list is,
-/// so that the others can be fetched at the same time.
+/// so that the others can be fetched at the same time. Returns whether that was the whole list, if
+/// its length is known.
 async fn fetch_pages(
     catalog: &CatalogClient,
     start_url: String,
@@ -432,10 +432,16 @@ async fn fetch_pages(
     language: &str,
     cancel: &AtomicBool,
     mut on_page: impl FnMut(ApiPageResp) + Send,
-) -> Result<(), LibraryError> {
+) -> Result<Option<bool>, LibraryError> {
+    let mut listed = 0;
+    let mut on_page = |page: ApiPageResp| {
+        listed += page.data.len();
+        on_page(page);
+    };
     let first = fetch_page(catalog, start_url, auth, cancel).await?;
+    let total = first.total();
     let mut next = first.next_url(include_catalog, language);
-    let rest = next.as_deref().map(|next| following_pages(next, first.total())).unwrap_or_default();
+    let rest = next.as_deref().map(|next| following_pages(next, total)).unwrap_or_default();
     let mut seen_urls: HashSet<String> = rest.iter().cloned().collect();
     on_page(first);
 
@@ -451,7 +457,7 @@ async fn fetch_pages(
         next = page.next_url(include_catalog, language);
         on_page(page);
     }
-    Ok(())
+    Ok(total.map(|total| listed >= total))
 }
 
 async fn fetch_page(
@@ -609,6 +615,16 @@ mod tests {
                     "attributes": {
                         "name": "Catalog Song"
                     }
+                },
+                {
+                    "id": "i.retired",
+                    "type": "library-songs",
+                    "attributes": {
+                        "name": "Retired",
+                        "artistName": "Me",
+                        "playParams": { "id": "i.retired", "catalogId": "555" }
+                    },
+                    "relationships": { "catalog": { "data": [] } }
                 }
             ]
         }"#;
@@ -628,7 +644,7 @@ mod tests {
             }
         }
 
-        assert_eq!(resolved.len(), 3);
+        assert_eq!(resolved.len(), 4);
         assert_eq!(resolved[0].track_id, "111222");
         assert_eq!(resolved[0].title.as_deref(), Some("Song A"));
         assert_eq!(resolved[1].track_id, "333444");
@@ -648,7 +664,10 @@ mod tests {
         assert!(known.has("7", &entry("Song A", None, &["999888"])));
         assert!(known.has("7", &entry("Song B (Reissue)", Some("USAAA0000001"), &[])));
         assert!(known.has("7", &entry("personal upload", None, &[])));
-        assert!(!known.has("7", &entry("Song A", Some("USAAA0000002"), &["8"])));
+        // Downloaded under the ID that Apple has given the song since.
+        assert!(known.has("7", &entry("Retired", None, &[])));
+        assert!(known.has("7", &entry("Renamed", None, &["i.retired"])));
+        assert!(!known.has("7", &entry("Song B", Some("USAAA0000002"), &["8"])));
 
         let next = normalize_next_url(page.next.as_deref().unwrap(), true, "en-US").unwrap();
         assert!(next.starts_with("https://amp-api.music.apple.com/v1/me/library/songs?"));

@@ -1035,6 +1035,7 @@ mod tests {
             Arc::clone(&drm),
             Arc::clone(&downloads),
             Arc::clone(&playback),
+            Arc::clone(&streams),
             false,
         );
         let lyric_sync = LyricSyncManager::new(

@@ -27,6 +27,7 @@ use crate::download_index::{has_apple_music_id, DownloadIndex, IndexEntry};
 use crate::drm::DrmManager;
 use crate::playback::PlaybackManager;
 use crate::settings::SettingsStore;
+use crate::stream::StreamManager;
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// How soon automatic cleaning tries again after Apple Music couldn't be reached.
@@ -77,7 +78,7 @@ pub struct PlaylistSyncStatus {
     pub last_cleaned_at_ms: Option<u64>,
     /// How many songs the last cleaning deleted.
     pub last_cleaned: usize,
-    /// Why automatic cleaning deleted nothing.
+    /// Why automatic cleaning deleted nothing, or the last cleaning not everything.
     pub clean_error: Option<String>,
 }
 
@@ -157,6 +158,7 @@ pub struct PlaylistSyncManager {
     drm: Arc<DrmManager>,
     downloads: Arc<DownloadManager>,
     playback: Arc<PlaybackManager>,
+    streams: Arc<StreamManager>,
     state: Mutex<SyncRuntimeState>,
     /// Held while songs may be deleted, so that syncing and cleaning take turns.
     turn: tokio::sync::Mutex<()>,
@@ -212,6 +214,7 @@ fn build_status(st: &SyncRuntimeState) -> PlaylistSyncStatus {
 }
 
 impl PlaylistSyncManager {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         state_path: PathBuf,
         settings: Arc<SettingsStore>,
@@ -219,6 +222,7 @@ impl PlaylistSyncManager {
         drm: Arc<DrmManager>,
         downloads: Arc<DownloadManager>,
         playback: Arc<PlaybackManager>,
+        streams: Arc<StreamManager>,
         spawn_loop: bool,
     ) -> Arc<Self> {
         let saved = load_saved(&state_path);
@@ -233,6 +237,7 @@ impl PlaylistSyncManager {
             drm,
             downloads,
             playback,
+            streams,
             state: Mutex::new(SyncRuntimeState {
                 saved,
                 syncing: false,
@@ -362,6 +367,16 @@ impl PlaylistSyncManager {
 
     /// Wakes the background loop, e.g. after `playlist_sync_interval_mins` changes.
     pub fn wake(&self) {
+        if !self.settings.get().clean_downloads {
+            let had_error = {
+                let mut st = self.state.lock().unwrap();
+                st.clean_after_ms = 0;
+                st.clean_error.take().is_some()
+            };
+            if had_error {
+                self.emit();
+            }
+        }
         self.notify.notify_one();
     }
 
@@ -373,7 +388,10 @@ impl PlaylistSyncManager {
         let token = self.drm.music_user_token().ok_or(DownloadError::NoMusicToken)?;
         let language = self.settings.get().language;
         let cancel = AtomicBool::new(false);
-        fetch_library_playlists(&self.catalog, &token, None, &language, &cancel).await.map_err(map_lib_err)
+        fetch_library_playlists(&self.catalog, &token, None, &language, &cancel)
+            .await
+            .map(|(playlists, _)| playlists)
+            .map_err(map_lib_err)
     }
 
     fn spawn_sync_loop(mgr: Arc<Self>) {
@@ -438,6 +456,10 @@ impl PlaylistSyncManager {
         let _turn = self.turn.lock().await;
         self.set_cleaning(true);
         let found = self.find_unused(None).await;
+        if found.is_ok() {
+            // The user sees the songs now, whatever kept automatic cleaning from deleting them.
+            self.state.lock().unwrap().clean_error = None;
+        }
         self.set_cleaning(false);
         found.map(|(unused, _)| unused).map_err(map_lib_err)
     }
@@ -492,11 +514,10 @@ impl PlaylistSyncManager {
     /// Finds the unused songs that were saved more than `min_age` ago, and what is in the library.
     async fn find_unused(&self, min_age: Option<Duration>) -> Result<(UnusedSongs, KnownSongs), LibraryError> {
         // Songs downloaded while the library is being read may be new in it.
-        let index = self.downloads.index();
-        let entries = index.entries();
+        let entries = self.downloads.index().entries();
         let known = self.known_songs().await?;
         let dir = self.settings.get().resolved_download_dir();
-        let search = move || (unused_songs(entries, &known, &dir, &index, min_age), known);
+        let search = move || (unused_songs(entries, &known, &dir, min_age), known);
         tokio::task::spawn_blocking(search).await.map_err(|e| LibraryError::InvalidInput(e.to_string()))
     }
 
@@ -508,6 +529,7 @@ impl PlaylistSyncManager {
         let token = self.drm.music_user_token();
         let cancel = AtomicBool::new(false);
         let playlists = self.state.lock().unwrap().saved.playlists.clone();
+        let read: HashSet<String> = playlists.iter().map(|p| p.id.clone()).collect();
         let mut synced = KnownSongs::default();
         for playlist in playlists {
             synced.ids.extend(playlist.track_ids);
@@ -532,10 +554,19 @@ impl PlaylistSyncManager {
                 &cancel,
             )
             .await?;
-        if known.incomplete || known.ids.is_empty() {
+        if known.ids.is_empty() {
             return Err(LibraryError::Incomplete);
         }
+        let added = self.state.lock().unwrap().saved.playlists.iter().any(|p| !read.contains(&p.id));
+        if added {
+            return Err(LibraryError::InvalidInput("A playlist was added during the check. Try again.".into()));
+        }
         Ok(known)
+    }
+
+    /// Songs whose files must stay where they are for now.
+    fn playing(&self) -> Vec<String> {
+        self.playback.current_track_id().into_iter().chain(self.streams.tracks_from_downloads()).collect()
     }
 
     fn delete_unused(&self, songs: &[UnusedSong], known: &KnownSongs) {
@@ -543,7 +574,7 @@ impl PlaylistSyncManager {
         let outcome = delete_orphaned_tracks(
             &ids,
             known,
-            self.playback.current_track_id().as_deref(),
+            &self.playing(),
             &self.settings.get().resolved_download_dir(),
             &self.downloads.index(),
             |id, aliases| self.downloads.purge_track(id, aliases),
@@ -551,7 +582,11 @@ impl PlaylistSyncManager {
         info!(deleted = outcome.removed, "Cleaned downloads that are in no playlist and not in the library");
         let saved = {
             let mut st = self.state.lock().unwrap();
-            st.clean_error = None;
+            let kept = outcome.deferred.len();
+            st.clean_error = (kept > 0).then(|| {
+                let songs = if kept == 1 { "song is" } else { "songs are" };
+                format!("{kept} {songs} still there: playing, played just now, or in use by another program.")
+            });
             st.saved.last_cleaned_at_ms = Some(unix_ms());
             st.saved.last_cleaned = outcome.removed;
             st.saved.clone()
@@ -611,7 +646,13 @@ impl PlaylistSyncManager {
             .await
             {
                 Ok(scan) => {
-                    let current_ids: Vec<String> = scan.tracks.iter().map(|t| t.track_id.clone()).collect();
+                    let mut current_ids: Vec<String> = scan.tracks.iter().map(|t| t.track_id.clone()).collect();
+                    if scan.known.incomplete {
+                        warn!(playlist = %playlist.id, "Apple Music only listed part of a synced playlist");
+                        all_fetched = false;
+                        let listed: HashSet<String> = current_ids.iter().cloned().collect();
+                        current_ids.extend(playlist.track_ids.iter().filter(|id| !listed.contains(*id)).cloned());
+                    }
                     let current_set: HashSet<&str> = current_ids.iter().map(String::as_str).collect();
                     for id in &current_ids {
                         active_in_synced.insert(id.clone());
@@ -737,12 +778,11 @@ impl PlaylistSyncManager {
                 {
                     Ok(known) => {
                         let download_dir = self.settings.get().resolved_download_dir();
-                        let playing_id = self.playback.current_track_id();
                         let index = self.downloads.index();
                         let outcome = delete_orphaned_tracks(
                             &pending_candidates,
                             &known,
-                            playing_id.as_deref(),
+                            &self.playing(),
                             &download_dir,
                             &index,
                             |cat_id, aliases| self.downloads.purge_track(cat_id, aliases),
@@ -782,7 +822,7 @@ impl PlaylistSyncManager {
     /// 2) all Apple Music Library Songs, and
     /// 3) all Apple Music Library Playlists.
     ///
-    /// Fails closed (returns Err) if any required fetch fails so no song is deleted on partial data.
+    /// Fails closed (returns Err) if any required fetch fails or is incomplete, so no song is deleted on partial data.
     async fn collect_all_library_and_playlist_songs(
         &self,
         storefront: &str,
@@ -801,7 +841,9 @@ impl PlaylistSyncManager {
         let playlist_songs = async {
             let mut known = KnownSongs::default();
             let mut fetches = Vec::new();
-            for pl in fetch_library_playlists(&self.catalog, token, None, language, cancel).await? {
+            let (playlists, all) = fetch_library_playlists(&self.catalog, token, None, language, cancel).await?;
+            known.incomplete = !all;
+            for pl in playlists {
                 match already_fetched_library_playlists.get(&pl.id) {
                     Some(songs) => known.merge(songs.clone()),
                     None => fetches.push(async move {
@@ -820,6 +862,9 @@ impl PlaylistSyncManager {
         let (library_songs, playlist_songs) = tokio::try_join!(library_songs, playlist_songs)?;
         known.merge(library_songs.known);
         known.merge(playlist_songs);
+        if known.incomplete {
+            return Err(LibraryError::Incomplete);
+        }
         Ok(known)
     }
 }
@@ -838,29 +883,28 @@ fn unused_songs(
     entries: Vec<(String, IndexEntry)>,
     known: &KnownSongs,
     download_dir: &Path,
-    index: &DownloadIndex,
     min_age: Option<Duration>,
 ) -> UnusedSongs {
-    let canonical_root = std::fs::canonicalize(download_dir).ok();
     let mut found = UnusedSongs::default();
+    let Ok(root) = std::fs::canonicalize(download_dir) else { return found };
+    let used = files_in_use(&entries, known);
+    let mut files = HashSet::new();
     let mut by_path = BTreeMap::new();
-    for (id, entry) in entries {
-        let path = PathBuf::from(&entry.path);
-        if entry.own_folder || !is_inside_download_dir(&path, download_dir, canonical_root.as_deref()) {
+    for (id, entry) in entries.into_iter().filter(|(_, e)| !e.own_folder) {
+        let Ok(path) = std::fs::canonicalize(&entry.path) else { continue };
+        let Some(meta) = std::fs::metadata(&path).ok().filter(|m| m.is_file() && path.starts_with(&root)) else {
             continue;
-        }
-        found.total += 1;
-        let used = known.has(&id, &entry)
-            || index.entries_sharing_path(&entry.path, &id).iter().any(|(other, e)| known.has(other, e));
-        let Some(meta) = std::fs::metadata(&path).ok().filter(|m| !used && m.is_file()) else { continue };
+        };
+        files.insert(path.clone());
         // A file whose age is unknown counts as new.
         let age = meta.modified().ok().and_then(|t| t.elapsed().ok()).unwrap_or_default();
-        if min_age.is_none_or(|min| age >= min) {
+        if !used.contains(&path) && min_age.is_none_or(|min| age >= min) {
             by_path.insert(path, (id, entry, meta.len()));
         }
     }
+    found.total = files.len();
     for (path, (id, entry, bytes)) in by_path {
-        if entry.written || has_apple_music_id(&path) {
+        if is_where_downloads_go(&path, &root) && (entry.written || has_apple_music_id(&path)) {
             let IndexEntry { title, artist, album, .. } = entry;
             found.songs.push(UnusedSong { id, title, artist, album, bytes });
         } else {
@@ -870,10 +914,23 @@ fn unused_songs(
     found
 }
 
+/// The files of songs that are in `known` or that the user chose a folder for. Two songs can have the
+/// same file, and the index can have different paths to it.
+fn files_in_use(entries: &[(String, IndexEntry)], known: &KnownSongs) -> HashSet<PathBuf> {
+    let used = entries.iter().filter(|(id, e)| e.own_folder || known.has(id, e));
+    used.filter_map(|(_, e)| std::fs::canonicalize(&e.path).ok()).collect()
+}
+
+/// Downloads go to `Artist/Album/song`. A song anywhere else may be a copy in a folder the user chose,
+/// which the index doesn't always know.
+fn is_where_downloads_go(path: &Path, root: &Path) -> bool {
+    path.strip_prefix(root).is_ok_and(|p| p.components().count() == 3)
+}
+
 fn delete_orphaned_tracks(
     candidates: &[String],
     known: &KnownSongs,
-    playing_track_id: Option<&str>,
+    playing: &[String],
     download_dir: &Path,
     index: &DownloadIndex,
     mut on_purged: impl FnMut(&str, &[String]),
@@ -881,6 +938,7 @@ fn delete_orphaned_tracks(
     let mut removed = 0usize;
     let mut deferred = Vec::new();
     let canonical_root = std::fs::canonicalize(download_dir).ok();
+    let used = files_in_use(&index.entries(), known);
 
     for candidate in candidates {
         let Some((canonical_id, entry)) = index.in_library(candidate) else {
@@ -891,8 +949,8 @@ fn delete_orphaned_tracks(
             continue;
         }
 
-        let is_playing = playing_track_id
-            .is_some_and(|pid| pid == canonical_id || pid == candidate || entry.aliases.iter().any(|a| a == pid));
+        let is_playing =
+            playing.iter().any(|pid| *pid == canonical_id || pid == candidate || entry.aliases.contains(pid));
         if is_playing {
             info!(track = %canonical_id, "Deferring deletion of currently playing track");
             deferred.push(candidate.clone());
@@ -900,9 +958,8 @@ fn delete_orphaned_tracks(
         }
 
         // If another kept catalog entry points at the exact same file on disk, keep the file.
-        let shared_with_kept =
-            index.entries_sharing_path(&entry.path, &canonical_id).iter().any(|(id, e)| known.has(id, e));
-        if shared_with_kept {
+        let file = std::fs::canonicalize(&entry.path).ok();
+        if file.as_ref().is_some_and(|file| used.contains(file)) {
             info!(
                 track = %canonical_id,
                 path = %entry.path,
@@ -921,6 +978,11 @@ fn delete_orphaned_tracks(
                 root = %download_dir.display(),
                 "Refusing to delete file outside download folder"
             );
+            continue;
+        }
+
+        if !file.zip(canonical_root.as_deref()).is_some_and(|(file, root)| is_where_downloads_go(&file, root)) {
+            info!(track = %canonical_id, path = %audio_path.display(), "Keeping a song in a folder of its own");
             continue;
         }
 
@@ -1036,33 +1098,44 @@ mod tests {
             write_song(&path);
             index.record(id, None, IndexEntry { own_folder, written, ..make_entry(&path, vec![]) });
         };
-        add("1", "A/unused.wav", true, false);
-        add("2", "A/in library.wav", true, false);
-        add("3", "A/the user's own.wav", false, false);
-        add("4", "Mix/chosen folder.wav", true, true);
+        add("1", "A/A/unused.wav", true, false);
+        add("2", "A/A/in library.wav", true, false);
+        add("3", "A/A/the user's own.wav", false, false);
+        add("4", "Mix/A/A/chosen folder.wav", true, true);
         add("5", "../elsewhere.wav", true, false);
         // Two IDs for one file: unused if both are, used if one is.
-        add("6", "B/shared.wav", true, false);
-        add("7", "B/shared.wav", true, false);
-        add("8", "B/shared with library.wav", true, false);
-        add("9", "B/shared with library.wav", true, false);
+        add("6", "B/B/shared.wav", true, false);
+        add("7", "B/B/shared.wav", true, false);
+        add("8", "B/../B/B/shared with library.wav", true, false);
+        add("9", "B/B/shared with library.wav", true, false);
+        // The index lost track of the user's choice of folder.
+        add("10", "Mix/A/A/copy.wav", true, false);
+        // Its file is gone.
+        let gone = make_entry(&dir.join("A/A/gone.wav"), vec![]);
+        index.record("11", None, IndexEntry { written: true, ..gone });
 
         let known = KnownSongs::from(HashSet::from(["2", "9"].map(String::from)));
-        let found = unused_songs(index.entries(), &known, &dir, &index, None);
-        assert_eq!((found.songs.len(), found.foreign), (2, 1), "{found:?}");
+        let found = unused_songs(index.entries(), &known, &dir, None);
+        assert_eq!((found.songs.len(), found.foreign, found.total), (2, 2, 6), "{found:?}");
         assert_eq!(found.songs[0].id, "1");
         assert!(found.songs[0].bytes > 40);
         assert!(["6", "7"].contains(&found.songs[1].id.as_str()));
-        assert_eq!(unused_songs(index.entries(), &known, &dir, &index, Some(DAY)).songs, []);
+        assert_eq!(unused_songs(index.entries(), &known, &dir, Some(DAY)).songs, []);
 
-        let ids: Vec<String> = found.songs.iter().map(|s| s.id.clone()).collect();
-        assert_eq!(delete_orphaned_tracks(&ids, &known, None, &dir, &index, |_, _| {}).removed, 2);
-        assert!(!dir.join("A/unused.wav").exists() && !dir.join("B/shared.wav").exists());
-        for kept in ["A/in library.wav", "A/the user's own.wav", "Mix/chosen folder.wav", "B/shared with library.wav"] {
+        let ids: Vec<String> = index.entries().into_iter().map(|(id, _)| id).filter(|id| id != "3").collect();
+        assert_eq!(delete_orphaned_tracks(&ids, &known, &[], &dir, &index, |_, _| {}).removed, 2);
+        assert!(!dir.join("A/A/unused.wav").exists() && !dir.join("B/B/shared.wav").exists());
+        for kept in [
+            "A/A/in library.wav",
+            "A/A/the user's own.wav",
+            "Mix/A/A/chosen folder.wav",
+            "Mix/A/A/copy.wav",
+            "B/B/shared with library.wav",
+        ] {
             assert!(dir.join(kept).exists(), "{kept}");
         }
         assert!(base.join("elsewhere.wav").exists());
-        assert_eq!(unused_songs(index.entries(), &known, &dir, &index, None).songs, []);
+        assert_eq!(unused_songs(index.entries(), &known, &dir, None).songs, []);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1113,7 +1186,7 @@ mod tests {
             ["100", "200", "300", "400", "500", "600", "700"].into_iter().map(String::from).collect();
 
         let mut purged = Vec::new();
-        let outcome = delete_orphaned_tracks(&candidates, &keep, Some("400"), &dl_dir, &index, |id, _| {
+        let outcome = delete_orphaned_tracks(&candidates, &keep, &["400".into()], &dl_dir, &index, |id, _| {
             purged.push(id.to_string())
         });
 

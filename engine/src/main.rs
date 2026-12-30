@@ -136,6 +136,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&drm),
         Arc::clone(&downloads),
         Arc::clone(&playback),
+        Arc::clone(&streams),
         true,
     );
 

@@ -392,6 +392,7 @@ async fn a_downloaded_song_is_copied_with_its_lyrics_and_stays_indexed_where_it_
     std::fs::create_dir_all(&tmp).unwrap();
     let saved = tmp.join("My. Song v1.flac");
     std::fs::write(&saved, b"flac").unwrap();
+    std::fs::File::options().write(true).open(&saved).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
     std::fs::write(tmp.join("My. Song v1.lrc"), b"[00:01.00]la").unwrap();
     let song = test_song("My. Song v1.", "Artist", "Album", None);
     let job = |folder: Option<&Path>| {
@@ -406,6 +407,8 @@ async fn a_downloaded_song_is_copied_with_its_lyrics_and_stays_indexed_where_it_
     let to = build_output_paths(&folder, &song, DownloadFormat::Flac, "job");
     job::copy_song(&saved, &to, false).await.unwrap();
     assert_eq!(std::fs::read(&to.audio_path).unwrap(), b"flac");
+    let age = to.audio_path.metadata().unwrap().modified().unwrap().elapsed().unwrap_or_default();
+    assert!(age.as_secs() < 60, "a copy counts as saved now");
     assert!(!to.has_lyrics());
     job::copy_song(&saved, &to, true).await.unwrap();
     assert_eq!(std::fs::read(&to.lyrics_lrc_path).unwrap(), b"[00:01.00]la");

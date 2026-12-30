@@ -41,12 +41,11 @@ pub struct IndexEntry {
     pub written: bool,
 }
 
-/// The songs, and which of them have a given alias or file.
+/// The songs, and which of them have a given alias.
 #[derive(Default)]
 struct Songs {
     by_id: HashMap<String, IndexEntry>,
     ids_by_alias: HashMap<String, Vec<String>>,
-    ids_by_path: HashMap<String, Vec<String>>,
 }
 
 impl Songs {
@@ -55,16 +54,16 @@ impl Songs {
         for alias in &entry.aliases {
             self.ids_by_alias.entry(alias.clone()).or_default().push(id.clone());
         }
-        self.ids_by_path.entry(entry.path.clone()).or_default().push(id.clone());
         self.by_id.insert(id, entry);
     }
 
     fn remove(&mut self, id: &str) -> Option<IndexEntry> {
         let entry = self.by_id.remove(id)?;
         for alias in &entry.aliases {
-            forget(&mut self.ids_by_alias, alias, id);
+            if let Some(ids) = self.ids_by_alias.get_mut(alias) {
+                ids.retain(|i| i != id);
+            }
         }
-        forget(&mut self.ids_by_path, &entry.path, id);
         Some(entry)
     }
 
@@ -74,15 +73,6 @@ impl Songs {
             self.by_id.get_key_value(ids.first()?)
         })?;
         Some((id.clone(), entry.clone()))
-    }
-}
-
-fn forget(ids_by_key: &mut HashMap<String, Vec<String>>, key: &str, id: &str) {
-    if let Some(ids) = ids_by_key.get_mut(key) {
-        ids.retain(|i| i != id);
-        if ids.is_empty() {
-            ids_by_key.remove(key);
-        }
     }
 }
 
@@ -153,7 +143,7 @@ impl DownloadIndex {
     }
 
     pub fn known_paths(&self) -> HashSet<String> {
-        self.songs.lock().unwrap().ids_by_path.keys().cloned().collect()
+        self.songs.lock().unwrap().by_id.values().map(|e| e.path.clone()).collect()
     }
 
     pub fn remove(&self, catalog_id: &str) -> Option<IndexEntry> {
@@ -162,13 +152,6 @@ impl DownloadIndex {
             self.save();
         }
         removed
-    }
-
-    /// Other catalog entries (besides `exclude_key`) pointing at the exact same file on disk.
-    pub fn entries_sharing_path(&self, path: &str, exclude_key: &str) -> Vec<(String, IndexEntry)> {
-        let songs = self.songs.lock().unwrap();
-        let ids = songs.ids_by_path.get(path).into_iter().flatten().filter(|id| *id != exclude_key);
-        ids.filter_map(|id| Some((id.clone(), songs.by_id.get(id)?.clone()))).collect()
     }
 
     fn save(&self) {
@@ -315,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_aliases_and_shared_files_right_as_songs_change() {
+    fn keeps_aliases_right_as_songs_change() {
         let dir = std::env::temp_dir().join(format!("cl-index-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let (a, b) = (dir.join("a.flac"), dir.join("b.flac"));
@@ -323,20 +306,15 @@ mod tests {
             std::fs::write(file, b"x").unwrap();
         }
         let index = DownloadIndex::load(dir.join("downloads-index.json"));
-        let sharing = |path: &Path, id: &str| -> Vec<String> {
-            index.entries_sharing_path(&path.to_string_lossy(), id).into_iter().map(|(id, _)| id).collect()
-        };
 
         index.record_all([("1".into(), entry(&a)), ("2".into(), entry(&a))]);
         index.record("1", Some("i.one"), entry(&a));
         index.record("2", Some("i.one"), entry(&a));
-        assert_eq!(sharing(&a, "1"), ["2"]);
 
-        // Saved again elsewhere: the aliases stay, the old file no longer counts.
+        // Saved again elsewhere.
         index.record("1", Some("1"), entry(&b));
         assert_eq!(index.get("1").unwrap().1.aliases, ["i.one"]);
-        assert_eq!(sharing(&a, "2"), Vec::<String>::new());
-        assert_eq!(sharing(&b, ""), ["1"]);
+        assert_eq!(index.known_paths().len(), 2);
 
         // Another song still has the alias.
         index.remove("1");

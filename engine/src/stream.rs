@@ -594,6 +594,13 @@ impl StreamManager {
         Some(entry.source.clone())
     }
 
+    /// The songs whose downloaded files are being played, or soon will be.
+    pub fn tracks_from_downloads(&self) -> Vec<String> {
+        let entries = self.entries.lock().unwrap();
+        let from_file = entries.iter().filter(|e| matches!(e.source, StreamSource::LocalFile { .. }));
+        from_file.map(|e| e.info.track_id.clone()).collect()
+    }
+
     pub fn clear(&self) {
         let old = {
             let mut entries = self.entries.lock().unwrap();

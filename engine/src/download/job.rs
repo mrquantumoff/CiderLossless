@@ -359,6 +359,8 @@ impl DownloadManager {
             snap.progress_pct = 75;
         });
 
+        // Cleaning may have removed the folder with its last song during the download.
+        let _ = std::fs::create_dir_all(&out_paths.album_dir);
         let mut transcode_res = self
             .run_transcode(
                 &active_m4a_path,
@@ -741,6 +743,8 @@ pub(super) async fn copy_song(from: &Path, to: &OutputPaths, with_lyrics: bool) 
         for (from, part, to) in files {
             let guard = TempFileGuard::new(part.clone());
             std::fs::copy(from, &part)?;
+            // Windows copies the time as well, but automatic cleaning goes by when the song was saved.
+            std::fs::File::options().write(true).open(&part)?.set_modified(std::time::SystemTime::now())?;
             std::fs::rename(&part, to)?;
             guard.disarm();
         }

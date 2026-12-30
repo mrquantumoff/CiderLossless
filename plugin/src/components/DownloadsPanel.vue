@@ -16,7 +16,6 @@ import {
   formatBytes,
   LibraryPlaylistInfo,
   losslessState,
-  type UnusedSongs,
 } from "../state";
 import StSwitch from "./StSwitch.vue";
 
@@ -37,7 +36,6 @@ const nowTick = ref(0);
 const showPlaylistPicker = ref(false);
 const loadingPlaylists = ref(false);
 const libraryPlaylists = ref<LibraryPlaylistInfo[]>([]);
-const unused = ref<UnusedSongs | null>(null);
 let nowTimer: number | null = null;
 let listSeq = 0;
 
@@ -69,10 +67,12 @@ const syncSummaryText = computed(() => {
     : "Automatically downloads added songs and deletes removed ones not in your library.";
 });
 
+const cleanUp = computed(() => state.cleanUp);
+const unused = computed(() => cleanUp.value.unused);
 const songs = (n: number) => `${n} ${n === 1 ? "song" : "songs"}`;
 const unusedSize = computed(() => formatBytes((unused.value?.songs ?? []).reduce((sum, s) => sum + s.bytes, 0)));
 const cleanText = computed(() => {
-  if (sync.value.cleaning) return "Checking your playlists and library…";
+  if (cleanUp.value.running || (sync.value.cleaning && !unused.value)) return "Checking your playlists and library…";
   const found = unused.value;
   if (found) {
     const kept = found.foreign ? ` ${songs(found.foreign)} may be your own, so nothing happens to ${found.foreign === 1 ? "it" : "them"}.` : "";
@@ -187,14 +187,25 @@ const onRemoveSyncedPlaylist = (id: string) => runAction(() => engine()!.removeS
 const onToggleLibraryPlaylist = (pl: LibraryPlaylistInfo) =>
   runAction(() => toggleSyncedPlaylist(pl.id, true, pl.name));
 
+// Not through `runAction`, because these take several seconds and must not block pausing or cancelling downloads.
+async function runCleanUp(running: "check" | "delete", fn: () => Promise<void>) {
+  Object.assign(state.cleanUp, { running, error: "" });
+  try {
+    await fn();
+  } catch (e: any) {
+    state.cleanUp.error = e?.message ?? String(e);
+  } finally {
+    state.cleanUp.running = null;
+  }
+}
 const onFindUnused = () =>
-  runAction(async () => {
-    unused.value = await engine()!.listUnusedDownloads();
+  runCleanUp("check", async () => {
+    state.cleanUp.unused = await engine()!.listUnusedDownloads();
   });
 const onDeleteUnused = () =>
-  runAction(async () => {
+  runCleanUp("delete", async () => {
     await engine()!.deleteUnusedDownloads(unused.value!.songs.map((s) => s.id));
-    unused.value = null;
+    state.cleanUp.unused = null;
   });
 const setCleanAutomatically = (clean_downloads: boolean) => runAction(() => engine()!.updateSettings({ clean_downloads }));
 
@@ -448,16 +459,24 @@ onUnmounted(() => {
             <div class="st-text">
               <div class="st-title">Songs Not in a Playlist or Your Library</div>
               <div class="st-desc">{{ cleanText }}</div>
+              <div v-if="cleanUp.error || sync.clean_error" class="st-desc cl-error">
+                {{ cleanUp.error || sync.clean_error }}
+              </div>
             </div>
             <div class="cl-inline">
-              <button v-if="unused" class="cl-btn" :disabled="busy" @click="unused = null">
+              <button v-if="unused" class="cl-btn" :disabled="!!cleanUp.running" @click="cleanUp.unused = null">
                 {{ unused.songs.length ? "Keep Them" : "Done" }}
               </button>
-              <button v-if="unused?.songs.length" class="cl-btn cl-btn--danger" :disabled="busy" @click="onDeleteUnused">
-                {{ sync.cleaning ? "Deleting…" : `Delete ${songs(unused.songs.length)}` }}
+              <button
+                v-if="unused?.songs.length"
+                class="cl-btn cl-btn--danger"
+                :disabled="!!cleanUp.running"
+                @click="onDeleteUnused"
+              >
+                {{ cleanUp.running ? "Deleting…" : `Delete ${songs(unused.songs.length)}` }}
               </button>
-              <button v-if="!unused" class="cl-btn" :disabled="busy || sync.cleaning" @click="onFindUnused">
-                {{ sync.cleaning ? "Checking…" : "Check…" }}
+              <button v-if="!unused" class="cl-btn" :disabled="!!cleanUp.running || sync.cleaning" @click="onFindUnused">
+                {{ cleanUp.running || sync.cleaning ? "Checking…" : "Check…" }}
               </button>
             </div>
           </div>
@@ -478,7 +497,6 @@ onUnmounted(() => {
                 without adding them to your library, unless you chose a folder for them. If it would delete a large share of
                 your downloads, it asks you to check first.
               </div>
-              <div v-if="sync.clean_error" class="st-desc cl-error">{{ sync.clean_error }}</div>
             </div>
             <StSwitch
               label="Clean automatically"

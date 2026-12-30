@@ -436,6 +436,8 @@ export const losslessState = reactive({
   playback: null as PlaybackSnapshot | null,
   downloads: { ...emptyDownloadSummary } as DownloadSummary,
   playlistSync: { ...emptyPlaylistSyncStatus } as PlaylistSyncStatus,
+  /** What the user is cleaning up. Kept here so that it outlives the Downloads panel. */
+  cleanUp: { running: null as "check" | "delete" | null, unused: null as UnusedSongs | null, error: "" },
   lyricSync: { ...emptyLyricSyncStatus } as LyricSyncStatus,
   routing: { route: "cider", reason: "Idle" } as RoutingDecision,
   webAudio: { ...emptyWebAudioState } as WebAudioState,

@@ -21,21 +21,27 @@ const settle = async () => {
 };
 const button = (text: string) => [...root.querySelectorAll("button")].find((b) => b.textContent!.trim() === text);
 
+const mount = async () => {
+  root = document.body.appendChild(document.createElement("div"));
+  app = createApp((await import("../src/components/DownloadsPanel.vue")).default);
+  app.mount(root);
+  await settle();
+};
+const unmount = () => {
+  app.unmount();
+  root.remove();
+};
+
 beforeEach(async () => {
   vi.clearAllMocks();
   losslessState.connected = true;
   losslessState.drm.fairplay_ready = true;
   losslessState.engineSettings = { clean_downloads: false } as EngineSettings;
   losslessState.playlistSync = { ...emptyPlaylistSyncStatus };
-  root = document.body.appendChild(document.createElement("div"));
-  app = createApp((await import("../src/components/DownloadsPanel.vue")).default);
-  app.mount(root);
-  await settle();
+  losslessState.cleanUp = { running: null, unused: null, error: "" };
+  await mount();
 });
-afterEach(() => {
-  app.unmount();
-  root.remove();
-});
+afterEach(unmount);
 
 it("lists unused downloads and deletes exactly those once the user agrees", async () => {
   button("Check…")!.click();
@@ -62,6 +68,21 @@ it("offers nothing to delete when the check fails", async () => {
   await settle();
   expect(root.textContent).toContain("only listed part of the library");
   expect(button("Check…")).toBeDefined();
+});
+
+it("shows the result of a check that ends after the panel was closed", async () => {
+  let finish!: (found: UnusedSongs) => void;
+  engine.listUnusedDownloads.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+  button("Check…")!.click();
+  await settle();
+  expect(button("Checking…")!.disabled).toBe(true);
+  // Everything else still works in the meantime.
+  expect(root.querySelector<HTMLButtonElement>('[aria-label="Clean automatically"]')!.disabled).toBe(false);
+
+  unmount();
+  finish({ songs: [song("1", 3e8)], foreign: 0 });
+  await mount();
+  expect(button("Delete 1 song")!.disabled).toBe(false);
 });
 
 it("turns automatic cleaning on and says why it deleted nothing", async () => {
