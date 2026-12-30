@@ -1,12 +1,17 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use futures_util::{stream, StreamExt, TryStreamExt};
 use serde::Deserialize;
 use thiserror::Error;
 use url::Url;
 
 use crate::apple::catalog::{CatalogClient, CatalogError};
 use crate::download_index::IndexEntry;
+
+/// How many pages of one list, and how many playlists, are fetched at a time.
+pub const PARALLEL_FETCHES: usize = 8;
+const PAGE_SIZE: usize = 100;
 
 #[derive(Debug, Error)]
 pub enum LibraryError {
@@ -120,6 +125,16 @@ struct ApiPageResp {
     next: Option<String>,
     #[serde(default)]
     meta: Option<ApiPageMeta>,
+}
+
+impl ApiPageResp {
+    fn total(&self) -> Option<usize> {
+        self.meta.as_ref()?.total
+    }
+
+    fn next_url(&self, include_catalog: bool, language: &str) -> Option<String> {
+        normalize_next_url(self.next.as_deref()?, include_catalog, language)
+    }
 }
 
 #[derive(Deserialize)]
@@ -260,24 +275,11 @@ pub async fn fetch_library_playlists(
     if music_user_token.trim().is_empty() {
         return Err(LibraryError::AuthRequired);
     }
-    let mut url = Some(format!("https://amp-api.music.apple.com/v1/me/library/playlists?limit=100&l={language}"));
-    let mut seen_urls = HashSet::new();
+    let start_url = format!("https://amp-api.music.apple.com/v1/me/library/playlists?limit=100&l={language}");
     let mut seen_ids = HashSet::new();
     let mut playlists = Vec::new();
-
-    while let Some(cur_url) = url {
-        if cancel.load(Ordering::SeqCst) {
-            return Err(LibraryError::Cancelled);
-        }
-        if !seen_urls.insert(cur_url.clone()) {
-            break;
-        }
-        let resp = catalog.authorized_get(&cur_url, override_dev_token, Some(music_user_token)).await?;
-        let status = resp.status().as_u16();
-        if !resp.status().is_success() {
-            return Err(LibraryError::ApiStatus(status));
-        }
-        let page: ApiPageResp = resp.json().await?;
+    let auth = Auth { music_user_token: Some(music_user_token), override_dev_token };
+    fetch_pages(catalog, start_url, auth, false, language, cancel, |page| {
         for item in page.data {
             let id = item.id.trim().to_string();
             if id.is_empty() || !seen_ids.insert(id.clone()) {
@@ -291,8 +293,8 @@ pub async fn fetch_library_playlists(
                 .unwrap_or_else(|| id.clone());
             playlists.push(LibraryPlaylist { id, name });
         }
-        url = page.next.as_deref().and_then(|next| normalize_next_url(next, false, language));
-    }
+    })
+    .await?;
 
     Ok(playlists)
 }
@@ -384,8 +386,6 @@ async fn fetch_paginated_tracks(
     cancel: &AtomicBool,
     on_progress: &mut (dyn FnMut(usize, Option<usize>) + Send),
 ) -> Result<ScanResult, LibraryError> {
-    let mut url = Some(start_url.to_string());
-    let mut seen_urls = HashSet::new();
     let mut seen_ids = HashSet::new();
     let mut tracks = Vec::new();
     let mut skipped_unmatched = 0usize;
@@ -393,25 +393,9 @@ async fn fetch_paginated_tracks(
     let mut known = KnownSongs::default();
     let mut listed = 0usize;
 
-    while let Some(cur_url) = url {
-        if cancel.load(Ordering::SeqCst) {
-            return Err(LibraryError::Cancelled);
-        }
-        if !seen_urls.insert(cur_url.clone()) {
-            break;
-        }
-
-        let resp = catalog.authorized_get(&cur_url, override_dev_token, music_user_token).await?;
-        let status = resp.status().as_u16();
-        if !resp.status().is_success() {
-            return Err(LibraryError::ApiStatus(status));
-        }
-
-        let page: ApiPageResp = resp.json().await?;
-        if total_hint.is_none() {
-            total_hint = page.meta.as_ref().and_then(|m| m.total);
-        }
-
+    let auth = Auth { music_user_token, override_dev_token };
+    fetch_pages(catalog, start_url.to_string(), auth, include_catalog, language, cancel, |page| {
+        total_hint = total_hint.or(page.total());
         listed += page.data.len();
         for item in &page.data {
             known.note(item);
@@ -425,12 +409,79 @@ async fn fetch_paginated_tracks(
             }
         }
         on_progress(tracks.len(), total_hint);
-
-        url = page.next.as_deref().and_then(|next| normalize_next_url(next, include_catalog, language));
-    }
+    })
+    .await?;
 
     known.incomplete = total_hint.is_some_and(|total| listed < total);
     Ok(ScanResult { tracks, skipped_unmatched, known })
+}
+
+#[derive(Clone, Copy)]
+struct Auth<'a> {
+    music_user_token: Option<&'a str>,
+    override_dev_token: Option<&'a str>,
+}
+
+/// Passes every page of a list to `on_page`, in order. The first page tells how long the list is,
+/// so that the others can be fetched at the same time.
+async fn fetch_pages(
+    catalog: &CatalogClient,
+    start_url: String,
+    auth: Auth<'_>,
+    include_catalog: bool,
+    language: &str,
+    cancel: &AtomicBool,
+    mut on_page: impl FnMut(ApiPageResp) + Send,
+) -> Result<(), LibraryError> {
+    let first = fetch_page(catalog, start_url, auth, cancel).await?;
+    let mut next = first.next_url(include_catalog, language);
+    let rest = next.as_deref().map(|next| following_pages(next, first.total())).unwrap_or_default();
+    let mut seen_urls: HashSet<String> = rest.iter().cloned().collect();
+    on_page(first);
+
+    let fetches: Vec<_> = rest.into_iter().map(|url| fetch_page(catalog, url, auth, cancel)).collect();
+    let mut pages = stream::iter(fetches).buffered(PARALLEL_FETCHES);
+    while let Some(page) = pages.try_next().await? {
+        next = page.next_url(include_catalog, language);
+        on_page(page);
+    }
+    // Lists that don't tell their length, or that have grown since.
+    while let Some(url) = next.filter(|url| seen_urls.insert(url.clone())) {
+        let page = fetch_page(catalog, url, auth, cancel).await?;
+        next = page.next_url(include_catalog, language);
+        on_page(page);
+    }
+    Ok(())
+}
+
+async fn fetch_page(
+    catalog: &CatalogClient,
+    url: String,
+    auth: Auth<'_>,
+    cancel: &AtomicBool,
+) -> Result<ApiPageResp, LibraryError> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(LibraryError::Cancelled);
+    }
+    let resp = catalog.authorized_get(&url, auth.override_dev_token, auth.music_user_token).await?;
+    if !resp.status().is_success() {
+        return Err(LibraryError::ApiStatus(resp.status().as_u16()));
+    }
+    Ok(resp.json().await?)
+}
+
+/// The URLs of all pages from the second one, `next`. Empty if they can't be told in advance.
+fn following_pages(next: &str, total: Option<usize>) -> Vec<String> {
+    let (Ok(url), Some(total)) = (Url::parse(next), total) else { return Vec::new() };
+    let offset = url.query_pairs().find(|(k, _)| k == "offset").and_then(|(_, v)| v.parse().ok());
+    let Some(step) = offset.filter(|step| (1..=PAGE_SIZE).contains(step)) else { return Vec::new() };
+    let at = |offset: usize| {
+        let mut page = url.clone();
+        let others = url.query_pairs().filter(|(k, _)| k != "offset");
+        page.query_pairs_mut().clear().extend_pairs(others).append_pair("offset", &offset.to_string());
+        page.into()
+    };
+    (step..total).step_by(step).map(at).collect()
 }
 
 fn resolve_item(item: &ApiMediaItem) -> Option<ResolvedTrack> {
@@ -605,5 +656,18 @@ mod tests {
         assert!(next.contains("include=catalog"));
         assert!(next.contains("l=en-US"));
         assert!(next.contains("limit=100"));
+    }
+
+    #[test]
+    fn tells_the_other_pages_from_the_second_one() {
+        let next = "https://amp-api.music.apple.com/v1/me/library/songs?offset=100&include=catalog&limit=100";
+        let page = |offset| {
+            format!("https://amp-api.music.apple.com/v1/me/library/songs?include=catalog&limit=100&offset={offset}")
+        };
+        assert_eq!(following_pages(next, Some(301)), [page(100), page(200), page(300)]);
+        assert_eq!(following_pages(next, Some(300)), [page(100), page(200)]);
+        assert_eq!(following_pages(next, None), Vec::<String>::new());
+        assert_eq!(following_pages(&page(500), Some(900)), Vec::<String>::new());
+        assert_eq!(following_pages("https://amp-api.music.apple.com/v1/x?cursor=abc", Some(900)), Vec::<String>::new());
     }
 }

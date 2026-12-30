@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use futures_util::{stream, StreamExt};
 use tracing::{info, warn};
 
 use super::model::{DownloadItemStatus, LyricsStatus};
@@ -11,6 +12,8 @@ use super::{valid_storefront, DownloadJob, DownloadManager};
 use crate::apple::catalog::SongInfo;
 use crate::download_index::{scan_untracked, DownloadIndex, IndexEntry};
 use crate::settings::DownloadFormat;
+
+const PARALLEL_LOOKUPS: usize = 6;
 
 impl DownloadManager {
     pub fn index(&self) -> Arc<DownloadIndex> {
@@ -83,19 +86,27 @@ impl DownloadManager {
             }
             let mut by_isrc: HashMap<String, Vec<IndexEntry>> = HashMap::new();
             let mut unmatched = Vec::new();
+            let mut identified: HashMap<String, IndexEntry> = HashMap::new();
             for file in scanned {
                 match (file.apple_id, file.entry.isrc.clone()) {
                     // Another copy of a song that the library has.
                     (Some(id), _)
-                        if mgr.index.in_library(&id).is_some_and(|(_, e)| Path::new(&e.path).starts_with(&root)) =>
+                        if identified.contains_key(&id)
+                            || mgr
+                                .index
+                                .in_library(&id)
+                                .is_some_and(|(_, e)| Path::new(&e.path).starts_with(&root)) =>
                     {
                         unmatched.push(file.entry.path)
                     }
-                    (Some(id), _) => mgr.index.record(&id, None, file.entry),
+                    (Some(id), _) => {
+                        identified.insert(id, file.entry);
+                    }
                     (None, Some(isrc)) => by_isrc.entry(isrc).or_default().push(file.entry),
                     (None, None) => unmatched.push(file.entry.path),
                 }
             }
+            mgr.index.record_all(identified);
             let storefront = mgr
                 .drm
                 .storefront_id()
@@ -103,16 +114,17 @@ impl DownloadManager {
                 .unwrap_or_else(|| "us".into());
             let isrcs: Vec<String> = by_isrc.keys().cloned().collect();
             let mut matched_isrcs = HashSet::new();
-            for chunk in isrcs.chunks(25) {
-                match mgr.catalog.song_ids_by_isrc(&storefront, chunk).await {
+            let lookups = isrcs.chunks(25).map(|chunk| mgr.catalog.song_ids_by_isrc(&storefront, chunk));
+            let lookups: Vec<_> = lookups.collect();
+            let mut lookups = stream::iter(lookups).buffer_unordered(PARALLEL_LOOKUPS);
+            while let Some(found) = lookups.next().await {
+                match found {
                     Ok(pairs) => {
-                        for (isrc, id) in pairs {
-                            if let Some(entries) = by_isrc.get(&isrc) {
-                                // Several files can share an ISRC; any of them plays the song.
-                                mgr.index.record(&id, None, entries[0].clone());
-                                matched_isrcs.insert(isrc);
-                            }
-                        }
+                        // Several files can share an ISRC; any of them plays the song.
+                        let songs =
+                            pairs.iter().filter_map(|(isrc, id)| Some((id.clone(), by_isrc.get(isrc)?[0].clone())));
+                        mgr.index.record_all(songs);
+                        matched_isrcs.extend(pairs.into_iter().map(|(isrc, _)| isrc));
                     }
                     Err(e) => {
                         warn!(error = %e, "ISRC lookup for existing downloads failed");

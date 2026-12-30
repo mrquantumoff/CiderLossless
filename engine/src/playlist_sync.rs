@@ -12,6 +12,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures_util::{stream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Notify};
 use tracing::{info, warn};
@@ -19,6 +20,7 @@ use tracing::{info, warn};
 use crate::apple::catalog::CatalogClient;
 use crate::apple::library::{
     fetch_library_playlists, fetch_library_songs, fetch_playlist_tracks, KnownSongs, LibraryError, LibraryPlaylist,
+    PARALLEL_FETCHES,
 };
 use crate::download::{DownloadError, DownloadManager};
 use crate::download_index::{has_apple_music_id, DownloadIndex, IndexEntry};
@@ -793,22 +795,31 @@ impl PlaylistSyncManager {
         let token = music_token.filter(|t| !t.trim().is_empty()).ok_or(LibraryError::AuthRequired)?;
 
         // 1. All songs saved anywhere in the user's Apple Music library (songs + saved albums).
-        let library_songs = fetch_library_songs(&self.catalog, token, None, language, cancel, |_, _| {}).await?;
-        known.merge(library_songs.known);
+        let library_songs = fetch_library_songs(&self.catalog, token, None, language, cancel, |_, _| {});
 
         // 2. All songs in every playlist in the user's library (even playlists not synced).
-        let lib_playlists = fetch_library_playlists(&self.catalog, token, None, language, cancel).await?;
-        for pl in lib_playlists {
-            if let Some(cached) = already_fetched_library_playlists.get(&pl.id) {
-                known.merge(cached.clone());
-                continue;
+        let playlist_songs = async {
+            let mut known = KnownSongs::default();
+            let mut fetches = Vec::new();
+            for pl in fetch_library_playlists(&self.catalog, token, None, language, cancel).await? {
+                match already_fetched_library_playlists.get(&pl.id) {
+                    Some(songs) => known.merge(songs.clone()),
+                    None => fetches.push(async move {
+                        let (catalog, token) = (&self.catalog, Some(token));
+                        fetch_playlist_tracks(catalog, storefront, &pl.id, true, token, None, language, cancel).await
+                    }),
+                }
             }
-            let scan =
-                fetch_playlist_tracks(&self.catalog, storefront, &pl.id, true, Some(token), None, language, cancel)
-                    .await?;
-            known.merge(scan.known);
-        }
+            let mut scans = stream::iter(fetches).buffer_unordered(PARALLEL_FETCHES);
+            while let Some(scan) = scans.try_next().await? {
+                known.merge(scan.known);
+            }
+            Ok::<_, LibraryError>(known)
+        };
 
+        let (library_songs, playlist_songs) = tokio::try_join!(library_songs, playlist_songs)?;
+        known.merge(library_songs.known);
+        known.merge(playlist_songs);
         Ok(known)
     }
 }

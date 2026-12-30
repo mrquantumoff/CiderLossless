@@ -9,7 +9,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use lofty::config::ParseOptions;
 use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::probe::Probe;
 use lofty::tag::ItemKey;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -39,33 +41,82 @@ pub struct IndexEntry {
     pub written: bool,
 }
 
+/// The songs, and which of them have a given alias or file.
+#[derive(Default)]
+struct Songs {
+    by_id: HashMap<String, IndexEntry>,
+    ids_by_alias: HashMap<String, Vec<String>>,
+    ids_by_path: HashMap<String, Vec<String>>,
+}
+
+impl Songs {
+    fn insert(&mut self, id: String, entry: IndexEntry) {
+        self.remove(&id);
+        for alias in &entry.aliases {
+            self.ids_by_alias.entry(alias.clone()).or_default().push(id.clone());
+        }
+        self.ids_by_path.entry(entry.path.clone()).or_default().push(id.clone());
+        self.by_id.insert(id, entry);
+    }
+
+    fn remove(&mut self, id: &str) -> Option<IndexEntry> {
+        let entry = self.by_id.remove(id)?;
+        for alias in &entry.aliases {
+            forget(&mut self.ids_by_alias, alias, id);
+        }
+        forget(&mut self.ids_by_path, &entry.path, id);
+        Some(entry)
+    }
+
+    fn find(&self, id_or_alias: &str) -> Option<(String, IndexEntry)> {
+        let (id, entry) = self.by_id.get_key_value(id_or_alias).or_else(|| {
+            let ids = self.ids_by_alias.get(id_or_alias)?;
+            self.by_id.get_key_value(ids.first()?)
+        })?;
+        Some((id.clone(), entry.clone()))
+    }
+}
+
+fn forget(ids_by_key: &mut HashMap<String, Vec<String>>, key: &str, id: &str) {
+    if let Some(ids) = ids_by_key.get_mut(key) {
+        ids.retain(|i| i != id);
+        if ids.is_empty() {
+            ids_by_key.remove(key);
+        }
+    }
+}
+
 pub struct DownloadIndex {
     path: PathBuf,
-    entries: Mutex<HashMap<String, IndexEntry>>,
+    songs: Mutex<Songs>,
     save_lock: Mutex<()>,
 }
 
 impl DownloadIndex {
     pub fn load(path: PathBuf) -> Self {
-        let entries =
+        let entries: HashMap<String, IndexEntry> =
             std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
-        Self { path, entries: Mutex::new(entries), save_lock: Mutex::new(()) }
+        let mut songs = Songs::default();
+        for (id, entry) in entries {
+            songs.insert(id, entry);
+        }
+        Self { path, songs: Mutex::new(songs), save_lock: Mutex::new(()) }
     }
 
     /// The entry for a catalog ID or alias, if its file still exists.
     pub fn get(&self, id: &str) -> Option<(String, IndexEntry)> {
-        let mut entries = self.entries.lock().unwrap();
-        let key = if entries.contains_key(id) {
-            id.to_string()
-        } else {
-            entries.iter().find(|(_, e)| e.aliases.iter().any(|a| a == id))?.0.clone()
-        };
-        let entry = entries.get(&key)?.clone();
+        let (key, entry) = self.songs.lock().unwrap().find(id)?;
         if Path::new(&entry.path).is_file() {
             return Some((key, entry));
         }
-        entries.remove(&key);
-        drop(entries);
+        {
+            let mut songs = self.songs.lock().unwrap();
+            // The song may have been saved again while the lock was free.
+            if songs.by_id.get(&key) != Some(&entry) {
+                return songs.find(id);
+            }
+            songs.remove(&key);
+        }
         self.save();
         None
     }
@@ -76,36 +127,37 @@ impl DownloadIndex {
     }
 
     pub fn record(&self, catalog_id: &str, alias: Option<&str>, mut entry: IndexEntry) {
+        entry.aliases.extend(alias.map(String::from));
+        self.record_all([(catalog_id.to_string(), entry)]);
+    }
+
+    /// Records many songs, and saves the index once.
+    pub fn record_all(&self, entries: impl IntoIterator<Item = (String, IndexEntry)>) {
         {
-            let mut entries = self.entries.lock().unwrap();
-            if let Some(old) = entries.get(catalog_id) {
-                for a in &old.aliases {
-                    if !entry.aliases.contains(a) {
-                        entry.aliases.push(a.clone());
-                    }
+            let mut songs = self.songs.lock().unwrap();
+            for (id, mut entry) in entries {
+                if let Some(old) = songs.by_id.get(&id) {
+                    entry.aliases.extend(old.aliases.iter().cloned());
                 }
+                let mut seen = HashSet::from([id.clone()]);
+                entry.aliases.retain(|a| seen.insert(a.clone()));
+                songs.insert(id, entry);
             }
-            if let Some(a) = alias.filter(|a| *a != catalog_id) {
-                if !entry.aliases.iter().any(|x| x == a) {
-                    entry.aliases.push(a.to_string());
-                }
-            }
-            entries.insert(catalog_id.to_string(), entry);
         }
         self.save();
     }
 
     /// Every song with its catalog ID, whether or not its file still exists.
     pub fn entries(&self) -> Vec<(String, IndexEntry)> {
-        self.entries.lock().unwrap().iter().map(|(id, e)| (id.clone(), e.clone())).collect()
+        self.songs.lock().unwrap().by_id.iter().map(|(id, e)| (id.clone(), e.clone())).collect()
     }
 
     pub fn known_paths(&self) -> HashSet<String> {
-        self.entries.lock().unwrap().values().map(|e| e.path.clone()).collect()
+        self.songs.lock().unwrap().ids_by_path.keys().cloned().collect()
     }
 
     pub fn remove(&self, catalog_id: &str) -> Option<IndexEntry> {
-        let removed = self.entries.lock().unwrap().remove(catalog_id);
+        let removed = self.songs.lock().unwrap().remove(catalog_id);
         if removed.is_some() {
             self.save();
         }
@@ -114,20 +166,16 @@ impl DownloadIndex {
 
     /// Other catalog entries (besides `exclude_key`) pointing at the exact same file on disk.
     pub fn entries_sharing_path(&self, path: &str, exclude_key: &str) -> Vec<(String, IndexEntry)> {
-        self.entries
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(k, e)| k.as_str() != exclude_key && e.path == path)
-            .map(|(k, e)| (k.clone(), e.clone()))
-            .collect()
+        let songs = self.songs.lock().unwrap();
+        let ids = songs.ids_by_path.get(path).into_iter().flatten().filter(|id| *id != exclude_key);
+        ids.filter_map(|id| Some((id.clone(), songs.by_id.get(id)?.clone()))).collect()
     }
 
     fn save(&self) {
         let _guard = self.save_lock.lock().unwrap();
         let json = {
-            let entries = self.entries.lock().unwrap();
-            match serde_json::to_vec(&*entries) {
+            let songs = self.songs.lock().unwrap();
+            match serde_json::to_vec(&songs.by_id) {
                 Ok(j) => j,
                 Err(_) => return,
             }
@@ -154,7 +202,7 @@ pub struct ScannedFile {
 
 /// Reads tags of FLAC/WAV files under `dir` whose paths are not in `known`.
 pub fn scan_untracked(dir: &Path, known: &HashSet<String>) -> Vec<ScannedFile> {
-    let mut out = Vec::new();
+    let mut files = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(read) = std::fs::read_dir(&d) else { continue };
@@ -172,16 +220,22 @@ pub fn scan_untracked(dir: &Path, known: &HashSet<String>) -> Vec<ScannedFile> {
             if known.contains(&path_str) {
                 continue;
             }
-            if let Some(scanned) = read_file(&path, &path_str, &ext) {
-                out.push(scanned);
-            }
+            files.push((path, path_str, ext));
         }
     }
-    out
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let share = files.len().div_ceil(threads).max(1);
+    let read = |files: &[(PathBuf, String, String)]| -> Vec<ScannedFile> {
+        files.iter().filter_map(|(path, path_str, ext)| read_file(path, path_str, ext)).collect()
+    };
+    std::thread::scope(|scope| {
+        let readers: Vec<_> = files.chunks(share).map(|files| scope.spawn(move || read(files))).collect();
+        readers.into_iter().flat_map(|r| r.join().unwrap_or_default()).collect()
+    })
 }
 
 fn read_file(path: &Path, path_str: &str, ext: &str) -> Option<ScannedFile> {
-    let tagged = lofty::read_from_path(path).ok()?;
+    let tagged = Probe::open(path).ok()?.options(ParseOptions::new().read_cover_art(false)).read().ok()?;
     let props = tagged.properties();
     let mut apple_id = None;
     let (mut title, mut artist, mut album, mut isrc) = (None, None, None, None);
@@ -257,6 +311,39 @@ mod tests {
         std::fs::remove_file(&audio).unwrap();
         assert!(reloaded.get("123").is_none());
         assert!(DownloadIndex::load(index_path).get("123").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keeps_aliases_and_shared_files_right_as_songs_change() {
+        let dir = std::env::temp_dir().join(format!("cl-index-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.flac"), dir.join("b.flac"));
+        for file in [&a, &b] {
+            std::fs::write(file, b"x").unwrap();
+        }
+        let index = DownloadIndex::load(dir.join("downloads-index.json"));
+        let sharing = |path: &Path, id: &str| -> Vec<String> {
+            index.entries_sharing_path(&path.to_string_lossy(), id).into_iter().map(|(id, _)| id).collect()
+        };
+
+        index.record_all([("1".into(), entry(&a)), ("2".into(), entry(&a))]);
+        index.record("1", Some("i.one"), entry(&a));
+        index.record("2", Some("i.one"), entry(&a));
+        assert_eq!(sharing(&a, "1"), ["2"]);
+
+        // Saved again elsewhere: the aliases stay, the old file no longer counts.
+        index.record("1", Some("1"), entry(&b));
+        assert_eq!(index.get("1").unwrap().1.aliases, ["i.one"]);
+        assert_eq!(sharing(&a, "2"), Vec::<String>::new());
+        assert_eq!(sharing(&b, ""), ["1"]);
+
+        // Another song still has the alias.
+        index.remove("1");
+        assert_eq!(index.get("i.one").unwrap().0, "2");
+        index.remove("2");
+        assert!(index.get("i.one").is_none());
+        assert!(index.known_paths().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
