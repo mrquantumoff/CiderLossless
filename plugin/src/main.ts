@@ -13,6 +13,7 @@ import PluginConfig from "./plugin.config";
 import DownloadsPanel from "./components/DownloadsPanel.vue";
 import QualityPopover from "./components/QualityPopover.vue";
 import SettingsPanel from "./components/SettingsPanel.vue";
+import { contextMenuOpening, watchContextMenus } from "./contextMenu";
 import { downloadContextItem } from "./downloadActions";
 import { EngineClient } from "./engineClient";
 import { DownloadsDock } from "./downloadsDock";
@@ -65,10 +66,21 @@ const { plugin, setupConfig, customElementName } = definePluginContext({
 
     addMainMenuEntry({ label: "Cider Lossless…", onClick: openSettings });
     addMainMenuEntry({ label: "Cider Lossless Downloads…", onClick: openDownloads });
+    watchContextMenus();
     addMediaItemContextMenuEntry({
-      label: "Download Lossless",
+      // Read while Cider builds the menu.
+      get label() {
+        contextMenuOpening();
+        return "Download Lossless";
+      },
       onClick: (item) => {
         downloadContextItem(item);
+      },
+    });
+    addMediaItemContextMenuEntry({
+      label: "Download Lossless to Folder…",
+      onClick: (item) => {
+        downloadContextItem(item, { chooseFolder: true });
       },
     });
 

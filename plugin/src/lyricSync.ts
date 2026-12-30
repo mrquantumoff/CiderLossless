@@ -4,7 +4,7 @@ import {
   currentAudioLocale,
   ciderStorefront,
   currentTrackInfo,
-  onCiderLyricsNotWordTimed,
+  onCiderLyrics,
   showTimedLyrics,
   type CiderLyricLine,
   type CiderLyricWord,
@@ -15,7 +15,7 @@ import { losslessState } from "./state";
 
 // Soloveyko times lyrics word by word that only exist as plain text or line by line; the engine runs
 // it and keeps the TTML. Here that TTML replaces such lyrics in Cider. Word-by-word lyrics Cider
-// found are left alone.
+// found are left alone, unless only Soloveyko's say which of two singers performs each line.
 
 /** Cider marks instrumental breaks of at least this long with a line of their own. */
 const BREAK_SEC = 5;
@@ -27,6 +27,7 @@ const STAGES: Record<string, string> = {
   separating: "separating the vocals",
   analyzing: "listening",
   aligning: "timing words",
+  identifying: "telling the voices apart",
 };
 
 function seconds(el: Element, name: string): number | null {
@@ -125,13 +126,17 @@ export function lyricSyncText(): string | null {
   return [done, problem].filter(Boolean).join(" ");
 }
 
-/** Has Soloveyko time the lyrics of the song that is playing. */
-export async function syncCurrentLyrics(): Promise<void> {
+/**
+ * Has Soloveyko time the lyrics of the song that is playing. With `singers`, it also marks which of two
+ * rappers or singers performs each line.
+ */
+export async function syncCurrentLyrics({ singers = false } = {}): Promise<void> {
   const engine = getPluginRuntime()?.engine;
   const track = currentTrackInfo();
   if (!engine || !track) throw new Error("No Apple Music catalog song is playing");
   const shown = ciderLyrics(track.trackId);
-  if (shown?.wordTimed) throw new Error("Cider already has word-by-word lyrics for this song");
+  if (shown?.wordTimed && !singers) throw new Error("Cider already has word-by-word lyrics for this song");
+  if (shown?.duet && singers) throw new Error("These lyrics already show who performs each line");
   await engine.syncLyrics({
     track_id: track.trackId,
     title: track.title,
@@ -140,6 +145,7 @@ export async function syncCurrentLyrics(): Promise<void> {
     storefront: ciderStorefront() ?? undefined,
     lyrics: shown?.text || undefined,
     lrc: shown?.lrc || undefined,
+    singers,
   });
 }
 
@@ -147,13 +153,12 @@ export class LyricSync {
   constructor(private readonly engine: EngineClient) {}
 
   start() {
-    onCiderLyricsNotWordTimed((songId, preference) => this.show(songId, preference));
+    onCiderLyrics((songId, preference) => this.show(songId, preference));
     watch(
       () => losslessState.lyricSync.last_synced,
       (songId) => {
-        const shown = songId ? ciderLyrics(songId) : null;
         // Lyrics Cider hasn't looked up yet are handled when it does.
-        if (songId && !shown?.wordTimed) this.show(songId, shown?.preference ?? "auto");
+        if (songId) this.show(songId, ciderLyrics(songId)?.preference ?? "auto");
       }
     );
   }
@@ -162,6 +167,8 @@ export class LyricSync {
     const ttml = await this.engine.syncedLyrics(songId).catch(() => null);
     const lyrics = ttml && parseTimedLyrics(ttml);
     if (!lyrics) return;
+    const shown = ciderLyrics(songId);
+    if (shown?.wordTimed && (shown.duet || !lyrics.lines.some((l) => l.isDuet))) return;
     const language = lyrics.language ?? currentAudioLocale(songId);
     showTimedLyrics(songId, preference, { ttml, lines: lyrics.lines, language, credit: "Soloveyko" });
   }

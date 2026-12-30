@@ -7,7 +7,7 @@ import { useTrackDetails } from "../trackDetails";
 const {
   state, q, rows, bitPerfect,
   canDownloadSong, downloadSong, dlBusy, dlStatus, dlError,
-  canSyncLyrics, syncLyrics, lyricStatus,
+  canSyncLyrics, syncLyrics, identifyRappers, lyricStatus,
 } = useTrackDetails();
 
 const root = ref<HTMLElement | null>(null);
@@ -73,9 +73,12 @@ function openDownloads() {
           v-if="canSyncLyrics"
           class="cl-btn"
           title="Time this song's lyrics to its vocals with Soloveyko"
-          @click="syncLyrics"
+          @click="syncLyrics()"
         >
           Sync Lyrics
+        </button>
+        <button v-if="canSyncLyrics" class="cl-btn" title="Mark which of two rappers or singers performs each line, by the sound of their voices. Only for songs with two" @click="identifyRappers">
+          Identify Rappers
         </button>
         <button class="cl-btn" @click="openDownloads">Downloads…</button>
         <button class="cl-btn" @click="openSettings">Settings…</button>

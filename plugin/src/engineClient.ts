@@ -59,6 +59,8 @@ export interface SyncLyricsPayload {
   lyrics?: string;
   /** The same lyrics as LRC, if Cider has a time for each line. */
   lrc?: string;
+  /** Mark which of two singers or rappers performs each line. */
+  singers?: boolean;
 }
 
 export interface PickFolderResult {
@@ -320,7 +322,7 @@ export class EngineClient {
 
   async enqueueDownloads(
     tracks: EnqueueTrackPayload[],
-    opts: { storefront?: string; overwrite?: boolean; acknowledge_tos?: boolean; group?: string } = {}
+    opts: { storefront?: string; overwrite?: boolean; acknowledge_tos?: boolean; group?: string; folder?: string } = {}
   ): Promise<DownloadSummary> {
     const summary = await this.post<DownloadSummary>("/api/v1/downloads/enqueue", {
       tracks,
@@ -337,7 +339,7 @@ export class EngineClient {
 
   async downloadAlbum(
     albumId: string,
-    opts: { isLibrary?: boolean; storefront?: string; overwrite?: boolean; acknowledge_tos?: boolean } = {}
+    opts: { isLibrary?: boolean; storefront?: string; overwrite?: boolean; acknowledge_tos?: boolean; folder?: string } = {}
   ): Promise<DownloadSummary> {
     const summary = await this.post<DownloadSummary>("/api/v1/downloads/album", {
       album_id: albumId,
@@ -345,6 +347,7 @@ export class EngineClient {
       storefront: opts.storefront,
       overwrite: opts.overwrite ?? false,
       acknowledge_tos: opts.acknowledge_tos ?? false,
+      folder: opts.folder,
     });
     losslessState.downloads = summary;
     return summary;
@@ -352,7 +355,7 @@ export class EngineClient {
 
   async downloadPlaylist(
     playlistId: string,
-    opts: { isLibrary?: boolean; storefront?: string; overwrite?: boolean; acknowledge_tos?: boolean } = {}
+    opts: { isLibrary?: boolean; storefront?: string; overwrite?: boolean; acknowledge_tos?: boolean; folder?: string } = {}
   ): Promise<DownloadSummary> {
     const summary = await this.post<DownloadSummary>("/api/v1/downloads/playlist", {
       playlist_id: playlistId,
@@ -360,6 +363,7 @@ export class EngineClient {
       storefront: opts.storefront,
       overwrite: opts.overwrite ?? false,
       acknowledge_tos: opts.acknowledge_tos ?? false,
+      folder: opts.folder,
     });
     losslessState.downloads = summary;
     return summary;
@@ -446,6 +450,11 @@ export class EngineClient {
     const res = await this.post<PickFolderResult>("/api/v1/downloads/pick-folder");
     if (res.settings) losslessState.engineSettings = res.settings;
     return res;
+  }
+
+  /** Asks for a folder for one download, without changing the one in the settings. */
+  chooseFolder(start?: string): Promise<PickFolderResult> {
+    return this.post<PickFolderResult>("/api/v1/downloads/choose-folder", { start });
   }
 
   async openDownloadFolder(): Promise<void> {

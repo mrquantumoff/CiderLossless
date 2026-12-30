@@ -11,7 +11,7 @@ const emit = defineEmits<{ back: []; leave: [] }>();
 const {
   state, q, rows, bitPerfect,
   canDownloadSong, downloadSong, dlBusy, dlStatus, dlError,
-  canSyncLyrics, syncLyrics, lyricStatus,
+  canSyncLyrics, syncLyrics, identifyRappers, lyricStatus,
 } = useTrackDetails();
 const mode = computed(() => usePluginConfig().audioPipeline ?? "auto");
 
@@ -92,9 +92,19 @@ function openSettings() {
       class="vqm-pill"
       v-bind="scope"
       title="Time this song's lyrics to its vocals with Soloveyko"
-      @click="syncLyrics"
+      @click="syncLyrics()"
     >
       Sync lyrics
+    </button>
+    <button
+      v-if="canSyncLyrics"
+      type="button"
+      class="vqm-pill"
+      v-bind="scope"
+      title="Mark which of two rappers or singers performs each line, by the sound of their voices. Only for songs with two"
+      @click="identifyRappers"
+    >
+      Identify rappers
     </button>
     <button type="button" class="vqm-pill" v-bind="scope" @click="openDownloads">Downloads…</button>
     <button type="button" class="vqm-pill" v-bind="scope" @click="openSettings">Settings…</button>

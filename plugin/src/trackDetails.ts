@@ -113,14 +113,16 @@ export function useTrackDetails() {
   const canSyncLyrics = computed(() => canDownloadSong.value && state.engineSettings?.soloveyko_available === true);
   const lyricStatus = computed(() => lyricError.value || lyricSyncText());
 
-  async function syncLyrics() {
+  async function syncLyrics(opts?: { singers?: boolean }) {
     lyricError.value = "";
     try {
-      await syncCurrentLyrics();
+      await syncCurrentLyrics(opts);
     } catch (e: any) {
       lyricError.value = e?.message ?? String(e);
     }
   }
 
-  return { state, q, rows, bitPerfect, canDownloadSong, downloadSong, dlBusy, dlStatus, dlError, canSyncLyrics, syncLyrics, lyricStatus };
+  const identifyRappers = () => syncLyrics({ singers: true });
+
+  return { state, q, rows, bitPerfect, canDownloadSong, downloadSong, dlBusy, dlStatus, dlError, canSyncLyrics, syncLyrics, identifyRappers, lyricStatus };
 }

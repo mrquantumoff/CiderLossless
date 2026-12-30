@@ -12,9 +12,10 @@ CiderLossless pairs a Cider plugin with a small local engine. The engine decrypt
 - **Quality badge.** Cider's badge row shows Lossless, Hi-Res or Atmos with bit depth and sample rate (e.g. `24/96`). Click the badge, or *Lossless* in Cider's volume menu, for codec, bitrate, output, the audio pipeline and downloads. Cider 4.0 shows the details in a dialog instead.
 - **Downloads.** Save songs, albums, playlists or your whole library as tagged FLAC or WAV with cover art and synced lyrics.
   - Download buttons sit on album and playlist headers and on every song row; albums also get a Lossless or Hi-Res chip.
+  - Right-click a song, album or playlist, in your library or not, and choose *Plugins → Download Lossless*. *Download Lossless to Folder…* asks where to save it, with its lyrics, and leaves the download folder in the settings alone.
   - Progress rings and a downloads card show what is running, several tracks download at once, and failed downloads say why.
-  - Songs you already have are never downloaded twice, the queue survives restarts, and Cider plays your downloaded files instead of streaming them.
-- **Word-by-word lyrics for songs without them.** If [Soloveyko](https://github.com/mrquantumoff/soloveyko) is installed, it can time lyrics that Apple Music only has as plain text or line by line. See [Sync lyrics with Soloveyko](#sync-lyrics-with-soloveyko).
+  - Songs you already have are never downloaded twice; one you want in another folder is copied there. The queue survives restarts, and Cider plays your downloaded files instead of streaming them.
+- **Word-by-word lyrics for songs without them.** If [Soloveyko](https://github.com/mrquantumoff/soloveyko) is installed, it can time lyrics that Apple Music only has as plain text or line by line. It can also mark which of two rappers performs each line. See [Sync lyrics with Soloveyko](#sync-lyrics-with-soloveyko).
 - **Settings inside Cider.** Apple ID sign-in, Hi-Res, Atmos routing, download folder, format, FLAC level, parallel downloads, lyrics and cache size.
 
 ## Requirements
@@ -94,9 +95,20 @@ Some songs only have plain-text lyrics, or lyrics that are timed line by line. [
 
 *Settings → Word-by-word lyrics* also has the models: the one that times the words, others to ask for a second opinion (Soloveyko 0.9 or newer), and the one that separates the vocals, which you can turn off. Automatic uses the best models you have downloaded for your computer. Download more in Soloveyko.
 
+### Identify rappers
+
+When two rappers or singers share a song, Soloveyko can tell their voices apart, and Cider then shows one on the left and the other on the right. This needs a version of Soloveyko newer than 0.10, a vocal separator, and ReDimNet-M (20 MB) from its Models panel.
+
+- **For the song that is playing**, choose *Identify rappers* on the volume menu's Lossless page. Lyrics that already have a time for each word keep their times; others are timed first.
+- **For every song by two artists** whose lyrics are being timed, turn on *Settings → Word-by-word lyrics → Identify rappers automatically*.
+
+Use it on songs with two performers. Soloveyko splits the lines of a solo song too, and gets about 1 line in 12 wrong. Whoever is heard first is on the left; names aren't shown. To go back, pick another lyrics source in Cider. `.lrc` files can't say who performs a line, so they stay the same.
+
+### Good to know
+
 If the lyrics have a time for each line, Soloveyko 0.7 or newer uses them to place the words more accurately.
 
-A song takes a few seconds on a recent GPU and longer on a CPU. Cider keeps using word-by-word lyrics from Apple Music or the community when a song has them. The results are yours only and are never uploaded or submitted for you. `.lrc` files only have line times, so songs that Apple Music timed line by line keep Apple's times in them.
+A song takes a few seconds on a recent GPU and longer on a CPU. Cider keeps using word-by-word lyrics from Apple Music or the community when a song has them, unless you had its rappers identified. The results are yours only and are never uploaded or submitted for you. `.lrc` files only have line times, so songs that Apple Music timed line by line keep Apple's times in them.
 
 The engine looks for `soloveyko` or `soloveyko-cli` on its `PATH`, and in the default install folder on Windows. For an AppImage, set `SOLOVEYKO_BIN` to its path in the engine's environment (`systemctl --user edit cider-lossless-engine`).
 

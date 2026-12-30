@@ -10,6 +10,7 @@ const engine = {
   lyricModels: async () => ({
     aligners: ["a", "b", "c"].map((id) => ({ id, name: `Model ${id}` })),
     separators: [{ id: "s", name: "Separator s" }],
+    singers: "ready",
   }),
   updateSettings: vi.fn(async (patch: Partial<EngineSettings>) => {
     losslessState.engineSettings = { ...losslessState.engineSettings!, ...patch };
@@ -72,4 +73,9 @@ it("chooses the models that time lyrics", async () => {
   await choose("Vocal separation", "none");
   expect(losslessState.engineSettings!.lyrics_separator).toBe("none");
   expect(select("Vocal separation").value).toBe("none");
+
+  const identify = root.querySelector<HTMLElement>('[aria-label="Identify rappers automatically"]')!;
+  identify.click();
+  await settle();
+  expect(losslessState.engineSettings!.lyrics_singers).toBe(true);
 });

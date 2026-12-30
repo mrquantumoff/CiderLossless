@@ -34,7 +34,7 @@ function fakeLyricStore() {
 }
 
 const lyrics = (songId: string, timingType: string) => ({ songId, lyrics: [], info: { provider: "Apple Music", timingType } });
-const engine = { syncedLyrics: vi.fn(async (id: string) => (id === "1" ? TTML : null)) };
+const engine = { syncedLyrics: vi.fn(async (id: string): Promise<string | null> => (id === "1" ? TTML : null)) };
 let createStore: (store: any) => void;
 let store: any;
 
@@ -90,12 +90,26 @@ it("fills in lyrics Cider could not find", async () => {
 });
 
 it("leaves word-by-word lyrics, hand-picked sources and songs it has nothing for alone", async () => {
+  engine.syncedLyrics.mockResolvedValueOnce(TTML.replace('"v2"', '"v1"'));
   store.addLyrics(lyrics("1", "Word"), { pref: "auto", retryable: [] });
+  await settle();
   store.addLyrics(lyrics("1", "None"), { pref: "auto", pick: true, retryable: [] });
   store.addLyrics(lyrics("2", "None"), { pref: "auto", retryable: [] });
   await settle();
   expect(store.refreshNonce).toBe(0);
-  expect(engine.syncedLyrics).toHaveBeenCalledTimes(1);
+  expect(store.decisions["2"].provider).toBe("Apple Music");
+});
+
+it("replaces word-by-word lyrics only when its own add who performs each line", async () => {
+  store.addLyrics(lyrics("1", "Word"), { pref: "auto", retryable: [] });
+  await settle();
+  expect(store.decisions["1"].contributorName).toBe("Soloveyko");
+  expect(store.refreshNonce).toBe(1);
+
+  const duet = { ...lyrics("1", "Word"), lyrics: [{ text: "Hey", start: 1, isDuet: true }] };
+  store.addLyrics(duet, { pref: "auto", retryable: [] });
+  await settle();
+  expect(store.decisions["1"].provider).toBe("Apple Music");
 });
 
 it("shows a song's lyrics when Soloveyko finishes it", async () => {

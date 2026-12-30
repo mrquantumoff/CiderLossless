@@ -6,7 +6,8 @@ import {
   fetchResourceTracksViaCider,
   notify,
 } from "./cider";
-import { EngineError } from "./engineClient";
+import { contextMenuItem } from "./contextMenu";
+import { EngineError, type EngineClient } from "./engineClient";
 import { getPluginRuntime } from "./runtime";
 import { losslessState } from "./state";
 import { ensureDownloadTosAccepted } from "./tosConfirm";
@@ -63,26 +64,9 @@ export async function downloadCurrentAlbum(): Promise<boolean> {
   const ok = await ensureDownloadTosAccepted(rt.engine);
   if (!ok) return false;
 
-  const storefront = ciderStorefront() ?? undefined;
-  try {
-    await rt.engine.downloadAlbum(track.albumId, {
-      isLibrary: track.isLibraryAlbum,
-      storefront,
-    });
-  } catch (err) {
-    if (!isTokenFallbackError(err)) throw err;
-    const tracks = await fetchResourceTracksViaCider(
-      "album",
-      track.albumId,
-      track.isLibraryAlbum,
-      storefront
-    );
-    if (!tracks.length) throw new Error("No catalog tracks found in this album");
-    await rt.engine.enqueueDownloads(tracks, {
-      storefront,
-      group: downloadGroup("album", track.albumId, track.isLibraryAlbum),
-    });
-  }
+  await queueContainer(rt.engine, "album", track.albumId, track.isLibraryAlbum, {
+    storefront: ciderStorefront() ?? undefined,
+  });
   notify("Album download queued", track.album || "Album");
   return true;
 }
@@ -160,82 +144,71 @@ export async function toggleSyncedPlaylist(
   return true;
 }
 
-/** Queues a song, album or playlist. Resolves to true once the engine accepted it. */
-export async function downloadContextItem(rawItem: unknown): Promise<boolean> {
-  const rt = getPluginRuntime();
-  const media = unwrapMediaItem(rawItem);
-  // Cider PluginKit #6: addMediaItemContextMenuEntry may pass the menu entry itself instead of the item.
-  if (!media) {
-    rt?.openDownloads();
-    return false;
-  }
+const LAST_FOLDER_KEY = "clossless-last-folder";
 
+/** Asks where to save one download, starting from the folder chosen last time. */
+async function chooseFolder(engine: EngineClient): Promise<string | null> {
+  const { path } = await engine.chooseFolder(localStorage.getItem(LAST_FOLDER_KEY) ?? undefined);
+  if (path) localStorage.setItem(LAST_FOLDER_KEY, path);
+  return path;
+}
+
+/**
+ * Queues a song, album or playlist, from the library or the catalog. Resolves to true once the engine
+ * accepted it. With `chooseFolder`, asks for a folder and saves it there, with its lyrics.
+ */
+export async function downloadContextItem(rawItem: unknown, opts: { chooseFolder?: boolean } = {}): Promise<boolean> {
   try {
-    const engineRt = requireReadyEngine();
-    const ok = await ensureDownloadTosAccepted(engineRt.engine);
-    if (!ok) return false;
-
-    const storefront = ciderStorefront() ?? undefined;
+    // Cider 4.1 passes the menu entry instead of the item it was opened on.
+    const media: Record<string, any> | null = unwrapMediaItem(rawItem) ?? (await contextMenuItem());
+    if (!media) {
+      throw new Error("Cider didn't say which item that was. Right-click it again, or use the download button on its page.");
+    }
     const type = String(media.type);
     const id = String(media.id);
-    const title = String(media.attributes?.name ?? "Selection");
+    const kind = /^(?:library-)?(song|album|playlist)s$/.exec(type)?.[1];
+    if (!kind) throw new Error("Only songs, albums and playlists can be downloaded");
 
-    if (type === "songs" || type === "library-songs") {
-      const parsed = extractCatalogTrack(media);
-      const trackId = parsed?.track_id ?? id;
-      await engineRt.engine.enqueueDownloads(
-        [
-          parsed ?? {
-            track_id: trackId,
-            title: media.attributes?.name,
-            artist: media.attributes?.artistName,
-            album: media.attributes?.albumName,
-          },
-        ],
-        { storefront }
-      );
-      notify("Download queued", title);
-      return true;
+    const { engine } = requireReadyEngine();
+    if (!(await ensureDownloadTosAccepted(engine))) return false;
+    const folder = opts.chooseFolder ? await chooseFolder(engine) : undefined;
+    if (folder === null) return false;
+
+    const storefront = ciderStorefront() ?? undefined;
+    if (kind === "song") {
+      const { name, artistName, albumName } = media.attributes ?? {};
+      const track = extractCatalogTrack(media) ?? { track_id: id, title: name, artist: artistName, album: albumName };
+      await engine.enqueueDownloads([track], { storefront, folder });
+    } else {
+      await queueContainer(engine, kind as "album" | "playlist", id, type.startsWith("library-") || /^[lp]\./.test(id), {
+        storefront,
+        folder,
+      });
     }
-
-    if (type === "albums" || type === "library-albums") {
-      const isLibrary = type === "library-albums" || id.startsWith("l.");
-      try {
-        await engineRt.engine.downloadAlbum(id, { isLibrary, storefront });
-      } catch (err) {
-        if (!isTokenFallbackError(err)) throw err;
-        const tracks = await fetchResourceTracksViaCider("album", id, isLibrary, storefront);
-        if (!tracks.length) throw new Error("No catalog tracks found in this album");
-        await engineRt.engine.enqueueDownloads(tracks, {
-          storefront,
-          group: downloadGroup("album", id, isLibrary),
-        });
-      }
-      notify("Album download queued", title);
-      return true;
-    }
-
-    if (type === "playlists" || type === "library-playlists") {
-      const isLibrary = type === "library-playlists" || id.startsWith("p.");
-      try {
-        await engineRt.engine.downloadPlaylist(id, { isLibrary, storefront });
-      } catch (err) {
-        if (!isTokenFallbackError(err)) throw err;
-        const tracks = await fetchResourceTracksViaCider("playlist", id, isLibrary, storefront);
-        if (!tracks.length) throw new Error("No catalog tracks found in this playlist");
-        await engineRt.engine.enqueueDownloads(tracks, {
-          storefront,
-          group: downloadGroup("playlist", id, isLibrary),
-        });
-      }
-      notify("Playlist download queued", title);
-      return true;
-    }
-
-    rt?.openDownloads();
-    return false;
+    const what = kind === "song" ? "Download" : kind === "album" ? "Album download" : "Playlist download";
+    const name = media.attributes?.name;
+    notify(`${what} queued`, folder ? `Saving to ${folder}` : name && String(name));
+    return true;
   } catch (err: any) {
     notify("Download failed", err?.message ?? String(err));
     return false;
+  }
+}
+
+async function queueContainer(
+  engine: EngineClient,
+  kind: "album" | "playlist",
+  id: string,
+  isLibrary: boolean,
+  opts: { storefront?: string; folder?: string }
+): Promise<void> {
+  try {
+    if (kind === "album") await engine.downloadAlbum(id, { isLibrary, ...opts });
+    else await engine.downloadPlaylist(id, { isLibrary, ...opts });
+  } catch (err) {
+    if (!isTokenFallbackError(err)) throw err;
+    const tracks = await fetchResourceTracksViaCider(kind, id, isLibrary, opts.storefront);
+    if (!tracks.length) throw new Error(`No catalog tracks found in this ${kind}`);
+    await engine.enqueueDownloads(tracks, { ...opts, group: downloadGroup(kind, id, isLibrary) });
   }
 }

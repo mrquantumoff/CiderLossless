@@ -281,6 +281,17 @@ function toggleSecondOpinion(id: string) {
   setDownloadSetting({ lyrics_aligners: used.includes(id) ? used.filter((u) => u !== id) : [...used, id] });
 }
 
+const identifyDesc = computed(() => {
+  switch (lyricModels.value?.singers) {
+    case "ready":
+      return "After timing a song by two artists, mark who performs each line. It splits the lines even if only one of them raps, so it suits songs both are heard on. For a single song, use Identify rappers in the volume menu's Lossless page.";
+    case "needs-model":
+      return "Soloveyko can tell two voices apart. Download ReDimNet-M (20 MB) in its Models panel first.";
+    default:
+      return "Needs a version of Soloveyko newer than 0.10.";
+  }
+});
+
 const syncingLyrics = computed(() => state.lyricSync.remaining > 0);
 const lyricSyncDesc = computed(() => {
   if (!state.engineSettings?.soloveyko_available) {
@@ -889,6 +900,18 @@ onMounted(() => {
               <option value="none">Off</option>
               <option v-for="m in lyricModels.separators" :key="m.id" :value="m.id">{{ m.name }}</option>
             </select>
+          </div>
+          <div class="st-tile">
+            <div class="st-text">
+              <div class="st-title">Identify rappers automatically</div>
+              <div class="st-desc">{{ identifyDesc }}</div>
+            </div>
+            <StSwitch
+              label="Identify rappers automatically"
+              :model-value="state.engineSettings?.lyrics_singers ?? false"
+              :disabled="busy || lyricModels.singers !== 'ready'"
+              @update:model-value="setDownloadSetting({ lyrics_singers: $event })"
+            />
           </div>
         </template>
       </div>

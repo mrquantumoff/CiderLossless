@@ -744,6 +744,8 @@ function lrcTime(seconds: number): string {
 /** What Cider settled on for a song's lyrics, or null if it hasn't looked or found nothing. */
 export function ciderLyrics(songId: string): {
   wordTimed: boolean;
+  /** They show a second singer on the other side. */
+  duet: boolean;
   preference: string;
   text: string;
   /** The lines with their times as LRC, if Cider has them. */
@@ -753,11 +755,12 @@ export function ciderLyrics(songId: string): {
   if (!decision) return null;
   const lines = ((lyricStore()?.getLyrics?.(songId)?.lyrics ?? []) as AnyRecord[])
     .filter((l) => !l.isCredit && l.text)
-    .map((l) => ({ text: String(l.text).trim(), start: Number(l.start) }));
+    .map((l) => ({ text: String(l.text).trim(), start: Number(l.start), duet: l.isDuet === true }));
   // LRC readers sort lines by their time, so times that are missing or out of order would jumble them.
   const inOrder = lines.every((l, i) => l.start >= (lines[i - 1]?.start ?? 0));
   return {
     wordTimed: decision.timingType === "Word",
+    duet: lines.some((l) => l.duet),
     preference: String(decision.pref),
     text: lines.map((l) => l.text).join("\n"),
     lrc: decision.timingType !== "None" && inOrder ? lines.map((l) => `[${lrcTime(l.start)}]${l.text}`).join("\n") : null,
@@ -765,13 +768,13 @@ export function ciderLyrics(songId: string): {
 }
 
 /**
- * Calls `listener` whenever Cider's search for a song's lyrics ends without word-by-word ones, unless the
- * user picked that source by hand. `preference` is the source Cider was set to use.
+ * Calls `listener` whenever Cider's search for a song's lyrics ends, unless the user picked their source
+ * by hand. `preference` is the source Cider was set to use.
  */
-export function onCiderLyricsNotWordTimed(listener: (songId: string, preference: string) => void) {
+export function onCiderLyrics(listener: (songId: string, preference: string) => void) {
   const attach = (store: AnyRecord) => {
     store.$onAction(({ name, args }: { name: string; args: any[] }) => {
-      if (name === "addLyrics" && args[0]?.info?.timingType !== "Word" && !args[1]?.pick) {
+      if (name === "addLyrics" && !args[1]?.pick) {
         listener(String(args[0].songId), String(args[1]?.pref ?? "auto"));
       } else if (name === "recordMiss" && !args[2]?.pick) {
         listener(String(args[0]), String(args[2]?.pref ?? "auto"));

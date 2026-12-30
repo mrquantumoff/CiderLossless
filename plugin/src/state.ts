@@ -96,6 +96,8 @@ export interface EngineSettings {
   lyrics_aligners?: string[];
   /** Soloveyko model that separates the vocals; "" for the best installed one, "none" for the full mix. */
   lyrics_separator?: string;
+  /** Mark who performs each line after timing the lyrics of a song by two artists. */
+  lyrics_singers?: boolean;
   /** Reported by the engine: whether `ffmpeg` is on its PATH. */
   ffmpeg_available?: boolean;
   /** Reported by the engine: it can download FFmpeg itself (Windows). */
@@ -114,6 +116,8 @@ export interface LyricModel {
 export interface LyricModels {
   aligners: LyricModel[];
   separators: LyricModel[];
+  /** Whether Soloveyko can tell two singers apart: not at all, after downloading a model, or now. */
+  singers: "unsupported" | "needs-model" | "ready";
 }
 
 export const MAX_PARALLEL_DOWNLOADS = 8;
@@ -125,6 +129,8 @@ export interface DownloadJobSnapshot {
   source_id: string;
   /** `albums:<id>`, `library-playlists:<id>`, … when queued from an album or playlist. */
   group: string | null;
+  /** The folder chosen for this download, when it isn't the one from the settings. */
+  folder?: string | null;
   title: string | null;
   artist: string | null;
   album: string | null;
