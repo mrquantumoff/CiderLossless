@@ -20,6 +20,10 @@ impl OutputPaths {
         self.album_dir.join(format!("{}.{ext}", self.stem))
     }
 
+    pub fn has_lyrics(&self) -> bool {
+        self.lyrics_lrc_path.exists() || self.lyrics_txt_path.exists()
+    }
+
     pub fn lyrics_part_path(&self, ext: &str) -> PathBuf {
         self.album_dir.join(format!(".{}.{}.part.{ext}", self.stem, self.job_id))
     }

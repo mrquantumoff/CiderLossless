@@ -33,10 +33,21 @@ use crate::apple::library::{
 use crate::config::EngineConfig;
 use crate::download_index::DownloadIndex;
 use crate::drm::DrmManager;
-use crate::settings::{EngineSettings, SettingsStore, MAX_PARALLEL_DOWNLOADS};
+use crate::settings::{prepare_download_dir, EngineSettings, SettingsStore, MAX_PARALLEL_DOWNLOADS};
 
 const STREAM_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+/// What the jobs of one download request have in common.
+#[derive(Debug, Clone, Default)]
+struct JobOptions {
+    storefront: Option<String>,
+    language: Option<String>,
+    developer_token: Option<String>,
+    overwrite: bool,
+    group: Option<String>,
+    folder: Option<PathBuf>,
+}
 
 #[derive(Debug, Clone)]
 struct DownloadJob {
@@ -226,36 +237,35 @@ impl DownloadManager {
         }
         let count = to_enqueue.len();
         if count > 0 {
-            self.enqueue_resolved(to_enqueue, storefront, language, None, false, group);
+            self.enqueue_resolved(to_enqueue, JobOptions { storefront, language, group, ..Default::default() });
         }
         count
     }
 
     /// Cancels any active/queued download and removes finished entries for a track whose
-    /// downloaded file was removed by playlist sync.
+    /// downloaded file was removed by playlist sync. Downloads into a folder of their own stay.
     pub(crate) fn purge_track(&self, catalog_id: &str, aliases: &[String]) {
         let mut keys: HashSet<&str> = HashSet::with_capacity(1 + aliases.len());
         keys.insert(catalog_id);
         for a in aliases {
             keys.insert(a.as_str());
         }
+        let matches = |snap: &DownloadJobSnapshot| {
+            snap.folder.is_none() && (keys.contains(snap.track_id.as_str()) || keys.contains(snap.source_id.as_str()))
+        };
         let mut changed = false;
         {
             let mut st = self.state.lock().unwrap();
             let DownloadState { jobs, active, .. } = &mut *st;
             for job in jobs.iter() {
-                let matches = keys.contains(job.snap.track_id.as_str()) || keys.contains(job.snap.source_id.as_str());
-                if matches {
+                if matches(&job.snap) {
                     if let Some(cancel) = active.get(&job.snap.id) {
                         cancel.store(true, Ordering::SeqCst);
                     }
                 }
             }
             let before = jobs.len();
-            jobs.retain(|j| {
-                let matches = keys.contains(j.snap.track_id.as_str()) || keys.contains(j.snap.source_id.as_str());
-                !matches || active.contains_key(&j.snap.id)
-            });
+            jobs.retain(|j| !matches(&j.snap) || active.contains_key(&j.snap.id));
             if jobs.len() != before {
                 changed = true;
             }
@@ -267,6 +277,7 @@ impl DownloadManager {
 
     pub fn enqueue(&self, req: EnqueueRequest) -> Result<DownloadSummary, DownloadError> {
         self.ensure_ready_and_tos(req.acknowledge_tos)?;
+        let folder = chosen_folder(req.folder.as_deref())?;
         let tracks: Vec<ResolvedTrack> = req
             .tracks
             .into_iter()
@@ -286,30 +297,26 @@ impl DownloadManager {
 
         let summary = self.enqueue_resolved(
             tracks,
-            req.storefront,
-            req.language,
-            req.developer_token,
-            req.overwrite,
-            clean_group(req.group.as_deref()),
+            JobOptions {
+                storefront: req.storefront,
+                language: req.language,
+                developer_token: req.developer_token,
+                overwrite: req.overwrite,
+                group: clean_group(req.group.as_deref()),
+                folder,
+            },
         );
         Ok(summary)
     }
 
-    fn enqueue_resolved(
-        &self,
-        tracks: Vec<ResolvedTrack>,
-        storefront: Option<String>,
-        language: Option<String>,
-        developer_token: Option<String>,
-        overwrite: bool,
-        group: Option<String>,
-    ) -> DownloadSummary {
+    fn enqueue_resolved(&self, tracks: Vec<ResolvedTrack>, options: JobOptions) -> DownloadSummary {
+        let JobOptions { storefront, language, developer_token, overwrite, group, folder } = options;
         {
             let mut st = self.state.lock().unwrap();
             let mut active_ids: HashSet<String> = st
                 .jobs
                 .iter()
-                .filter(|j| j.snap.status.is_pending_or_active())
+                .filter(|j| j.snap.status.is_pending_or_active() && j.snap.folder == folder)
                 .map(|j| j.snap.track_id.clone())
                 .collect();
 
@@ -322,6 +329,7 @@ impl DownloadManager {
                         id: uuid::Uuid::new_v4().to_string(),
                         source_id: t.track_id.clone(),
                         group: group.clone(),
+                        folder: folder.clone(),
                         track_id: t.track_id,
                         title: t.title,
                         artist: t.artist,
@@ -352,6 +360,7 @@ impl DownloadManager {
 
     pub async fn start_album_download(&self, req: AlbumDownloadRequest) -> Result<DownloadSummary, DownloadError> {
         let settings = self.ensure_ready_and_tos(req.acknowledge_tos)?;
+        let folder = chosen_folder(req.folder.as_deref())?;
         let storefront = req
             .storefront
             .as_deref()
@@ -385,11 +394,14 @@ impl DownloadManager {
 
         Ok(self.enqueue_resolved(
             scan.tracks,
-            Some(storefront),
-            Some(language),
-            req.developer_token,
-            req.overwrite,
-            Some(group_key(if req.is_library { "library-albums" } else { "albums" }, &req.album_id)),
+            JobOptions {
+                storefront: Some(storefront),
+                language: Some(language),
+                developer_token: req.developer_token,
+                overwrite: req.overwrite,
+                group: Some(group_key(if req.is_library { "library-albums" } else { "albums" }, &req.album_id)),
+                folder,
+            },
         ))
     }
 
@@ -398,6 +410,7 @@ impl DownloadManager {
         req: PlaylistDownloadRequest,
     ) -> Result<DownloadSummary, DownloadError> {
         let settings = self.ensure_ready_and_tos(req.acknowledge_tos)?;
+        let folder = chosen_folder(req.folder.as_deref())?;
         let storefront = req
             .storefront
             .as_deref()
@@ -431,11 +444,17 @@ impl DownloadManager {
 
         Ok(self.enqueue_resolved(
             scan.tracks,
-            Some(storefront),
-            Some(language),
-            req.developer_token,
-            req.overwrite,
-            Some(group_key(if req.is_library { "library-playlists" } else { "playlists" }, &req.playlist_id)),
+            JobOptions {
+                storefront: Some(storefront),
+                language: Some(language),
+                developer_token: req.developer_token,
+                overwrite: req.overwrite,
+                group: Some(group_key(
+                    if req.is_library { "library-playlists" } else { "playlists" },
+                    &req.playlist_id,
+                )),
+                folder,
+            },
         ))
     }
 
@@ -508,11 +527,14 @@ impl DownloadManager {
                     if !scan.tracks.is_empty() {
                         mgr.enqueue_resolved(
                             scan.tracks,
-                            Some(storefront),
-                            Some(language),
-                            req.developer_token,
-                            req.overwrite,
-                            Some("library".into()),
+                            JobOptions {
+                                storefront: Some(storefront),
+                                language: Some(language),
+                                developer_token: req.developer_token,
+                                overwrite: req.overwrite,
+                                group: Some("library".into()),
+                                folder: None,
+                            },
                         );
                     } else {
                         mgr.emit();
@@ -786,6 +808,10 @@ impl DownloadManager {
             snap.error = None;
         });
     }
+}
+
+fn chosen_folder(raw: Option<&str>) -> Result<Option<PathBuf>, DownloadError> {
+    raw.map(prepare_download_dir).transpose().map_err(|e| DownloadError::BadRequest(e.to_string()))
 }
 
 /// `albums:123`-style key the plugin uses to find an album's or playlist's jobs.

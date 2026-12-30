@@ -1,5 +1,7 @@
 //! What the downloads API accepts and reports.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -44,6 +46,9 @@ pub struct DownloadJobSnapshot {
     pub source_id: String,
     /// The album or playlist this job was queued from, as `<type>:<id>` (e.g. `albums:123`).
     pub group: Option<String>,
+    /// The folder chosen for this download, when it isn't the one from the settings.
+    #[serde(default)]
+    pub folder: Option<PathBuf>,
     pub title: Option<String>,
     pub artist: Option<String>,
     pub album: Option<String>,
@@ -142,6 +147,8 @@ pub struct EnqueueRequest {
     pub storefront: Option<String>,
     pub language: Option<String>,
     pub developer_token: Option<String>,
+    /// Saves here instead of the folder from the settings.
+    pub folder: Option<String>,
     #[serde(default)]
     pub overwrite: bool,
     #[serde(default)]
@@ -156,6 +163,8 @@ pub struct AlbumDownloadRequest {
     pub storefront: Option<String>,
     pub language: Option<String>,
     pub developer_token: Option<String>,
+    /// Saves here instead of the folder from the settings.
+    pub folder: Option<String>,
     #[serde(default)]
     pub overwrite: bool,
     #[serde(default)]
@@ -170,6 +179,8 @@ pub struct PlaylistDownloadRequest {
     pub storefront: Option<String>,
     pub language: Option<String>,
     pub developer_token: Option<String>,
+    /// Saves here instead of the folder from the settings.
+    pub folder: Option<String>,
     #[serde(default)]
     pub overwrite: bool,
     #[serde(default)]

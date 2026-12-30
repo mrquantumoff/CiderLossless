@@ -35,12 +35,14 @@ impl DownloadManager {
             .unwrap_or_else(|| "us".into());
         let language = job.language.clone().unwrap_or_else(|| settings.language.clone());
         let mut track_id = job.snap.track_id.clone();
+        // A copy somewhere else doesn't put the song in a folder chosen for this download.
+        let skip_indexed = !job.overwrite && job.snap.folder.is_none();
 
         if cancel.load(Ordering::SeqCst) {
             self.mark_cancelled(job_id);
             return;
         }
-        if !job.overwrite && self.skip_if_indexed(job_id, &[&job.snap.source_id, &track_id], None) {
+        if skip_indexed && self.skip_if_indexed(job_id, &[&job.snap.source_id, &track_id], None) {
             return;
         }
         if !self.drm.is_ready() {
@@ -58,7 +60,7 @@ impl DownloadManager {
             {
                 Ok(Some(resolved)) => {
                     track_id = resolved.track_id;
-                    if !job.overwrite && self.skip_if_indexed(job_id, &[&track_id], Some(&job.snap.source_id)) {
+                    if skip_indexed && self.skip_if_indexed(job_id, &[&track_id], Some(&job.snap.source_id)) {
                         return;
                     }
                     self.update_job(job_id, |snap| {
@@ -98,7 +100,7 @@ impl DownloadManager {
         // Apple retired the requested ID (re-released album); continue under the current one.
         let retired_id = (song.id != track_id).then(|| std::mem::replace(&mut track_id, song.id.clone()));
         if let Some(old) = retired_id.as_deref() {
-            if !job.overwrite && self.skip_if_indexed(job_id, &[&track_id], Some(old)) {
+            if skip_indexed && self.skip_if_indexed(job_id, &[&track_id], Some(old)) {
                 return;
             }
         }
@@ -110,6 +112,49 @@ impl DownloadManager {
             snap.album = Some(song.album_name.clone());
             snap.stage = Some("Resolving lossless stream…".into());
         });
+
+        let format = settings.download_format;
+        let download_dir = job.snap.folder.clone().unwrap_or_else(|| settings.resolved_download_dir());
+        let out_paths = build_output_paths(&download_dir, &song, format, job_id);
+        let music_token = self.drm.music_user_token();
+
+        if job.snap.folder.is_some() && !job.overwrite && !out_paths.audio_path.exists() {
+            let saved = self.index.get(&track_id).filter(|(_, e)| e.format.eq_ignore_ascii_case(format.extension()));
+            if let Some((_, entry)) = saved {
+                if let Err(e) = copy_song(Path::new(&entry.path), &out_paths, settings.download_lyrics).await {
+                    self.mark_failed(job_id, &format!("Cannot copy {} to {}: {e}", entry.path, download_dir.display()));
+                    return;
+                }
+                let lyrics_status = if !settings.download_lyrics {
+                    LyricsStatus::Disabled
+                } else if out_paths.has_lyrics() {
+                    LyricsStatus::Downloaded
+                } else {
+                    self.fetch_and_save_sidecar_lyrics(
+                        &storefront,
+                        &track_id,
+                        &language,
+                        &song,
+                        &out_paths,
+                        music_token.as_deref(),
+                        job.developer_token.as_deref(),
+                    )
+                    .await
+                };
+                info!(track = %track_id, from = %entry.path, to = %out_paths.audio_path.display(), "Copied downloaded track");
+                self.update_job(job_id, |snap| {
+                    snap.status = DownloadItemStatus::Completed;
+                    snap.stage = Some("Done".into());
+                    snap.progress_pct = 100;
+                    snap.format = Some(entry.format);
+                    snap.sample_rate = (entry.sample_rate > 0).then_some(entry.sample_rate);
+                    snap.bit_depth = (entry.bit_depth > 0).then_some(entry.bit_depth);
+                    snap.output_path = Some(out_paths.audio_path.to_string_lossy().into_owned());
+                    snap.lyrics_status = lyrics_status;
+                });
+                return;
+            }
+        }
 
         let Some(ref enhanced_hls) = song.enhanced_hls else {
             self.mark_skipped(job_id, "No lossless stream available", LyricsStatus::None);
@@ -136,16 +181,11 @@ impl DownloadManager {
             }
         };
 
-        let format = settings.download_format;
-        let out_paths = build_output_paths(&settings.resolved_download_dir(), &song, format, job_id);
-
-        let music_token = self.drm.music_user_token();
-
         // 3. Skip existing file if already downloaded (and backfill missing lyrics sidecar)
         if !job.overwrite && std::fs::metadata(&out_paths.audio_path).map(|m| m.len() > 0).unwrap_or(false) {
             let lyrics_status = if !settings.download_lyrics {
                 LyricsStatus::Disabled
-            } else if out_paths.lyrics_lrc_path.exists() || out_paths.lyrics_txt_path.exists() {
+            } else if out_paths.has_lyrics() {
                 LyricsStatus::Downloaded
             } else {
                 self.fetch_and_save_sidecar_lyrics(
@@ -665,6 +705,32 @@ impl DownloadManager {
 
         Err(last_err)
     }
+}
+
+/// Copies a saved song, and its lyrics files if `with_lyrics`, to where a download would put them.
+pub(super) async fn copy_song(from: &Path, to: &OutputPaths, with_lyrics: bool) -> std::io::Result<()> {
+    let mut files = vec![(from.to_path_buf(), to.audio_part_path.clone(), to.audio_path.clone())];
+    if with_lyrics {
+        for ext in ["lrc", "txt"] {
+            let lyrics = from.with_extension(ext);
+            if lyrics.is_file() {
+                files.push((lyrics, to.lyrics_part_path(ext), to.lyrics_path(ext)));
+            }
+        }
+    }
+    let dir = to.album_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir)?;
+        for (from, part, to) in files {
+            let guard = TempFileGuard::new(part.clone());
+            std::fs::copy(from, &part)?;
+            std::fs::rename(&part, to)?;
+            guard.disarm();
+        }
+        Ok(())
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 pub(super) struct ChannelReader {

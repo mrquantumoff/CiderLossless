@@ -1,4 +1,5 @@
 use std::convert::Infallible;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -133,6 +134,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/downloads/retry", post(handle_downloads_retry))
         .route("/api/v1/downloads/item/{id}/cancel", post(handle_downloads_item_cancel))
         .route("/api/v1/downloads/pick-folder", post(handle_downloads_pick_folder))
+        .route("/api/v1/downloads/choose-folder", post(handle_downloads_choose_folder))
         .route("/api/v1/downloads/open-folder", post(handle_downloads_open_folder))
         .route("/api/v1/downloads/sync", get(handle_sync_status))
         .route("/api/v1/downloads/sync/playlists", post(handle_sync_add_playlist))
@@ -665,6 +667,17 @@ struct PickFolderResp {
     settings: Option<EngineSettings>,
 }
 
+fn picker_err_response(err: FolderPickerError) -> Response {
+    match err {
+        FolderPickerError::Unavailable => err_json_code(
+            StatusCode::NOT_IMPLEMENTED,
+            "picker_unavailable",
+            "No native folder picker (zenity, kdialog, or yad) found — enter the folder path directly",
+        ),
+        FolderPickerError::Failed(msg) => err_json(StatusCode::INTERNAL_SERVER_ERROR, msg),
+    }
+}
+
 async fn handle_downloads_pick_folder(State(state): State<AppState>) -> Response {
     let cur_dir = state.settings.get().resolved_download_dir();
     match download::pick_folder(&cur_dir).await {
@@ -682,12 +695,26 @@ async fn handle_downloads_pick_folder(State(state): State<AppState>) -> Response
             }
         }
         Ok(None) => Json(PickFolderResp { cancelled: true, path: None, settings: None }).into_response(),
-        Err(FolderPickerError::Unavailable) => err_json_code(
-            StatusCode::NOT_IMPLEMENTED,
-            "picker_unavailable",
-            "No native folder picker (zenity, kdialog, or yad) found — enter the folder path directly",
-        ),
-        Err(FolderPickerError::Failed(msg)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, msg),
+        Err(e) => picker_err_response(e),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct ChooseFolderReq {
+    /// Where the picker opens, if the folder is still there.
+    start: Option<String>,
+}
+
+/// Asks for a folder for one download. The one in the settings stays as it is.
+async fn handle_downloads_choose_folder(State(state): State<AppState>, req: Option<Json<ChooseFolderReq>>) -> Response {
+    let start = req.and_then(|Json(r)| r.start).map(PathBuf::from).filter(|p| p.is_dir());
+    let start = start.unwrap_or_else(|| state.settings.get().resolved_download_dir());
+    match download::pick_folder(&start).await {
+        Ok(chosen) => {
+            let path = chosen.map(|p| p.to_string_lossy().into_owned());
+            Json(PickFolderResp { cancelled: path.is_none(), path, settings: None }).into_response()
+        }
+        Err(e) => picker_err_response(e),
     }
 }
 

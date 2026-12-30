@@ -86,7 +86,7 @@ async fn parallel_dispatcher_runs_every_job_and_frees_its_slots() {
     let track = |id: &str| ResolvedTrack { track_id: id.into(), title: None, artist: None, album: None };
     // DRM is not signed in, so every job fails at once; what matters is that all of them
     // get a slot and every slot is released.
-    mgr.enqueue_resolved((1..=7).map(|i| track(&i.to_string())).collect(), None, None, None, false, None);
+    mgr.enqueue_resolved((1..=7).map(|i| track(&i.to_string())).collect(), JobOptions::default());
     for _ in 0..200 {
         let s = mgr.summary();
         if s.failed == 7 && s.active_items.is_empty() {
@@ -123,7 +123,7 @@ async fn songs_in_the_index_are_skipped_without_downloading_wherever_they_are_sa
     );
     let track = |id: &str| ResolvedTrack { track_id: id.into(), title: None, artist: None, album: None };
     // DRM is not signed in: anything that would really download fails.
-    mgr.enqueue_resolved(vec![track("555"), track("i.lib5"), track("777")], None, None, None, false, None);
+    mgr.enqueue_resolved(vec![track("555"), track("i.lib5"), track("777")], JobOptions::default());
     for _ in 0..200 {
         if mgr.summary().queued == 0 && mgr.summary().active_items.is_empty() {
             break;
@@ -154,11 +154,12 @@ fn job_list_survives_a_restart_and_running_jobs_are_queued_again() {
         let (mgr, _) = make_test_mgr(&tmp, true);
         mgr.enqueue_resolved(
             vec![track("1"), track("2"), track("3")],
-            Some("us".into()),
-            None,
-            Some("dev-token".into()),
-            false,
-            Some("albums:9".into()),
+            JobOptions {
+                storefront: Some("us".into()),
+                developer_token: Some("dev-token".into()),
+                group: Some("albums:9".into()),
+                ..Default::default()
+            },
         );
         {
             let mut st = mgr.state.lock().unwrap();
@@ -211,11 +212,7 @@ fn queue_dedup_pause_resume_cancel_retry_and_filter() {
                 album: Some("B".into()),
             },
         ],
-        None,
-        None,
-        None,
-        false,
-        Some("albums:1".into()),
+        JobOptions { group: Some("albums:1".into()), ..Default::default() },
     );
     assert_eq!(summary.total, 2);
     assert_eq!(summary.queued, 2);
@@ -257,13 +254,9 @@ fn groups_report_progress_and_lookup_matches_requested_ids() {
     let track = |id: &str| ResolvedTrack { track_id: id.into(), title: None, artist: None, album: None };
     mgr.enqueue_resolved(
         vec![track("1"), track("2"), track("i.lib3"), track("4")],
-        None,
-        None,
-        None,
-        false,
-        Some("albums:9".into()),
+        JobOptions { group: Some("albums:9".into()), ..Default::default() },
     );
-    mgr.enqueue_resolved(vec![track("5")], None, None, None, false, None);
+    mgr.enqueue_resolved(vec![track("5")], JobOptions::default());
     {
         let mut st = mgr.state.lock().unwrap();
         st.jobs[0].snap.status = DownloadItemStatus::Completed;
@@ -314,11 +307,7 @@ fn clear_finished_preserves_active_job_identity_across_index_shifts() {
             ResolvedTrack { track_id: "20".into(), title: Some("Active".into()), artist: None, album: None },
             ResolvedTrack { track_id: "30".into(), title: Some("Queued".into()), artist: None, album: None },
         ],
-        None,
-        None,
-        None,
-        false,
-        None,
+        JobOptions::default(),
     );
 
     let (job0_id, job1_id, job2_id) = {
@@ -364,5 +353,69 @@ fn checks_drm_ready_and_tos_requirement() {
     let (mgr, _) = make_test_mgr(&tmp, false);
     let err = mgr.ensure_ready_and_tos(false).unwrap_err();
     assert!(matches!(err, DownloadError::DrmNotReady));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn a_folder_download_is_its_own_job_and_keeps_its_folder_over_a_restart() {
+    let tmp = std::env::temp_dir().join(format!("cl-dl-folder-{}", uuid::Uuid::new_v4()));
+    let folder = tmp.join("usb stick");
+    let track = |id: &str| ResolvedTrack { track_id: id.into(), title: None, artist: None, album: None };
+    {
+        let (mgr, _) = make_test_mgr(&tmp, true);
+        mgr.enqueue_resolved(vec![track("1")], JobOptions::default());
+        let options = JobOptions { folder: Some(folder.clone()), ..Default::default() };
+        mgr.enqueue_resolved(vec![track("1"), track("2")], options.clone());
+        assert_eq!(mgr.enqueue_resolved(vec![track("1")], options).total, 3);
+    }
+    let (mgr, _) = make_test_mgr(&tmp, true);
+    let folders: Vec<_> = mgr.list(None, 0, 10).items.into_iter().map(|j| (j.track_id, j.folder)).collect();
+    assert_eq!(folders, [("1".into(), None), ("1".into(), Some(folder.clone())), ("2".into(), Some(folder))]);
+
+    // Playlist sync dropping the song doesn't touch the folder the user asked for.
+    mgr.purge_track("1", &[]);
+    assert_eq!(mgr.summary().total, 2);
+
+    assert_eq!(chosen_folder(None).unwrap(), None);
+    assert!(matches!(chosen_folder(Some("relative")), Err(DownloadError::BadRequest(_))));
+    let made = tmp.join("new/folder");
+    assert_eq!(chosen_folder(made.to_str()).unwrap(), Some(made.clone()));
+    assert!(made.is_dir());
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn a_downloaded_song_is_copied_with_its_lyrics_and_stays_indexed_where_it_was() {
+    let tmp = std::env::temp_dir().join(format!("cl-dl-copy-{}", uuid::Uuid::new_v4()));
+    let (mgr, _) = make_test_mgr(&tmp, true);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let saved = tmp.join("My. Song v1.flac");
+    std::fs::write(&saved, b"flac").unwrap();
+    std::fs::write(tmp.join("My. Song v1.lrc"), b"[00:01.00]la").unwrap();
+    let song = test_song("My. Song v1.", "Artist", "Album", None);
+    let job = |folder: Option<&Path>| {
+        let options = JobOptions { folder: folder.map(Path::to_path_buf), ..Default::default() };
+        let track = ResolvedTrack { track_id: "1".into(), title: None, artist: None, album: None };
+        mgr.enqueue_resolved(vec![track], options);
+        mgr.state.lock().unwrap().jobs.last().unwrap().clone()
+    };
+    mgr.record_in_index(&job(None), "1", &song, &saved, DownloadFormat::Flac, 44_100, 16);
+
+    let folder = tmp.join("chosen");
+    let to = build_output_paths(&folder, &song, DownloadFormat::Flac, "job");
+    job::copy_song(&saved, &to, false).await.unwrap();
+    assert_eq!(std::fs::read(&to.audio_path).unwrap(), b"flac");
+    assert!(!to.has_lyrics());
+    job::copy_song(&saved, &to, true).await.unwrap();
+    assert_eq!(std::fs::read(&to.lyrics_lrc_path).unwrap(), b"[00:01.00]la");
+    assert_eq!(std::fs::read_dir(&to.album_dir).unwrap().count(), 2, "no part files are left");
+
+    let folder_job = job(Some(&folder));
+    mgr.record_in_index(&folder_job, "1", &song, &to.audio_path, DownloadFormat::Flac, 44_100, 16);
+    assert_eq!(Path::new(&mgr.index().get("1").unwrap().1.path), saved);
+    // Without a file in the library, the one in the folder is what plays.
+    std::fs::remove_file(&saved).unwrap();
+    mgr.record_in_index(&folder_job, "1", &song, &to.audio_path, DownloadFormat::Flac, 44_100, 16);
+    assert_eq!(Path::new(&mgr.index().get("1").unwrap().1.path), to.audio_path);
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -35,6 +35,13 @@ impl DownloadManager {
         sample_rate: u32,
         bit_depth: u32,
     ) {
+        // The index holds one file per song. One in a folder of its own doesn't take the library's place.
+        if let Some((key, entry)) = job.snap.folder.as_ref().and_then(|_| self.index.get(catalog_id)) {
+            if Path::new(&entry.path) != path {
+                self.index.record(&key, Some(job.snap.source_id.as_str()), entry);
+                return;
+            }
+        }
         self.index.record(
             catalog_id,
             Some(job.snap.source_id.as_str()),
@@ -70,6 +77,8 @@ impl DownloadManager {
             let mut unmatched = Vec::new();
             for file in scanned {
                 match (file.apple_id, file.entry.isrc.clone()) {
+                    // Another copy of a song that is already known.
+                    (Some(id), _) if mgr.index.get(&id).is_some() => unmatched.push(file.entry.path),
                     (Some(id), _) => mgr.index.record(&id, None, file.entry),
                     (None, Some(isrc)) => by_isrc.entry(isrc).or_default().push(file.entry),
                     (None, None) => unmatched.push(file.entry.path),

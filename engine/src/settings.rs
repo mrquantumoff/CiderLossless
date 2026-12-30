@@ -71,6 +71,21 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
+/// Checks a folder the user chose to download into, and creates it if needed.
+pub fn prepare_download_dir(raw: &str) -> Result<PathBuf, SettingsError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(SettingsError::Invalid("download folder cannot be empty".into()));
+    }
+    let dir = expand_tilde(trimmed);
+    if !dir.is_absolute() {
+        return Err(SettingsError::Invalid("download folder must be an absolute path (or start with ~/ )".into()));
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| SettingsError::Invalid(format!("cannot create download folder {}: {e}", dir.display())))?;
+    Ok(dir)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EngineSettings {
@@ -213,29 +228,7 @@ impl SettingsStore {
             next.max_cache_mb = mb;
         }
         if let Some(dir_raw) = patch.download_dir {
-            let trimmed = dir_raw.trim();
-            if trimmed.is_empty() || trimmed.contains('\0') {
-                return Err(SettingsError::Invalid("download folder cannot be empty".into()));
-            }
-            let expanded = expand_tilde(trimmed);
-            if !expanded.is_absolute() {
-                return Err(SettingsError::Invalid(
-                    "download folder must be an absolute path (or start with ~/ )".into(),
-                ));
-            }
-            if let Err(e) = std::fs::create_dir_all(&expanded) {
-                return Err(SettingsError::Invalid(format!(
-                    "cannot create download folder {}: {e}",
-                    expanded.display()
-                )));
-            }
-            if !expanded.is_dir() {
-                return Err(SettingsError::Invalid(format!(
-                    "download path is not a directory: {}",
-                    expanded.display()
-                )));
-            }
-            next.download_dir = expanded.to_string_lossy().into_owned();
+            next.download_dir = prepare_download_dir(&dir_raw)?.to_string_lossy().into_owned();
         }
         if let Some(fmt) = patch.download_format {
             next.download_format = fmt;
