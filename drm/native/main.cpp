@@ -81,12 +81,21 @@ enum class RecoveryState : int {
 static std::atomic<RecoveryState> g_recovery_state{RecoveryState::Running};
 /* Finished refresh cycles, successful or not; lets a caller wait for the cycle it asked for. */
 static std::atomic<unsigned> g_refresh_cycles{0};
+/* Refresh cycles that failed in a row; 0 while the session works. */
+static std::atomic<int> g_refresh_failures{0};
 
 // Predicate that gates key-context requests while a recovery cycle runs.
 // Returns 1 when the daemon is not in its normal Running state.
 extern "C" int is_recovery_active(void)
 {
     return (g_recovery_state.load() != RecoveryState::Running) ? 1 : 0;
+}
+
+// A refresh cannot repair every broken session: some keep failing until the process restarts. The engine watches this
+// count to hold its work meanwhile and to restart when it keeps growing.
+extern "C" int hybris_recovery_failures(void)
+{
+    return g_refresh_failures.load();
 }
 
 // ---------------------------------------------------------------------------
@@ -161,6 +170,7 @@ static void recovery_worker()
         if (!g_recovery_active.load()) {  // signed out while waiting: nothing to recover
             g_recovery_state.store(RecoveryState::Running);
             consec_fails = 0;
+            g_refresh_failures.store(0);
             continue;
         }
         g_recovery_state.store(RecoveryState::Scheduled);
@@ -208,6 +218,7 @@ static void recovery_worker()
         if (!g_recovery_active.load()) {  // the session ended during the backoff
             g_recovery_state.store(RecoveryState::Running);
             consec_fails = 0;
+            g_refresh_failures.store(0);
             continue;
         }
 
@@ -218,20 +229,25 @@ static void recovery_worker()
         // Single-threaded by design: the worker is the only caller of
         // refresh_decrypt_ctx().  No other code path calls it directly.
         aml_refresh_decrypt_ctx_guarded();
-        g_refresh_cycles.fetch_add(1);
 
         // ── Evaluate success ────────────────────────────────────────────────
         // is_preshare_ctx_ready() reads preshareCtx under g_ctx_mutex (main.c).
         // A non-null context means Apple accepted the new lease and FairPlay
         // key derivation succeeded — requests can resume.
-        if (is_preshare_ctx_ready()) {
+        if (!g_recovery_active.load()) {  // signed out during the refresh: a retry would never come
             consec_fails = 0;
+            g_refresh_failures.store(0);
+            g_recovery_state.store(RecoveryState::Running);
+        } else if (is_preshare_ctx_ready()) {
+            consec_fails = 0;
+            g_refresh_failures.store(0);
             g_recovery_state.store(RecoveryState::Running);
             fprintf(stderr,
                 "[recovery] STATE=Running — REFRESH_SUCCESS, "
                 "decrypt context ready, HTTP servers resuming normal operation\n");
         } else {
             consec_fails++;
+            g_refresh_failures.store(consec_fails);
             g_recovery_state.store(RecoveryState::Failed);
 
             int next_idx   = (consec_fails <= kBackoffMaxIdx) ? consec_fails
@@ -248,6 +264,7 @@ static void recovery_worker()
             // queue + backoff path, so exponential spacing is preserved.
             schedule_recovery(kRetryInternal);
         }
+        g_refresh_cycles.fetch_add(1);  // last, so that a waiting key open sees how the cycle ended
     }
 }
 

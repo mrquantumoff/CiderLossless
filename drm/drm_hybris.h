@@ -68,6 +68,9 @@ void *hybris_open_kd_ctx_from_uri(const char *adam, const char *uri, unsigned *e
  */
 int hybris_backend_decrypt(void *ctx, unsigned epoch, uint8_t *data, uint32_t len);
 
+/* Lease refreshes that failed in a row; 0 while the session works. Some broken sessions only recover in a new process. */
+int hybris_recovery_failures(void);
+
 #ifdef __cplusplus
 }
 #endif

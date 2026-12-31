@@ -226,7 +226,7 @@ uninstall:
 	rm -f $(addprefix $(DESTDIR)/usr/include/,$(HEADERS))
 
 # Unit tests for header-only wrapper helpers (adapted from PR #1).
-NATIVE_C_TESTS = tests/music_token_request_test tests/subscription_status_test tests/prologue_test tests/tlsver_test tests/private_file_test tests/watcher_table_test
+NATIVE_C_TESTS = tests/music_token_request_test tests/subscription_status_test tests/prologue_test tests/tlsver_test tests/private_file_test tests/watcher_table_test tests/recovery_test
 
 tests/music_token_request_test: tests/music_token_request_test.c native/music_token_request.h native/cJSON.c
 	$(CC) -std=gnu11 -g -Inative -o $@ tests/music_token_request_test.c native/cJSON.c -lm
@@ -241,6 +241,9 @@ tests/private_file_test: tests/private_file_test.c private_file.h
 tests/watcher_table_test: tests/watcher_table_test.c drm_hybris.c $(TARGET)
 	$(CC) -std=gnu11 -g -w -D_GNU_SOURCE -I. -Inative -DDRM_LIB_BUILD -fno-stack-protector -o $@ tests/watcher_table_test.c \
 	      -L. -ldrm_client -Wl,-rpath,'$$ORIGIN/..' -lcurl -lssl -lcrypto -lstdc++ -lm -ldl -lpthread
+
+tests/recovery_test: tests/recovery_test.cpp native/main.cpp
+	$(CXX) -std=c++17 -g -Wall -o $@ tests/recovery_test.cpp -lpthread
 
 tests/prologue_test: tests/prologue_test.c prologue.h
 	$(CC) -std=gnu11 -g -Wall -Wextra -I. -o $@ tests/prologue_test.c
