@@ -223,6 +223,10 @@ static void recovery_worker()
         }
 
         // ── Enter Refreshing state — gate incoming client requests ──────────
+        {   // Whatever failed before now is covered by this refresh; a second one would only disturb the new keys.
+            std::lock_guard<std::mutex> lk(g_recovery_mtx);
+            while (!g_recovery_q.empty()) g_recovery_q.pop();
+        }
         g_recovery_state.store(RecoveryState::Refreshing);
         fprintf(stderr, "[recovery] STATE=Refreshing — calling refresh_decrypt_ctx()\n");
 
@@ -293,7 +297,8 @@ extern "C" int recovery_refresh_and_wait(int timeout_ms)
     unsigned before = g_refresh_cycles.load();
     schedule_recovery(kPlaybackErrSentinel);
     if (!wait_for(timeout_ms, [before] { return g_refresh_cycles.load() != before; })) return 0;
-    return recovery_wait_idle(0) && is_preshare_ctx_ready();
+    // Not the state: another event may have scheduled the next cycle already.
+    return hybris_recovery_failures() == 0 && is_preshare_ctx_ready();
 }
 
 // Called once leaseMgr and FHinstance are ready (drm_lib_init).
