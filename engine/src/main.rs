@@ -10,6 +10,7 @@ mod diagnostics;
 mod download;
 mod download_index;
 mod drm;
+mod drm_watchdog;
 mod ffmpeg;
 mod gapless;
 mod libs;
@@ -149,6 +150,14 @@ async fn main() -> anyhow::Result<()> {
         downloads.index(),
     );
 
+    tokio::spawn(drm_watchdog::run(
+        cfg.cache_dir.join("drm-restart"),
+        Arc::clone(&drm),
+        Arc::clone(&playback),
+        Arc::clone(&downloads),
+        Arc::clone(&lyric_sync),
+    ));
+
     let state = AppState {
         config: cfg.clone(),
         settings,
@@ -166,7 +175,7 @@ async fn main() -> anyhow::Result<()> {
 
     let app = build_router(state);
     let addr: SocketAddr = format!("{}:{}", cfg.bind_addr, cfg.port).parse()?;
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = bind(addr).await?;
     info!("Cider Lossless Engine listening on http://{addr}");
 
     axum::serve(listener, app)
@@ -181,4 +190,17 @@ async fn main() -> anyhow::Result<()> {
         .await?;
 
     Ok(())
+}
+
+/// After a restart of its own, the engine can come up before the old process has let go of the port.
+async fn bind(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    for _ in 0..20 {
+        match tokio::net::TcpListener::bind(addr).await {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            result => return result,
+        }
+    }
+    tokio::net::TcpListener::bind(addr).await
 }

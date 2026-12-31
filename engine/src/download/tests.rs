@@ -103,6 +103,38 @@ async fn parallel_dispatcher_runs_every_job_and_frees_its_slots() {
 }
 
 #[tokio::test]
+async fn songs_wait_while_the_drm_session_is_repaired() {
+    let tmp = std::env::temp_dir().join(format!("cl-dl-rec-{}", uuid::Uuid::new_v4()));
+    let (mgr, _) = make_test_mgr_with_worker(&tmp, true, true);
+    mgr.drm.set_ready_for_test(true);
+    mgr.drm.set_recovery_failures_for_test(1);
+    assert!(mgr.ensure_ready_and_tos(false).is_ok());
+    let track = |id: &str| ResolvedTrack { track_id: id.into(), title: None, artist: None, album: None };
+    mgr.enqueue_resolved(vec![track("1"), track("2")], JobOptions::default());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let s = mgr.summary();
+    assert_eq!((s.queued, s.failed), (2, 0));
+
+    // A job that had already started when the session broke is held too, and can still be cancelled.
+    let job = mgr.state.lock().unwrap().jobs[0].clone();
+    let id = job.snap.id.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let running = tokio::spawn({
+        let (mgr, id, cancel) = (Arc::clone(&mgr), id.clone(), Arc::clone(&cancel));
+        async move { mgr.process_job(&id, job, &cancel).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!running.is_finished());
+    assert_eq!(mgr.summary().failed, 0);
+    cancel.store(true, Ordering::SeqCst);
+    running.await.unwrap();
+    let st = mgr.state.lock().unwrap();
+    assert_eq!(st.jobs.iter().find(|j| j.snap.id == id).unwrap().snap.status, DownloadItemStatus::Cancelled);
+    drop(st);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
 async fn songs_in_the_index_are_skipped_without_downloading_wherever_they_are_saved() {
     let tmp = std::env::temp_dir().join(format!("cl-dl-indexed-{}", uuid::Uuid::new_v4()));
     let (mgr, _) = make_test_mgr_with_worker(&tmp, true, true);

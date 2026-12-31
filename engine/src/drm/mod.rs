@@ -95,6 +95,8 @@ pub struct DrmManager {
     inner: Arc<Mutex<DrmInner>>,
     /// Serializes calls into libdrm_client / libhybris init & sign-in.
     native_lock: Mutex<()>,
+    #[cfg(test)]
+    test_failures: std::sync::atomic::AtomicI32,
 }
 
 // Safety: DrmManager synchronizes all FFI access through internal mutexes.
@@ -125,6 +127,8 @@ impl DrmManager {
                 challenge_waiter: None,
             })),
             native_lock: Mutex::new(()),
+            #[cfg(test)]
+            test_failures: Default::default(),
         })
     }
 
@@ -165,7 +169,18 @@ impl DrmManager {
 
     pub fn status(&self) -> DrmStatusSnapshot {
         let libs_present = self.libs_present();
+        let recovering = self.is_recovering();
         let inner = self.inner.lock().unwrap();
+        if recovering {
+            return DrmStatusSnapshot {
+                state: DrmState::SigningIn,
+                fairplay_ready: false,
+                libs_present,
+                account_hint: inner.account_hint.clone(),
+                last_error: Some("Apple's DRM session stopped working. Reconnecting…".into()),
+                pending_challenge: None,
+            };
+        }
         DrmStatusSnapshot {
             state: if !libs_present && !inner.fairplay_ready { DrmState::MissingLibs } else { inner.state.clone() },
             fairplay_ready: inner.fairplay_ready,
@@ -177,11 +192,26 @@ impl DrmManager {
     }
 
     pub fn is_ready(&self) -> bool {
-        self.inner.lock().unwrap().fairplay_ready
+        self.inner.lock().unwrap().fairplay_ready && self.recovery_failures() == 0
     }
 
-    /// A sign-in or session resume is in progress; DRM may become ready shortly.
+    /// How many times in a row Apple's code failed to repair a session that broke; 0 while it works.
+    pub fn recovery_failures(&self) -> i32 {
+        let failures = unsafe { ffi::hybris_recovery_failures() };
+        #[cfg(test)]
+        let failures = failures + self.test_failures.load(std::sync::atomic::Ordering::SeqCst);
+        failures
+    }
+
+    fn is_recovering(&self) -> bool {
+        self.inner.lock().unwrap().fairplay_ready && self.recovery_failures() > 0
+    }
+
+    /// A sign-in, session resume or repair is in progress; DRM may become ready shortly.
     pub fn is_signing_in(&self) -> bool {
+        if self.is_recovering() {
+            return true;
+        }
         let inner = self.inner.lock().unwrap();
         !inner.fairplay_ready && inner.state == DrmState::SigningIn
     }
@@ -200,6 +230,11 @@ impl DrmManager {
         let mut inner = self.inner.lock().unwrap();
         inner.fairplay_ready = ready;
         inner.state = if ready { DrmState::Ready } else { DrmState::SignedOut };
+    }
+
+    #[cfg(test)]
+    pub fn set_recovery_failures_for_test(&self, failures: i32) {
+        self.test_failures.store(failures, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Submit a 2FA verification code or dialog choice index for an active sign-in challenge.
@@ -471,6 +506,27 @@ unsafe extern "C" fn auth_callback_trampoline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broken_session_counts_as_starting_until_it_works_again() {
+        let dir = std::env::temp_dir().join(format!("cl-drm-rec-{}", uuid::Uuid::new_v4()));
+        let mgr = DrmManager::new(dir.clone(), dir.join("lib64"), dir.join("linker"));
+
+        // Signed out: failures left over from an earlier session don't matter.
+        mgr.set_recovery_failures_for_test(1);
+        assert!(!mgr.is_signing_in());
+
+        mgr.set_ready_for_test(true);
+        assert!(!mgr.is_ready() && mgr.is_signing_in());
+        assert!(matches!(mgr.open_session(), Err(DrmError::NotReady)));
+        let status = mgr.status();
+        assert!(!status.fairplay_ready && status.last_error.is_some());
+        assert_eq!(status.state, DrmState::SigningIn);
+
+        mgr.set_recovery_failures_for_test(0);
+        assert!(mgr.is_ready() && !mgr.is_signing_in());
+        assert!(mgr.status().fairplay_ready);
+    }
 
     #[test]
     fn storefront_id_accepts_two_letter_codes_and_rejects_numeric_storefronts() {

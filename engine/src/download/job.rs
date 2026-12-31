@@ -45,6 +45,11 @@ impl DownloadManager {
         if skip_indexed && self.skip_if_indexed(job_id, &[&job.snap.source_id, &track_id], None) {
             return;
         }
+        self.wait_for_drm(job_id, cancel).await;
+        if cancel.load(Ordering::SeqCst) {
+            self.mark_cancelled(job_id);
+            return;
+        }
         if !self.drm.is_ready() {
             self.mark_failed(job_id, "FairPlay DRM is not ready — sign in again");
             return;
@@ -702,6 +707,12 @@ impl DownloadManager {
                     if cancel.load(Ordering::SeqCst) {
                         return Err("Cancelled".into());
                     }
+                    // The session broke, not the song. The engine repairs it or restarts, which queues this job again.
+                    if e.is::<DrmError>() && self.drm.is_signing_in() && attempt + 1 < MAX_DECRYPT_ATTEMPTS {
+                        last_err = e.to_string();
+                        self.wait_for_drm(job_id, cancel).await;
+                        continue;
+                    }
                     let msg_lower = e.to_string().to_ascii_lowercase();
                     let retryable = e.downcast_ref::<DrmError>().is_some_and(|d| matches!(d, DrmError::StaleContext))
                         || ["http", "eof", "end of file", "timed out", "timeout", "connection", "reset", "broken pipe"]
@@ -723,6 +734,19 @@ impl DownloadManager {
         }
 
         Err(last_err)
+    }
+}
+
+impl DownloadManager {
+    /// Holds a job while the DRM session starts or is being repaired.
+    async fn wait_for_drm(&self, job_id: &str, cancel: &AtomicBool) {
+        if !self.drm.is_signing_in() {
+            return;
+        }
+        self.update_job(job_id, |snap| snap.stage = Some("Waiting for Apple's DRM session…".into()));
+        while self.drm.is_signing_in() && !cancel.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
     }
 }
 

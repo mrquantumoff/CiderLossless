@@ -67,7 +67,7 @@ pub(super) fn queue_signature(st: &DownloadState) -> u64 {
 
 impl DownloadManager {
     /// Writes the job list when a job was added, removed or changed status.
-    pub(super) fn save_queue_if_changed(&self) {
+    pub(crate) fn save_queue_if_changed(&self) {
         let _save_guard = self.queue_save_lock.lock().unwrap();
         let json = {
             let st = self.state.lock().unwrap();

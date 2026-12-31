@@ -28,4 +28,6 @@ extern "C" {
     pub fn hybris_open_kd_ctx_from_uri(adam: *const c_char, uri: *const c_char, epoch: *mut c_uint) -> *mut c_void;
 
     pub fn hybris_backend_decrypt(ctx: *mut c_void, epoch: c_uint, data: *mut u8, len: u32) -> c_int;
+
+    pub fn hybris_recovery_failures() -> c_int;
 }

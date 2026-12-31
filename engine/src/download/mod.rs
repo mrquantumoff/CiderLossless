@@ -177,7 +177,8 @@ impl DownloadManager {
     }
 
     pub(crate) fn ensure_ready_and_tos(&self, acknowledge_tos: bool) -> Result<EngineSettings, DownloadError> {
-        if !self.drm.is_ready() {
+        // Songs queued while the session starts or is being repaired wait for it.
+        if !self.drm.is_ready() && !self.drm.is_signing_in() {
             return Err(DownloadError::DrmNotReady);
         }
         let mut settings = self.settings.get();
