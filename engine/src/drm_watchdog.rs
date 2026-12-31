@@ -49,10 +49,11 @@ pub async fn run(
             continue;
         }
         let (song, since) = waiting.get_or_insert_with(|| (playing(), Instant::now()));
-        let busy = (song.is_some() && playing() == *song)
-            || streams.is_read()
-            || downloads.is_scanning()
-            || lyric_sync.status().remaining > 0;
+        let working = streams.is_read() || downloads.is_scanning() || lyric_sync.status().remaining > 0;
+        if working {
+            *song = playing(); // the song that plays when the work is done gets to finish too
+        }
+        let busy = working || (song.is_some() && playing() == *song);
         if busy && since.elapsed() < MAX_WAIT {
             continue;
         }
@@ -130,8 +131,7 @@ async fn key_server_answers() -> bool {
 /// Ends this process and has a new one started: by systemd when it runs the engine (`Restart=on-failure`), otherwise
 /// directly. Returns only if that failed.
 fn restart() -> std::io::Error {
-    let supervised = std::env::var("SYSTEMD_EXEC_PID").is_ok_and(|pid| pid.parse::<u32>() == Ok(std::process::id()));
-    if !supervised {
+    if !systemd_restarts_us() {
         let spawned = std::env::current_exe()
             .and_then(|exe| std::process::Command::new(exe).args(std::env::args_os().skip(1)).spawn());
         if let Err(e) = spawned {
@@ -139,6 +139,19 @@ fn restart() -> std::io::Error {
         }
     }
     exit_now(1)
+}
+
+/// Started by hand, by Cider or from the desktop's autostart, the engine isn't started again when it exits. The last
+/// is a systemd unit too, but one with `Restart=no`.
+fn systemd_restarts_us() -> bool {
+    if std::env::var("SYSTEMD_EXEC_PID").ok().and_then(|pid| pid.parse().ok()) != Some(std::process::id()) {
+        return false;
+    }
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let Some(unit) = cgroup.trim().rsplit('/').next().filter(|unit| unit.ends_with(".service")) else { return false };
+    let policy =
+        std::process::Command::new("systemctl").args(["--user", "show", "-p", "Restart", "--value", unit]).output();
+    policy.is_ok_and(|out| matches!(String::from_utf8_lossy(&out.stdout).trim(), "on-failure" | "always"))
 }
 
 /// Skips exit handlers: they would destroy state that the DRM library's threads are still waiting on, and hang.

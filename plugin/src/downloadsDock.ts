@@ -61,6 +61,14 @@ function isBusy(s: DownloadSummary): boolean {
   return s.state === "scanning" || (s.active_items?.length ?? 0) > 0 || s.queued > 0;
 }
 
+/** Why the engine holds the queue, if it does. */
+function waitingFor(): string | null {
+  const drm = losslessState.drm;
+  if (!losslessState.connected) return null;
+  if (!drm.fairplay_ready) return drm.state === "signing_in" ? "Connecting to Apple…" : "Sign in to continue";
+  return drm.last_error ? "Reconnecting to Apple…" : null;
+}
+
 export class DownloadsDock {
   private el: HTMLElement | null = null;
   private wasBusy = false;
@@ -76,7 +84,7 @@ export class DownloadsDock {
       style.textContent = CSS;
       document.head.appendChild(style);
     }
-    watch(() => losslessState.downloads, (s) => this.update(s), { immediate: true });
+    watch(() => [losslessState.downloads, losslessState.drm] as const, ([s]) => this.update(s), { immediate: true });
   }
 
   private ensureEl(): HTMLElement {
@@ -136,12 +144,14 @@ export class DownloadsDock {
       sub.textContent = s.scan_message || `${s.scan_found} songs found`;
     } else if (busy) {
       const active = s.active_items ?? [];
-      title.textContent = s.paused ? `Paused · ${finished} of ${s.total}` : `Downloading ${finished} of ${s.total}`;
+      const waiting = active.length ? null : waitingFor();
+      const doing = s.paused ? "Paused ·" : waiting ? "Waiting ·" : "Downloading";
+      title.textContent = `${doing} ${finished} of ${s.total}`;
       const first = active[0];
       const name = first ? first.title || first.track_id : "";
       sub.textContent = first
         ? `${name}${active.length > 1 ? ` +${active.length - 1} more` : ""}${s.queued ? ` · ${s.queued} queued` : ""}`
-        : `${s.queued} queued`;
+        : `${waiting && !s.paused ? `${waiting} · ` : ""}${s.queued} queued`;
     } else {
       title.textContent = s.failed > 0 ? `Downloads finished · ${s.failed} failed` : "Downloads complete";
       const first = s.failures?.[0];

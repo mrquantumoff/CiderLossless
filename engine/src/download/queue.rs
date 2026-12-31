@@ -1,6 +1,7 @@
 //! The job list on disk (`downloads-queue.json`), so it survives engine restarts.
 
 use std::path::Path;
+use std::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -53,6 +54,17 @@ pub(super) fn load_saved_queue(path: &Path) -> (Vec<DownloadJob>, bool) {
     (jobs, saved.paused)
 }
 
+/// A running job that was cancelled is saved as cancelled at once: it can take a while to stop, and the engine may
+/// restart before that.
+fn status_to_save(st: &DownloadState, job: &DownloadJob) -> DownloadItemStatus {
+    let cancelled = st.active.get(&job.snap.id).is_some_and(|cancel| cancel.load(Ordering::SeqCst));
+    if cancelled && job.snap.status.is_pending_or_active() {
+        DownloadItemStatus::Cancelled
+    } else {
+        job.snap.status
+    }
+}
+
 pub(super) fn queue_signature(st: &DownloadState) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -60,7 +72,7 @@ pub(super) fn queue_signature(st: &DownloadState) -> u64 {
     for j in &st.jobs {
         j.snap.id.hash(&mut h);
         j.snap.track_id.hash(&mut h);
-        (j.snap.status as u8).hash(&mut h);
+        (status_to_save(st, j) as u8).hash(&mut h);
     }
     h.finish()
 }
@@ -83,7 +95,7 @@ impl DownloadManager {
                     .jobs
                     .iter()
                     .map(|j| SavedJob {
-                        snap: j.snap.clone(),
+                        snap: DownloadJobSnapshot { status: status_to_save(&st, j), ..j.snap.clone() },
                         storefront: j.storefront.clone(),
                         language: j.language.clone(),
                         overwrite: j.overwrite,

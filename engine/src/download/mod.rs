@@ -260,6 +260,7 @@ impl DownloadManager {
                 if matches(&job.snap) {
                     if let Some(cancel) = active.get(&job.snap.id) {
                         cancel.store(true, Ordering::SeqCst);
+                        changed = true;
                     }
                 }
             }

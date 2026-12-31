@@ -114,9 +114,9 @@ async fn main() -> anyhow::Result<()> {
     // Attempt non-blocking resume of any previously saved FairPlay session
     if drm.libs_present() && drm.has_saved_session() {
         drm.mark_resuming();
-        // The user didn't ask for a restart of the engine's own, so it tries harder to end up signed in.
-        let retries: &[u64] = if drm_watchdog::restarted_recently(&restart_marker) { &[10, 30, 60] } else { &[] };
-        tokio::spawn(resume_session(Arc::clone(&drm), retries));
+        // The user didn't ask for a restart of the engine's own, so it must not leave them signed out.
+        let keep_trying = drm_watchdog::restarted_recently(&restart_marker);
+        tokio::spawn(resume_session(Arc::clone(&drm), keep_trying));
     } else if !drm.libs_present() {
         warn!(
             lib64_dir = %cfg.lib64_dir.display(),
@@ -194,8 +194,8 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn resume_session(drm: Arc<DrmManager>, retry_after_secs: &[u64]) {
-    let mut waits = retry_after_secs.iter();
+async fn resume_session(drm: Arc<DrmManager>, keep_trying: bool) {
+    let mut waits = [10, 30, 60].into_iter().chain(std::iter::repeat(300));
     loop {
         let attempt = Arc::clone(&drm);
         match tokio::task::spawn_blocking(move || attempt.try_resume_session()).await {
@@ -204,8 +204,10 @@ async fn resume_session(drm: Arc<DrmManager>, retry_after_secs: &[u64]) {
             }
             _ => return,
         }
-        let Some(secs) = waits.next() else { return };
-        tokio::time::sleep(std::time::Duration::from_secs(*secs)).await;
+        if !keep_trying {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(waits.next().unwrap_or(300))).await;
         if !drm.can_retry_resume() {
             return;
         }

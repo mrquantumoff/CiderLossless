@@ -187,8 +187,8 @@ async fn songs_in_the_index_are_skipped_without_downloading_wherever_they_are_sa
         },
     );
     let track = |id: &str| ResolvedTrack { track_id: id.into(), title: None, artist: None, album: None };
-    // DRM is not signed in: anything that would really download fails.
-    mgr.enqueue_resolved(vec![track("555"), track("i.lib5"), track("777")], JobOptions::default());
+    // Without a user token, a library song that would really download fails at its lookup.
+    mgr.enqueue_resolved(vec![track("555"), track("i.lib5"), track("i.777")], JobOptions::default());
     for _ in 0..200 {
         if mgr.summary().queued == 0 && mgr.summary().active_items.is_empty() {
             break;
@@ -204,7 +204,7 @@ async fn songs_in_the_index_are_skipped_without_downloading_wherever_they_are_sa
         assert_eq!(snap.output_path.as_deref(), Some(file.to_string_lossy().as_ref()));
         assert_eq!(snap.title.as_deref(), Some("Five"));
     }
-    assert_eq!(by_source("777").status, DownloadItemStatus::Failed);
+    assert_eq!(by_source("i.777").status, DownloadItemStatus::Failed);
     drop(st);
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -501,5 +501,28 @@ async fn a_downloaded_song_is_copied_with_its_lyrics_and_stays_indexed_where_it_
     mgr.clear_finished();
     assert!(shown_done());
     assert_eq!(mgr.enqueue_sync_tracks(wanted(), None, None, None, false), 0);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn a_cancelled_download_stays_cancelled_when_the_engine_restarts_before_it_stopped() {
+    let tmp = std::env::temp_dir().join(format!("cl-dl-canc-{}", uuid::Uuid::new_v4()));
+    let (mgr, _) = make_test_mgr(&tmp, true);
+    let track = |id: &str| ResolvedTrack { track_id: id.into(), title: None, artist: None, album: None };
+    mgr.enqueue_resolved(vec![track("1"), track("2")], JobOptions::default());
+    {
+        let mut st = mgr.state.lock().unwrap();
+        for i in 0..2 {
+            st.jobs[i].snap.status = DownloadItemStatus::Downloading;
+            let id = st.jobs[i].snap.id.clone();
+            st.active.insert(id, Arc::new(AtomicBool::new(false)));
+        }
+    }
+    let first = mgr.list(None, 0, 1).items[0].id.clone();
+    assert!(mgr.cancel_item(&first));
+
+    let (restarted, _) = make_test_mgr(&tmp, true);
+    let statuses: Vec<_> = restarted.list(None, 0, 10).items.iter().map(|j| j.status).collect();
+    assert_eq!(statuses, [DownloadItemStatus::Cancelled, DownloadItemStatus::Queued]);
     let _ = std::fs::remove_dir_all(&tmp);
 }
