@@ -519,7 +519,9 @@ async fn handle_stream_get(State(state): State<AppState>, Path(id): Path<String>
 
     let content_len = end - start + 1;
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+    let guard = state.streams.reader_guard();
     tokio::task::spawn_blocking(move || {
+        let _guard = guard;
         let mut reader = reader;
         let mut offset = start;
         let mut remaining = content_len;

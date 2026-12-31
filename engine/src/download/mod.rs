@@ -177,8 +177,7 @@ impl DownloadManager {
     }
 
     pub(crate) fn ensure_ready_and_tos(&self, acknowledge_tos: bool) -> Result<EngineSettings, DownloadError> {
-        // Songs queued while the session starts or is being repaired wait for it.
-        if !self.drm.is_ready() && !self.drm.is_signing_in() {
+        if !self.drm.is_ready() {
             return Err(DownloadError::DrmNotReady);
         }
         let mut settings = self.settings.get();
@@ -732,12 +731,12 @@ impl DownloadManager {
             loop {
                 let max = mgr.max_parallel();
                 let mut started = Vec::new();
+                // Without a working session every job would fail, so hold them: it may be resuming after a start,
+                // under repair, or waiting for the user to sign in.
+                let drm_down = !mgr.drm.is_ready() || mgr.drm.is_recovering();
                 {
                     let mut st = mgr.state.lock().unwrap();
-                    // Right after a restart the saved session is still resuming; queued
-                    // jobs would fail with "DRM not ready", so hold them for a moment.
-                    let drm_starting = mgr.drm.is_signing_in();
-                    while !drm_starting && !st.paused && st.active.len() < max {
+                    while !drm_down && !st.paused && st.active.len() < max {
                         let Some(job) = st.jobs.iter_mut().find(|j| j.snap.status == DownloadItemStatus::Queued) else {
                             break;
                         };
@@ -753,7 +752,7 @@ impl DownloadManager {
                 }
 
                 if started.is_empty() {
-                    if mgr.drm.is_signing_in() {
+                    if drm_down {
                         let _ = tokio::time::timeout(Duration::from_secs(1), mgr.notify.notified()).await;
                     } else {
                         mgr.notify.notified().await;
@@ -770,6 +769,10 @@ impl DownloadManager {
                 }
             }
         });
+    }
+
+    pub fn is_scanning(&self) -> bool {
+        self.state.lock().unwrap().scanning
     }
 
     fn max_parallel(&self) -> usize {

@@ -567,7 +567,7 @@ onMounted(() => {
         </div>
       </form>
 
-      <p v-if="state.drm.last_error && !state.drm.fairplay_ready" class="st-foot cl-error">{{ state.drm.last_error }}</p>
+      <p v-if="state.drm.last_error" class="st-foot cl-error">{{ state.drm.last_error }}</p>
 
       <div class="st-head">Playback</div>
       <div class="st-group">

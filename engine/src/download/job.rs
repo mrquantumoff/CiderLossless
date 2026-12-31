@@ -574,9 +574,9 @@ impl DownloadManager {
         tmp_m4a_path: &Path,
         cancel: &Arc<AtomicBool>,
     ) -> Result<TempFileGuard, String> {
-        let mut last_err = String::from("Download failed");
-
-        for attempt in 0..MAX_DECRYPT_ATTEMPTS {
+        let mut attempt = 0;
+        let mut repairs = 0;
+        loop {
             if cancel.load(Ordering::SeqCst) {
                 return Err("Cancelled".into());
             }
@@ -584,8 +584,9 @@ impl DownloadManager {
             let media = match CbcsMediaPlaylist::fetch(&self.stream_http, variant_url).await {
                 Ok(m) => m,
                 Err(e) => {
-                    last_err = format!("Media playlist error: {e}");
+                    let last_err = format!("Media playlist error: {e}");
                     if attempt + 1 < MAX_DECRYPT_ATTEMPTS {
+                        attempt += 1;
                         tokio::time::sleep(Duration::from_secs(2)).await;
                         continue;
                     }
@@ -708,19 +709,21 @@ impl DownloadManager {
                         return Err("Cancelled".into());
                     }
                     // The session broke, not the song. The engine repairs it or restarts, which queues this job again.
-                    if e.is::<DrmError>() && self.drm.is_signing_in() && attempt + 1 < MAX_DECRYPT_ATTEMPTS {
-                        last_err = e.to_string();
+                    let drm_err = drm_error(&e);
+                    if drm_err.is_some() && self.drm.is_recovering() && repairs < MAX_DECRYPT_ATTEMPTS {
+                        repairs += 1;
                         self.wait_for_drm(job_id, cancel).await;
                         continue;
                     }
                     let msg_lower = e.to_string().to_ascii_lowercase();
-                    let retryable = e.downcast_ref::<DrmError>().is_some_and(|d| matches!(d, DrmError::StaleContext))
+                    let retryable = matches!(drm_err, Some(DrmError::StaleContext))
                         || ["http", "eof", "end of file", "timed out", "timeout", "connection", "reset", "broken pipe"]
                             .iter()
                             .any(|needle| msg_lower.contains(needle));
-                    last_err = e.to_string();
+                    let last_err = e.to_string();
                     if retryable && attempt + 1 < MAX_DECRYPT_ATTEMPTS {
                         warn!(track = %track_id, attempt = attempt + 1, error = %last_err, "Retrying ALAC download/decrypt");
+                        attempt += 1;
                         tokio::time::sleep(Duration::from_secs(2)).await;
                         continue;
                     }
@@ -732,19 +735,23 @@ impl DownloadManager {
                 }
             }
         }
-
-        Err(last_err)
     }
+}
+
+/// The DRM error behind a failed decrypt. In the middle of a song the MP4 reader wraps it.
+pub(super) fn drm_error(e: &anyhow::Error) -> Option<&DrmError> {
+    e.chain().find_map(|cause| cause.downcast_ref())
 }
 
 impl DownloadManager {
     /// Holds a job while the DRM session starts or is being repaired.
     async fn wait_for_drm(&self, job_id: &str, cancel: &AtomicBool) {
-        if !self.drm.is_signing_in() {
+        let starting = || self.drm.is_signing_in() || self.drm.is_recovering();
+        if !starting() {
             return;
         }
         self.update_job(job_id, |snap| snap.stage = Some("Waiting for Apple's DRM session…".into()));
-        while self.drm.is_signing_in() && !cancel.load(Ordering::SeqCst) {
+        while starting() && !cancel.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }

@@ -103,17 +103,20 @@ async fn main() -> anyhow::Result<()> {
         "Starting Cider Lossless Engine"
     );
 
+    // Before anything else: a second engine must not touch the DRM session or the download list.
+    let addr: SocketAddr = format!("{}:{}", cfg.bind_addr, cfg.port).parse()?;
+    let listener = bind(addr).await?;
+
     let drm = DrmManager::new(cfg.drm_base_dir.clone(), cfg.lib64_dir.clone(), cfg.linker_dir.clone());
+
+    let restart_marker = cfg.cache_dir.join("drm-restart");
 
     // Attempt non-blocking resume of any previously saved FairPlay session
     if drm.libs_present() && drm.has_saved_session() {
         drm.mark_resuming();
-        let drm_resume = Arc::clone(&drm);
-        tokio::task::spawn_blocking(move || {
-            if let Err(e) = drm_resume.try_resume_session() {
-                warn!(error = %e, "Could not auto-resume saved FairPlay session; sign in from Cider plugin settings");
-            }
-        });
+        // The user didn't ask for a restart of the engine's own, so it tries harder to end up signed in.
+        let retries: &[u64] = if drm_watchdog::restarted_recently(&restart_marker) { &[10, 30, 60] } else { &[] };
+        tokio::spawn(resume_session(Arc::clone(&drm), retries));
     } else if !drm.libs_present() {
         warn!(
             lib64_dir = %cfg.lib64_dir.display(),
@@ -151,9 +154,10 @@ async fn main() -> anyhow::Result<()> {
     );
 
     tokio::spawn(drm_watchdog::run(
-        cfg.cache_dir.join("drm-restart"),
+        restart_marker,
         Arc::clone(&drm),
         Arc::clone(&playback),
+        Arc::clone(&streams),
         Arc::clone(&downloads),
         Arc::clone(&lyric_sync),
     ));
@@ -174,8 +178,6 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let app = build_router(state);
-    let addr: SocketAddr = format!("{}:{}", cfg.bind_addr, cfg.port).parse()?;
-    let listener = bind(addr).await?;
     info!("Cider Lossless Engine listening on http://{addr}");
 
     axum::serve(listener, app)
@@ -190,6 +192,24 @@ async fn main() -> anyhow::Result<()> {
         .await?;
 
     Ok(())
+}
+
+async fn resume_session(drm: Arc<DrmManager>, retry_after_secs: &[u64]) {
+    let mut waits = retry_after_secs.iter();
+    loop {
+        let attempt = Arc::clone(&drm);
+        match tokio::task::spawn_blocking(move || attempt.try_resume_session()).await {
+            Ok(Err(e)) => {
+                warn!(error = %e, "Could not auto-resume saved FairPlay session; sign in from Cider plugin settings")
+            }
+            _ => return,
+        }
+        let Some(secs) = waits.next() else { return };
+        tokio::time::sleep(std::time::Duration::from_secs(*secs)).await;
+        if !drm.can_retry_resume() {
+            return;
+        }
+    }
 }
 
 /// After a restart of its own, the engine can come up before the old process has let go of the port.

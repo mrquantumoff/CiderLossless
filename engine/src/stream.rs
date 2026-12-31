@@ -542,6 +542,8 @@ pub struct StreamManager {
     download_index: OnceLock<Arc<DownloadIndex>>,
     entries: Mutex<Vec<PreparedEntry>>,
     in_flight: Mutex<HashMap<(String, bool), Arc<Notify>>>,
+    /// One reference per open response body, besides this one.
+    readers: Arc<()>,
 }
 
 struct InFlightGuard<'a> {
@@ -580,6 +582,7 @@ impl StreamManager {
             download_index: OnceLock::new(),
             entries: Mutex::new(Vec::new()),
             in_flight: Mutex::new(HashMap::new()),
+            readers: Arc::new(()),
         })
     }
 
@@ -592,6 +595,15 @@ impl StreamManager {
         let entry = entries.iter_mut().find(|e| e.info.stream_id == stream_id)?;
         entry.last_used = Instant::now();
         Some(entry.source.clone())
+    }
+
+    /// Held for as long as a player reads a stream.
+    pub fn reader_guard(&self) -> Arc<()> {
+        Arc::clone(&self.readers)
+    }
+
+    pub fn is_read(&self) -> bool {
+        Arc::strong_count(&self.readers) > 1
     }
 
     /// The songs whose downloaded files are being played, or soon will be.

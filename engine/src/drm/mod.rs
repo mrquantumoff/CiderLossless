@@ -171,28 +171,23 @@ impl DrmManager {
         let libs_present = self.libs_present();
         let recovering = self.is_recovering();
         let inner = self.inner.lock().unwrap();
-        if recovering {
-            return DrmStatusSnapshot {
-                state: DrmState::SigningIn,
-                fairplay_ready: false,
-                libs_present,
-                account_hint: inner.account_hint.clone(),
-                last_error: Some("Apple's DRM session stopped working. Reconnecting…".into()),
-                pending_challenge: None,
-            };
-        }
         DrmStatusSnapshot {
             state: if !libs_present && !inner.fairplay_ready { DrmState::MissingLibs } else { inner.state.clone() },
             fairplay_ready: inner.fairplay_ready,
             libs_present,
             account_hint: inner.account_hint.clone(),
-            last_error: inner.last_error.clone(),
+            // Songs that need no new key still play, so the session keeps counting as ready.
+            last_error: if recovering {
+                Some("Apple's DRM session stopped working. Reconnecting…".into())
+            } else {
+                inner.last_error.clone()
+            },
             pending_challenge: inner.pending_challenge.clone(),
         }
     }
 
     pub fn is_ready(&self) -> bool {
-        self.inner.lock().unwrap().fairplay_ready && self.recovery_failures() == 0
+        self.inner.lock().unwrap().fairplay_ready
     }
 
     /// How many times in a row Apple's code failed to repair a session that broke; 0 while it works.
@@ -203,15 +198,18 @@ impl DrmManager {
         failures
     }
 
-    fn is_recovering(&self) -> bool {
+    /// The session broke and hasn't been repaired yet: new keys can't be opened.
+    pub fn is_recovering(&self) -> bool {
         self.inner.lock().unwrap().fairplay_ready && self.recovery_failures() > 0
     }
 
-    /// A sign-in, session resume or repair is in progress; DRM may become ready shortly.
+    /// The saved session can be tried again: nobody signed in or out since it failed to resume.
+    pub fn can_retry_resume(&self) -> bool {
+        self.has_saved_session() && self.inner.lock().unwrap().state == DrmState::SignedOut
+    }
+
+    /// A sign-in or session resume is in progress; DRM may become ready shortly.
     pub fn is_signing_in(&self) -> bool {
-        if self.is_recovering() {
-            return true;
-        }
         let inner = self.inner.lock().unwrap();
         !inner.fairplay_ready && inner.state == DrmState::SigningIn
     }
@@ -508,24 +506,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_broken_session_counts_as_starting_until_it_works_again() {
+    fn a_broken_session_stays_ready_but_says_that_it_is_reconnecting() {
         let dir = std::env::temp_dir().join(format!("cl-drm-rec-{}", uuid::Uuid::new_v4()));
         let mgr = DrmManager::new(dir.clone(), dir.join("lib64"), dir.join("linker"));
 
         // Signed out: failures left over from an earlier session don't matter.
         mgr.set_recovery_failures_for_test(1);
-        assert!(!mgr.is_signing_in());
+        assert!(!mgr.is_recovering() && mgr.status().last_error.is_none());
 
         mgr.set_ready_for_test(true);
-        assert!(!mgr.is_ready() && mgr.is_signing_in());
-        assert!(matches!(mgr.open_session(), Err(DrmError::NotReady)));
+        assert!(mgr.is_recovering());
         let status = mgr.status();
-        assert!(!status.fairplay_ready && status.last_error.is_some());
-        assert_eq!(status.state, DrmState::SigningIn);
+        assert!(status.fairplay_ready && status.last_error.is_some());
 
         mgr.set_recovery_failures_for_test(0);
-        assert!(mgr.is_ready() && !mgr.is_signing_in());
-        assert!(mgr.status().fairplay_ready);
+        assert!(!mgr.is_recovering() && mgr.status().last_error.is_none());
     }
 
     #[test]

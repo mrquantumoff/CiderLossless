@@ -1,8 +1,10 @@
 use std::path::Path;
 
+use super::job::drm_error;
 use super::paths::{build_output_paths, sanitize_component};
 use super::*;
 use crate::apple::catalog::SongInfo;
+use crate::drm::DrmError;
 use crate::settings::DownloadFormat;
 
 fn test_song(name: &str, artist: &str, album: &str, album_artist: Option<&str>) -> SongInfo {
@@ -85,9 +87,10 @@ async fn parallel_dispatcher_runs_every_job_and_frees_its_slots() {
     let (mgr, settings) = make_test_mgr_with_worker(&tmp, true, true);
     settings.update(crate::settings::SettingsPatch { max_parallel_downloads: Some(2), ..Default::default() }).unwrap();
     let track = |id: &str| ResolvedTrack { track_id: id.into(), title: None, artist: None, album: None };
-    // DRM is not signed in, so every job fails at once; what matters is that all of them
-    // get a slot and every slot is released.
-    mgr.enqueue_resolved((1..=7).map(|i| track(&i.to_string())).collect(), JobOptions::default());
+    // Library songs can't be looked up without a user token, so every job fails at once; what
+    // matters is that all of them get a slot and every slot is released.
+    mgr.drm.set_ready_for_test(true);
+    mgr.enqueue_resolved((1..=7).map(|i| track(&format!("i.{i}"))).collect(), JobOptions::default());
     for _ in 0..200 {
         let s = mgr.summary();
         if s.failed == 7 && s.active_items.is_empty() {
@@ -108,9 +111,8 @@ async fn songs_wait_while_the_drm_session_is_repaired() {
     let (mgr, _) = make_test_mgr_with_worker(&tmp, true, true);
     mgr.drm.set_ready_for_test(true);
     mgr.drm.set_recovery_failures_for_test(1);
-    assert!(mgr.ensure_ready_and_tos(false).is_ok());
     let track = |id: &str| ResolvedTrack { track_id: id.into(), title: None, artist: None, album: None };
-    mgr.enqueue_resolved(vec![track("1"), track("2")], JobOptions::default());
+    mgr.enqueue_resolved(vec![track("i.1"), track("i.2")], JobOptions::default());
     tokio::time::sleep(Duration::from_millis(300)).await;
     let s = mgr.summary();
     assert_eq!((s.queued, s.failed), (2, 0));
@@ -128,16 +130,46 @@ async fn songs_wait_while_the_drm_session_is_repaired() {
     assert_eq!(mgr.summary().failed, 0);
     cancel.store(true, Ordering::SeqCst);
     running.await.unwrap();
-    let st = mgr.state.lock().unwrap();
-    assert_eq!(st.jobs.iter().find(|j| j.snap.id == id).unwrap().snap.status, DownloadItemStatus::Cancelled);
-    drop(st);
+    let status = mgr.state.lock().unwrap().jobs.iter().find(|j| j.snap.id == id).map(|j| j.snap.status);
+    assert_eq!(status, Some(DownloadItemStatus::Cancelled));
+
+    // The other one starts by itself once the session works. Without a user token its lookup then fails.
+    mgr.drm.set_recovery_failures_for_test(0);
+    for _ in 0..300 {
+        if mgr.summary().failed == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(mgr.summary().failed, 1);
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn songs_stay_queued_while_nobody_is_signed_in() {
+    let tmp = std::env::temp_dir().join(format!("cl-dl-out-{}", uuid::Uuid::new_v4()));
+    let (mgr, _) = make_test_mgr_with_worker(&tmp, true, true);
+    let track = ResolvedTrack { track_id: "i.1".into(), title: None, artist: None, album: None };
+    mgr.enqueue_resolved(vec![track], JobOptions::default());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let s = mgr.summary();
+    assert_eq!((s.queued, s.failed), (1, 0));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn a_session_that_breaks_in_the_middle_of_a_song_is_recognized() {
+    let wrapped = anyhow::Error::from(crate::alac::mp4::Mp4Error::Drm(DrmError::StaleContext)).context("decrypt");
+    assert!(matches!(drm_error(&wrapped), Some(DrmError::StaleContext)));
+    assert!(drm_error(&DrmError::NotReady.into()).is_some());
+    assert!(drm_error(&anyhow::anyhow!("connection reset")).is_none());
 }
 
 #[tokio::test]
 async fn songs_in_the_index_are_skipped_without_downloading_wherever_they_are_saved() {
     let tmp = std::env::temp_dir().join(format!("cl-dl-indexed-{}", uuid::Uuid::new_v4()));
     let (mgr, _) = make_test_mgr_with_worker(&tmp, true, true);
+    mgr.drm.set_ready_for_test(true);
     // Saved under a name the engine would not pick today.
     let file = tmp.join("old name.flac");
     std::fs::create_dir_all(&tmp).unwrap();
